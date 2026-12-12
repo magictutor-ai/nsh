@@ -2430,6 +2430,13 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
+    // MagicTutor fork: 暴露 app.moveHeld 以在 dragAndHold 期间继续拖动多段而不重新按下；退场条件：上游 nsh/test 原生提供 moveHeld 后可移除。
+    /// Moves the held pointer by another segment without restarting the gesture.
+    pub async fn move_held(this: Instance<Self>, by: DragBy) -> Result<(), JsError> {
+        let by = nsh_core::geometry::point(by.x, by.y);
+        step(&this, move |app| app.move_held(by)).await
+    }
+
     /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
     /// finger held still: the time the steps between let pass (a `wait`)
     /// passed for it, so its touch's `timestamp` comes that much after its

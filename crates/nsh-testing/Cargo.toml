@@ -27,7 +27,7 @@ agent = ["dep:nsh-dev", "dep:serde", "dep:serde_json", "dep:base64"]
 # runs the web page's host module (`page_host`). With the global `WebSocket`,
 # which test files and apps use whether or not they import `websocket`, and
 # `nsh/updater`, which a TSX app may import (a no-op on the web).
-js = ["live", "nsh-engine/js", "nsh-engine/websocket", "nsh-engine/updater", "dep:nsh-dev", "dep:base64", "dep:dunce", "dep:rquickjs", "dep:serde", "dep:serde_json", "dep:tokio"]
+js = ["live", "nsh-engine/js", "nsh-engine/websocket", "nsh-engine/updater", "dep:nsh-dev", "dep:base64", "dep:dunce", "dep:rquickjs", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tempfile"]
 # Building entries in this process (`compile_tsx`, `tsx`, `compiler`): nsh's
 # bundler. Off in apps' headless runners, which `nsh` builds the entries for.
 bundle = ["js", "dep:nsh-bundler", "dep:nsh-js"]
@@ -52,6 +52,8 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 # The requests routes' JS functions answer, waiting for the test file's VM.
 tokio = { workspace = true, features = ["sync"], optional = true }
+# MagicTutor fork: runner_with_context 为每个被测应用创建隔离临时数据目录（05794c559）；退场条件：上游 nsh-testing 原生支持无窗口测试隔离上下文后可移除。
+tempfile = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 url.workspace = true
 

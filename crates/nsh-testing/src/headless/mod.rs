@@ -54,7 +54,9 @@ pub use browser::{Browser, HistoryEntry};
 mod stub;
 
 use std::{
+    collections::VecDeque,
     io::Write,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -406,6 +408,8 @@ pub struct Headless {
     focus_before: Vec<(NodeId, Option<NodeId>)>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
+    // MagicTutor fork: 追踪无窗口文件拖拽悬停目标以配对触发 FileDragEnter/Move/Leave；退场条件：上游 Headless 支持文件拖拽状态机后可移除。
+    file_drag_target: Option<NodeId>,
     /// The fingers `touch` steps put down, in the order they went down.
     touches: Vec<touches::HeldTouch>,
     /// The selection of the selectable view the mouse last pressed in.
@@ -423,6 +427,9 @@ pub struct Headless {
     /// The path the user chooses in the save dialog
     /// ([`Headless::on_pick_save_path`]).
     save_path: Option<std::path::PathBuf>,
+    // MagicTutor fork: 允许测试挂起并手动应答保存文件对话框，用于导出交互端到端验证；退场条件：上游 Headless 原生支持 defer_save_dialogs 后可移除。
+    defer_save_dialogs: bool,
+    pending_save_dialogs: VecDeque<(u32, nsh_core::file_dialog::SaveDialog)>,
     /// The URLs whose images fail to load ([`Headless::fail_images`]).
     failing_images: Vec<stub::Url>,
     /// The URLs that fail to open ([`Headless::fail_open_urls`]).
@@ -705,6 +712,7 @@ impl Headless {
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
             finger: None,
+            file_drag_target: None,
             touches: Vec::new(),
             epoch: clock.now(),
             selection: None,
@@ -715,6 +723,8 @@ impl Headless {
             screen_color: None,
             picked_paths: Vec::new(),
             save_path: None,
+            defer_save_dialogs: false,
+            pending_save_dialogs: VecDeque::new(),
             failing_images: Vec::new(),
             failing_url_opens: Vec::new(),
             fakes,
@@ -982,6 +992,8 @@ impl Headless {
             }
         }
         self.animator.tick();
+        // MagicTutor fork: 每帧动画求值后将 transform 写回 Screen 供视觉命中计算（64acac031）；退场条件：上游 headless 原生同步动画 transform 后可移除。
+        self.animator.write_transforms(&mut self.screen);
         self.report_finished();
         true
     }
@@ -1282,7 +1294,34 @@ impl Headless {
     /// (`pick_save_path`): the user chooses `path`; `None` cancels.
     pub fn on_pick_save_path(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
         self.save_path = path;
+        self.defer_save_dialogs = false;
         self.set_environment("onPickSavePath", |env| env.file_requests = true)
+    }
+
+    // MagicTutor fork: 挂起后续保存对话框并允许测试查询与手动应答；退场条件：上游 Headless 原生支持保存对话框手动应答后可移除。
+    /// Leave future save dialogs pending until the test answers them.
+    pub fn defer_save_dialogs(&mut self) -> Result<(), String> {
+        self.defer_save_dialogs = true;
+        self.set_environment("deferSaveDialogs", |env| env.file_requests = true)
+    }
+
+    /// The oldest outstanding save dialog.
+    pub fn pending_save_dialog(&self) -> Option<&nsh_core::file_dialog::SaveDialog> {
+        self.pending_save_dialogs.front().map(|(_, dialog)| dialog)
+    }
+
+    /// Answers the oldest outstanding save dialog. No path means cancellation.
+    pub fn answer_save_dialog(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        let (id, _) = self
+            .pending_save_dialogs
+            .pop_front()
+            .ok_or("no save dialog to answer")?;
+        self.engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            EventPayload::file_answer(id, path.into_iter().collect()),
+        );
+        self.done()
     }
 
     /// Leaves the picks steps ask for to the caller: a step returns with
@@ -1452,6 +1491,7 @@ impl Headless {
         for item in &batch.items {
             self.animator.apply(item);
         }
+        self.animator.write_transforms(&mut self.screen);
         for item in &batch.items {
             match item {
                 MountItem::Command {
@@ -1542,6 +1582,10 @@ impl Headless {
         for id in self.screen.take_scrolled() {
             if let Some(scroll) = self.screen.scroll(id) {
                 let (x, y) = (scroll.x, scroll.y);
+                // MagicTutor fork: 可缩放滚动视口变化时同步上报 zoom 比例给引擎（2addcd33d）；退场条件：上游 headless 同步上报 zoom 后可移除。
+                if scroll.behavior.zooms() {
+                    control.zoom(id, scroll.scale());
+                }
                 control.scroll(id, point(x, y), scroll.applied);
                 self.animator.scrolled(id, point(x, y));
             }
@@ -1594,6 +1638,10 @@ impl Headless {
             use nsh_core::file_dialog::FileRequest;
             let paths = match request {
                 FileRequest::OpenDialog(_) => self.picked_paths.clone(),
+                FileRequest::SaveDialog(dialog) if self.defer_save_dialogs => {
+                    self.pending_save_dialogs.push_back((id, dialog));
+                    continue;
+                }
                 FileRequest::SaveDialog(_) => self.save_path.clone().into_iter().collect(),
                 _ => Vec::new(),
             };
@@ -1744,6 +1792,8 @@ impl Headless {
             applied = true;
         }
         self.animator.tick();
+        // MagicTutor fork: 每帧动画求值后将 transform 写回 Screen 供视觉命中计算（64acac031）；退场条件：上游 headless 原生同步动画 transform 后可移除。
+        self.animator.write_transforms(&mut self.screen);
         self.report_finished();
         applied
     }
@@ -2511,6 +2561,21 @@ impl Headless {
         self.screen.shows(text)
     }
 
+    // MagicTutor fork: 模拟无障碍 AXPress / Return / Space 激活控件而不伪造触摸事件；退场条件：上游 Headless 提供 activate 后可移除。
+    /// Activates an accessible control without a pointer, as AXPress or
+    /// Return/Space do: no TouchStart/End notifications are fabricated.
+    pub fn activate(&mut self, selector: &str) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(format!("activate({selector})"));
+        self.input_with(InputModality::Keyboard);
+        let id = self.picked(self.screen.pressable(&parsed), selector, "pressable view")?;
+        self.activate_window_of(id);
+        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+            self.send(id, kind, EventPayload::None);
+        }
+        self.done()
+    }
+
     /// The step `press(<selector>)`: presses what `selector` names, as a
     /// tap does ([`Screen::press_target`]: `"Save"` presses the button
     /// whose test id, label or text it is), sending the view's
@@ -2548,7 +2613,7 @@ impl Headless {
                 [named] => named,
                 _ => id,
             };
-            let Some(bounds) = self.screen.bounds_in_root(named) else {
+            let Some(bounds) = self.screen.visual_bounds_in_root(named) else {
                 return Err(format!(
                     "`{selector}` has no bounds to place a press at {}, {}; {}",
                     offset.x.0,
@@ -2569,7 +2634,7 @@ impl Headless {
                     self.on_screen()
                 ));
             }
-        } else if let Some(target) = self.screen.bounds_in_root(id) {
+        } else if let Some(target) = self.screen.visual_bounds_in_root(id) {
             // A real finger lands where the view is drawn: a view drawn over
             // it there takes the press, so the step fails as the user would.
             // The finger goes on the part of the view that is visible — a
@@ -2585,7 +2650,7 @@ impl Headless {
                 .screen
                 .press_point(&parsed, id)
                 .map_or(target.center(), |p| target.origin + p);
-            let visible = self.screen.visible_bounds_in_root(id);
+            let visible = self.screen.visual_visible_bounds_in_root(id);
             let point = match visible {
                 Some(visible) if visible.contains(&point) => point,
                 Some(visible) => visible.center(),
@@ -2610,7 +2675,7 @@ impl Headless {
                     .canvas_node(&parsed)
                     .and_then(|(canvas, center)| {
                         self.screen
-                            .bounds_in_root(canvas)
+                            .visual_bounds_in_root(canvas)
                             .map(|b| b.origin + center)
                     })
             })
@@ -2664,9 +2729,9 @@ impl Headless {
         };
         let page = self
             .screen
-            .bounds_in_root(named)
+            .visual_bounds_in_root(named)
             .map(|bounds| bounds.origin + at);
-        let at = match (page, self.screen.bounds_in_root(id)) {
+        let at = match (page, self.screen.visual_bounds_in_root(id)) {
             (Some(page), Some(target)) => page - target.origin,
             _ => at,
         };
@@ -2710,7 +2775,7 @@ impl Headless {
             // (unless pressed in a `focusable={false}` view).
             self.move_focus(None);
         }
-        let Some(bounds) = self.screen.bounds_in_root(view) else {
+        let Some(bounds) = self.screen.visual_bounds_in_root(view) else {
             return EventPayload::None;
         };
         let now = self.clock.now();
@@ -2754,9 +2819,9 @@ impl Headless {
         };
         let page = self
             .screen
-            .bounds_in_root(named)
+            .visual_bounds_in_root(named)
             .map(|bounds| bounds.origin + at);
-        let at = match (page, self.screen.bounds_in_root(id)) {
+        let at = match (page, self.screen.visual_bounds_in_root(id)) {
             (Some(page), Some(target)) => page - target.origin,
             _ => at,
         };
@@ -3377,35 +3442,225 @@ impl Headless {
         let Some(scroll) = self.screen.wheel_scroll(hit, delta) else {
             return self.done();
         };
-        let horizontal = self.screen.scroll(scroll).is_some_and(|s| s.horizontal);
-        // A horizontal view moves by a horizontal wheel, or by a vertical
-        // one where nothing around it scrolls vertically, as the core's
-        // choice ([`nsh_core::input::scroll_target`]) has it.
-        let distance = if horizontal {
-            if delta.x.0 != 0.0 {
-                delta.x.0
-            } else {
-                delta.y.0
-            }
-        } else {
-            delta.y.0
-        };
-        let start = self
+        // MagicTutor fork: 可缩放视口支持双轴滚轮，并补齐 pinch / pinch_gesture 无窗口手势回放（2addcd33d）；退场条件：上游 Headless 原生支持缩放滚轮与 pinch 后可移除。
+        let zooms = self
             .screen
             .scroll(scroll)
-            .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + Points(distance)).clamp(Points::ZERO, self.screen.scroll_end(scroll));
-        if let Some(state) = self.screen.scroll_mut(scroll) {
-            if horizontal {
-                state.x = target;
-            } else {
-                state.y = target;
+            .is_some_and(|s| s.behavior.zooms());
+        let horizontal = self.screen.scroll(scroll).is_some_and(|s| s.horizontal);
+        if zooms {
+            let (end_x, end_y) = self.screen.scroll_ends(scroll);
+            if let Some(state) = self.screen.scroll_mut(scroll) {
+                state.x = (state.x + delta.x).clamp(Points::ZERO, end_x);
+                state.y = (state.y + delta.y).clamp(Points::ZERO, end_y);
+                let (x, y, applied) = (state.x, state.y, state.applied);
+                self.engine.control().scroll(scroll, point(x, y), applied);
+                self.animator.scrolled(scroll, point(x, y));
             }
-            let (x, y, applied) = (state.x, state.y, state.applied);
-            self.engine.control().scroll(scroll, point(x, y), applied);
-            self.animator.scrolled(scroll, point(x, y));
+        } else {
+            // A horizontal view moves by a horizontal wheel, or by a vertical
+            // one where nothing around it scrolls vertically, as the core's
+            // choice ([`nsh_core::input::scroll_target`]) has it.
+            let distance = if horizontal {
+                if delta.x.0 != 0.0 {
+                    delta.x.0
+                } else {
+                    delta.y.0
+                }
+            } else {
+                delta.y.0
+            };
+            let start = self
+                .screen
+                .scroll(scroll)
+                .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
+            let target =
+                (start + Points(distance)).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+            if let Some(state) = self.screen.scroll_mut(scroll) {
+                if horizontal {
+                    state.x = target;
+                } else {
+                    state.y = target;
+                }
+                let (x, y, applied) = (state.x, state.y, state.applied);
+                self.engine.control().scroll(scroll, point(x, y), applied);
+                self.animator.scrolled(scroll, point(x, y));
+            }
         }
         self.display_frame();
+        self.done()
+    }
+
+    fn resolve_pinch_hit(&self, selector: &str) -> Result<(NodeId, Point<Points>), String> {
+        let parsed = Selector::parse(selector)?;
+        let named = match self.screen.resolve(&parsed)[..] {
+            [id] => id,
+            [] => {
+                return Err(format!(
+                    "{}; {}",
+                    failure::not_found("view", selector),
+                    self.on_screen()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "`{selector}` matches more than one view: say which (`{selector} >> nth=0`)"
+                ));
+            }
+        };
+        let Some(page) = self
+            .screen
+            .bounds_in_root(named)
+            .map(|bounds| bounds.center())
+        else {
+            return Err(format!(
+                "`{selector}` has no place on screen to pinch at; {}",
+                self.on_screen()
+            ));
+        };
+        Ok((self.screen.hit_pointer_at(page, named), page))
+    }
+
+    /// Touchpad pinch (`magnifyWithEvent:`) over `selector`: prefers `EventKind::Pinch`,
+    /// falling back to `PinchStart` / `PinchMove(t.scale)` / `PinchEnd(t.scale)` like macOS.
+    pub fn pinch(&mut self, selector: &str, deltas: &[f32]) -> Result<(), String> {
+        self.step(format!("pinch({selector}, {deltas:?})"));
+        let (hit, page) = self.resolve_pinch_hit(selector)?;
+        if let Some((listener, _takes)) = self.screen.pinch_listener(hit) {
+            let local = self
+                .screen
+                .bounds_in_root(listener)
+                .map_or(Point::default(), |b| page - b.origin);
+            let steps: Vec<(nsh_core::PinchPhase, f32)> = if deltas.is_empty() {
+                vec![
+                    (nsh_core::PinchPhase::Start, 0.0),
+                    (nsh_core::PinchPhase::End, 0.0),
+                ]
+            } else {
+                let mut out = vec![(nsh_core::PinchPhase::Start, 0.0)];
+                out.extend(
+                    deltas
+                        .iter()
+                        .copied()
+                        .map(|d| (nsh_core::PinchPhase::Move, d)),
+                );
+                out.push((nsh_core::PinchPhase::End, 0.0));
+                out
+            };
+            for (phase, d) in steps {
+                let pinch = nsh_core::PinchEvent::new(
+                    local,
+                    page,
+                    nsh_core::geometry::Percentage(d),
+                    phase,
+                    self.held,
+                );
+                self.send(listener, EventKind::Pinch, EventPayload::Pinch(pinch));
+            }
+            return self.done();
+        }
+        let mut scale = 1.0_f32;
+        let mut scales = Vec::with_capacity(deltas.len());
+        for &d in deltas {
+            scale = (scale * (1.0 + d)).max(0.01);
+            scales.push(scale);
+        }
+        self.dispatch_pinch_gesture(hit, page, &scales, false)
+    }
+
+    /// Touchscreen / gesture pinch (`PinchStart` / `PinchMove` / `PinchEnd` with cumulative scales).
+    pub fn pinch_gesture(&mut self, selector: &str, scales: &[f32]) -> Result<(), String> {
+        self.pinch_gesture_with_cancel(selector, scales, false)
+    }
+
+    /// Drives a gesture ending in a platform cancellation when requested.
+    pub fn pinch_gesture_with_cancel(
+        &mut self,
+        selector: &str,
+        scales: &[f32],
+        cancelled: bool,
+    ) -> Result<(), String> {
+        self.step(format!(
+            "pinch_gesture({selector}, {scales:?}, cancelled={cancelled})"
+        ));
+        let (hit, page) = self.resolve_pinch_hit(selector)?;
+        self.dispatch_pinch_gesture(hit, page, scales, cancelled)
+    }
+
+    fn dispatch_pinch_gesture(
+        &mut self,
+        hit: NodeId,
+        page: Point<Points>,
+        scales: &[f32],
+        cancelled: bool,
+    ) -> Result<(), String> {
+        let payload_for = |scale: f32, cancelled: bool| {
+            EventPayload::Map(vec![
+                ("scale", nsh_core::PayloadValue::Number(f64::from(scale))),
+                ("velocity", nsh_core::PayloadValue::Number(0.0)),
+                ("pagePosition", nsh_core::PayloadValue::Point(page)),
+                ("cancelled", nsh_core::PayloadValue::Bool(cancelled)),
+            ])
+        };
+        let listener = self.screen.gesture_pinch_listener(hit);
+        let zooms = |id| {
+            self.screen
+                .scroll(id)
+                .is_some_and(|s| s.behavior.zooms() && s.behavior.pinch)
+        };
+        let zoom_scroll = self
+            .screen
+            .chain(hit)
+            .into_iter()
+            .find(|&id| Some(id) == listener || zooms(id))
+            .filter(|&id| zooms(id));
+        if let Some(id) = zoom_scroll
+            && let Some(bounds) = self.screen.bounds_in_root(id)
+            && let Some(scroll) = self.screen.scroll(id)
+        {
+            let at = page - bounds.origin;
+            let start = scroll.scale();
+            let content = point((at.x + scroll.x) / start, (at.y + scroll.y) / start);
+            if self.screen.hears(id, EventKind::PinchStart) {
+                self.send(id, EventKind::PinchStart, payload_for(1.0, false));
+            }
+            for &scale in scales {
+                self.screen
+                    .zoom_scroll(id, start * scale, at, Some(content));
+                self.react();
+                self.display_frame();
+            }
+            if cancelled {
+                self.screen.zoom_scroll(id, start, at, Some(content));
+                self.react();
+            }
+            if self.screen.hears(id, EventKind::PinchEnd) {
+                self.send(
+                    id,
+                    EventKind::PinchEnd,
+                    payload_for(scales.last().copied().unwrap_or(1.0), cancelled),
+                );
+            }
+            return self.done();
+        }
+        if let Some(listener) = listener {
+            if self.screen.hears(listener, EventKind::PinchStart) {
+                self.send(listener, EventKind::PinchStart, payload_for(1.0, false));
+            }
+            let last_scale = scales.last().copied().unwrap_or(1.0);
+            if self.screen.hears(listener, EventKind::PinchMove) {
+                for &s in scales {
+                    self.send(listener, EventKind::PinchMove, payload_for(s, false));
+                }
+            }
+            if self.screen.hears(listener, EventKind::PinchEnd) {
+                self.send(
+                    listener,
+                    EventKind::PinchEnd,
+                    payload_for(last_scale, cancelled),
+                );
+            }
+        }
         self.done()
     }
 }

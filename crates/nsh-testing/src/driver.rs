@@ -56,6 +56,12 @@ pub(crate) trait Driver: Send {
         let _ = (selector, by, options);
         Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
     }
+    // MagicTutor fork: 支持在 dragAndHold 后连续拖动多段而不松手，用于画布与阅读器连续手势测试；退场条件：上游 Driver 原生支持 move_held 后可移除。
+    /// Continues the held pointer along another segment.
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        let _ = by;
+        Err("moving a held pointer is not supported on this target".into())
+    }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
@@ -304,6 +310,9 @@ impl Driver for Headless {
     }
     fn compose(&mut self, selector: &str, text: &str) -> Result<(), String> {
         Headless::compose(self, selector, text)
+    }
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        Headless::move_held(self, by)
     }
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
@@ -643,6 +652,8 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::PressAt { selector, x, y } => {
             format!("press({selector}, {}, {})", Points(*x), Points(*y))
         }
+        // MagicTutor fork: 为新增的原生回放步骤提供 --trace 名称；退场条件：上游支持对应 TestStep 后可移除。
+        TestStep::DoubleClickAt { selector, at } => format!("doubleClickAt({selector}, {at:?})"),
         TestStep::LongPress { selector } => format!("longPress({selector})"),
         TestStep::Type { selector, text } => format!("type({selector}, {text:?})"),
         TestStep::Submit { selector } => format!("submit({selector})"),
@@ -678,6 +689,9 @@ fn step_name(step: &TestStep) -> Option<String> {
         }
         TestStep::Drop => String::from("drop()"),
         TestStep::PressKey { keys } => format!("keyboard.press({keys})"),
+        TestStep::KeyTransition { keys, transition } => {
+            format!("keyboard.{transition:?}({keys})")
+        }
         TestStep::Hover { selector } => format!("hover({selector})"),
         TestStep::RightClick { selector } => format!("rightClick({selector})"),
         TestStep::Paste { selector, .. } => format!("paste({selector})"),
@@ -801,6 +815,12 @@ impl Driver for Remote {
             y: by.y.0,
         })
     }
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        self.action(TestStep::MoveHeld {
+            x: by.x.0,
+            y: by.y.0,
+        })
+    }
     fn drop_held(&mut self) -> Result<(), String> {
         self.action(TestStep::Drop)
     }
@@ -814,6 +834,7 @@ impl Driver for Remote {
         self.action(TestStep::DropFiles {
             selector: selector.into(),
             uris,
+            at: None,
         })
     }
     fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {

@@ -96,7 +96,8 @@ pub use self::{
         Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestResult,
         TestRun, TestStatus, run_file,
     },
-    runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner},
+    // MagicTutor fork: 导出 runner_with_context 以支持 headlessTestContext 注入独立应用上下文（05794c559）；退场条件：上游 nsh-testing 原生支持上下文工厂后可移除。
+    runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner, runner_with_context},
 };
 
 /// The sets the entry `nsh test` makes for a test file is built against

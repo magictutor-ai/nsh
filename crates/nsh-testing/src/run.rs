@@ -22,7 +22,7 @@ use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue,
     ROOT_ID,
-    element::{Callback, Registry, Root},
+    element::{Callback, EngineContext, Registry, Root},
     geometry::{Points, Size},
     platform::{Idiom, Locale, LocaleSettings, Os},
     prelude::timer,
@@ -288,12 +288,23 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
+    run_file_with_context(run, file, report, None)
+}
+
+// MagicTutor fork: 为无窗口测试提供按次隔离的 EngineContext 工厂（05794c559），确保并行测试不共享宿主数据目录；退场条件：上游 run_file 支持上下文工厂后可移除。
+pub(super) fn run_file_with_context(
+    run: &TestRun,
+    file: &Path,
+    report: &mut dyn FnMut(&TestResult),
+    context: Option<fn(PathBuf) -> EngineContext>,
+) -> Result<Vec<TestResult>, String> {
     let file = dunce::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (bundle, source_map, asset_root) = compile_test_file(run, &file)?;
     let (events, results) = crossbeam_channel::unbounded();
     let session = Arc::new(Session {
         dir: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
         run: run.clone(),
+        context,
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
         clocks: Mutex::new(Vec::new()),
@@ -706,6 +717,8 @@ pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
     dir: PathBuf,
     run: TestRun,
+    // MagicTutor fork: 保存无窗口测试的引擎上下文工厂，在每次 open() 时创建隔离数据目录；退场条件：上游支持无窗口测试上下文工厂后可移除。
+    context: Option<fn(PathBuf) -> EngineContext>,
     /// The apps built so far, by entry.
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
@@ -847,6 +860,16 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
+        // MagicTutor fork: 若配置了 headlessTestContext，为每个打开的无窗口应用分配独立 tempdir 并保持到引擎停止（05794c559）；退场条件：上游原生提供无窗口测试上下文工厂后可移除。
+        if let Some(context) = self.context {
+            let data = tempfile::Builder::new()
+                .prefix("nsh-test-")
+                .tempdir()
+                .map_err(|error| {
+                    format!("open({entry:?}): create an isolated data directory: {error}")
+                })?;
+            config.context = context(data.path().to_path_buf()).with(data);
+        }
         // The link that launched it, there before the app's code runs. A
         // size the test gave (both sides) is the size of a desktop app's
         // window.

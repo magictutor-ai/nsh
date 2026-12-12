@@ -13,12 +13,15 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EdgeInsets,
+    EventKind, EventMask, GestureValues, ImageSource, InputConfig, KeyCapture, ModalConfig,
+    ModalPresentation, MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points,
+    SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
+
+mod ext;
 
 use crate::selector::{Matcher, Selector, TextMatch};
 
@@ -187,9 +190,9 @@ pub struct Screen {
     clipboard_reads: Vec<(u32, bool)>,
     /// The `Image.getSize` / `Image.prefetch` requests to answer.
     image_infos: Vec<u32>,
-    /// The source each image view is loading, until a test fails it
-    /// ([`Screen::fail_images`]): headless runs load none.
-    loading_images: HashMap<NodeId, Arc<str>>,
+    // MagicTutor fork: 保留所有已挂载图片的 ImageSource 供 image_sources() 查询（6eb3392ff），同时用 loading 标记兼容 fail_images()；退场条件：上游 Screen 原生暴露已挂载图像来源后可移除。
+    /// The sources mounted by the app. Headless never decodes these images.
+    images: HashMap<NodeId, MountedImage>,
     /// The picks asked (`Picker.pickImages`), in order, and how many were
     /// answered.
     picks: Vec<(u32, nsh_core::picker::Pick)>,
@@ -378,6 +381,12 @@ struct View {
     opacity: Option<f32>,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
+    // MagicTutor fork: 追踪静态/动画 transform 与 cursor，用于无窗口视觉坐标命中（64acac031）与 Screen::cursor() 查询；退场条件：上游 headless View 原生追踪 transform 与 cursor 后可移除。
+    /// Visual transform and origin from `MountItem::ViewStyle`.
+    transform: nsh_core::Transform,
+    transform_origin: nsh_core::TransformOrigin,
+    /// Animated transform entries from `Animator`.
+    anim_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -392,6 +401,9 @@ struct View {
     text_content: Bounds<Points>,
     /// Which touches it and its subtree receive (`pointerEvents`).
     pointer_events: PointerEvents,
+    // MagicTutor fork: 追踪 hit_slop 以在无窗口命中测试中还原原生扩展热区；退场条件：上游 headless 命中测试支持 hit_slop 后可移除。
+    /// Extra pointer hit area around the view, as in a native window.
+    hit_slop: EdgeInsets,
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
@@ -400,6 +412,8 @@ struct View {
     beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
+    /// Its `cursor` style from `MountItem::ViewStyle`.
+    cursor: Option<nsh_core::Cursor>,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -618,6 +632,13 @@ pub(crate) struct Input {
     pub(crate) selected_all: bool,
 }
 
+// MagicTutor fork: 记录无窗口模式下已挂载的图像源与加载状态（6eb3392ff）；退场条件：上游 Screen 原生追踪挂载图像后可移除。
+#[derive(Debug)]
+struct MountedImage {
+    source: ImageSource,
+    loading: bool,
+}
+
 /// Where a scroll view is, as its platform view keeps it.
 #[derive(Debug, Default)]
 pub(crate) struct Scroll {
@@ -627,11 +648,19 @@ pub(crate) struct Scroll {
     /// The scrolls the core asked for (`ScrollBy`, `ScrollTo`) applied.
     pub(crate) applied: u32,
     pub(crate) horizontal: bool,
+    // MagicTutor fork: 记录可缩放滚动视口的当前缩放比例（2addcd33d、64acac031）；退场条件：上游 headless Scroll 原生追踪 zoom 后可移除。
+    zoom: Option<f32>,
     content: Option<Size<Points>>,
     /// The user cannot scroll it (`scrollable={false}`).
     pub(crate) locked: bool,
     /// How it scrolls (where a pull refreshes).
     pub(crate) behavior: nsh_core::ScrollBehavior,
+}
+
+impl Scroll {
+    pub(crate) fn scale(&self) -> f32 {
+        self.zoom.unwrap_or(1.0)
+    }
 }
 
 impl Screen {
@@ -731,14 +760,20 @@ impl Screen {
                 self.popped.remove(id);
                 self.closed.remove(id);
                 self.forget_window(*id);
-                self.loading_images.remove(id);
+                self.images.remove(id);
             }
             MountItem::Image { id, source, .. } => match source {
                 Some(source) => {
-                    self.loading_images.insert(*id, source.uri.clone());
+                    self.images.insert(
+                        *id,
+                        MountedImage {
+                            source: source.clone(),
+                            loading: true,
+                        },
+                    );
                 }
                 None => {
-                    self.loading_images.remove(id);
+                    self.images.remove(id);
                 }
             },
             MountItem::ScreenConfig { id, config } => {
@@ -778,6 +813,9 @@ impl Screen {
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
+                view.transform = style.transform.clone();
+                view.transform_origin = style.transform_origin;
+                view.cursor = Some(style.cursor);
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -814,6 +852,7 @@ impl Screen {
                 view.selectable_view = props.selectable_view;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
+                view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
                 view.beyond_root = props.beyond_root;
             }
@@ -1016,13 +1055,23 @@ impl Screen {
                 self.focused = Some(id)
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
+            // MagicTutor fork: 处理 ZoomTo 与可缩放视口的双轴 ScrollTo，对齐 macOS 缩放滚动行为（2addcd33d）；退场条件：上游 headless 原生支持 ZoomTo 与双轴缩放滚动后可移除。
+            Command::ZoomTo { scale, center, .. } => {
+                if let Some(bounds) = self.bounds_in_root(id) {
+                    let at = Point::new(bounds.size.width / 2.0, bounds.size.height / 2.0);
+                    self.zoom_scroll(id, *scale, at, *center);
+                }
+            }
             Command::ScrollTo { x, y, .. } => {
-                let end = self.scroll_end(id);
+                let (end_x, end_y) = self.scroll_ends(id);
                 if let Some(scroll) = self.scroll_mut(id) {
-                    if scroll.horizontal {
-                        scroll.x = x.clamp(Points::ZERO, end);
-                    } else {
-                        scroll.y = y.clamp(Points::ZERO, end);
+                    // Match the macOS host: a zoom-capable viewport scrolls in both
+                    // axes, even when the app handles the magnify gesture itself.
+                    if scroll.behavior.zooms() || scroll.horizontal {
+                        scroll.x = x.clamp(Points::ZERO, end_x);
+                    }
+                    if scroll.behavior.zooms() || !scroll.horizontal {
+                        scroll.y = y.clamp(Points::ZERO, end_y);
                     }
                     scroll.applied = scroll.applied.wrapping_add(1);
                     self.moved(id);
@@ -1064,6 +1113,8 @@ impl Screen {
                 View {
                     parent: Some(parent),
                     events: link.events,
+                    // MagicTutor fork: 将富文本 span 的 testID 同步到无窗口虚拟 span 节点，支持按 testID 定位内联可点 span；退场条件：上游 set_spans 同步 span_test_id 后可移除。
+                    test_id: text.span_test_id(link.node).cloned(),
                     focusable: Some(link.focus_stop),
                     span: Some(Span {
                         view: id,
@@ -1215,6 +1266,28 @@ impl Screen {
             opacity,
             effective_opacity: effective,
         }))
+    }
+
+    // MagicTutor fork: 暴露按选择器向上解析的有效指针样式，供无窗口交互测试断言悬停 cursor；退场条件：上游 Screen 原生提供 cursor 查询后可移除。
+    /// Effective pointer cursor for `selector`: walks upward from the matched
+    /// view and returns the first non-default cursor, else `Cursor::Default`.
+    pub fn cursor(&self, selector: &str) -> Result<nsh_core::Cursor, String> {
+        let parsed = Selector::parse(selector)?;
+        let mut cur = match self.resolve(&parsed)[..] {
+            [id] => Some(id),
+            [] => return Err(crate::failure::not_found("view", selector)),
+            ref all => return Err(format!("`{selector}` matches {} views", all.len())),
+        };
+        while let Some(id) = cur {
+            let Some(v) = self.nodes.get(&id) else { break };
+            if let Some(c) = v.cursor
+                && c != nsh_core::Cursor::Auto
+            {
+                return Ok(c);
+            }
+            cur = v.parent;
+        }
+        Ok(nsh_core::Cursor::Default)
     }
 
     /// Where layout placed the view `selector` names: its bounds in the
@@ -2127,13 +2200,12 @@ impl Screen {
     /// source loads again.
     pub(crate) fn fail_images(&mut self, fails: impl Fn(&str) -> bool) -> Vec<(NodeId, Arc<str>)> {
         let mut failed = Vec::new();
-        self.loading_images.retain(|id, uri| {
-            let fail = fails(uri);
-            if fail {
-                failed.push((*id, uri.clone()));
+        for (id, image) in &mut self.images {
+            if image.loading && fails(&image.source.uri) {
+                image.loading = false;
+                failed.push((*id, image.source.uri.clone()));
             }
-            !fail
-        });
+        }
         failed
     }
 
@@ -2204,8 +2276,9 @@ impl Screen {
     /// center of the view it matches inside `target`, as a finger taps the
     /// text it reads. `None` when the match is `target` itself.
     pub(crate) fn press_point(&self, selector: &Selector, target: NodeId) -> Option<Point<Points>> {
-        let inner = self.bounds_in_root(self.match_inside(selector, target)?)?;
-        let outer = self.bounds_in_root(target)?;
+        // MagicTutor fork: 使用视觉坐标计算按压落点，确保经缩放/transform 后的子视图命中正确（64acac031）；退场条件：上游 headless 命中统一采用视觉坐标后可移除。
+        let inner = self.visual_bounds_in_root(self.match_inside(selector, target)?)?;
+        let outer = self.visual_bounds_in_root(target)?;
         Some(nsh_core::geometry::point(
             inner.origin.x - outer.origin.x + inner.size.width / 2.0,
             inner.origin.y - outer.origin.y + inner.size.height / 2.0,
@@ -2753,7 +2826,7 @@ impl Screen {
         if to == target {
             return None;
         }
-        let origin = self.bounds_in_root(to)?.origin;
+        let origin = self.visual_bounds_in_root(to)?.origin;
         Some((
             to,
             nsh_core::geometry::point(at.x - origin.x, at.y - origin.y),
@@ -2826,20 +2899,27 @@ impl Screen {
         if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) {
             return None;
         }
-        let inside = id == ROOT
-            || self.is_window(id)
-            || self.bounds_in_root(id).is_some_and(|b| b.contains(&at));
+        // MagicTutor fork: 无窗口命中测试按视觉坐标（含缩放与 transform）和缩放后 hit_slop 判定（64acac031）；退场条件：上游 headless 命中测试原生支持视觉边界与 hit_slop 后可移除。
+        let bounds = self.visual_bounds_in_root(id);
+        let inside = id == ROOT || self.is_window(id) || bounds.is_some_and(|b| b.contains(&at));
+        let in_slop = inside
+            || view.zip(bounds).is_some_and(|(view, bounds)| {
+                let zoom = self.ancestor_zoom(id);
+                let slop = view.hit_slop.to_array().map(|side| side * zoom).into();
+                nsh_core::input::hit_area(at - bounds.origin, bounds.size, slop, None, false, true)
+                    .in_slop
+            });
         // Outside its clip path, neither it nor what it holds.
         if let Some(clip) = view.and_then(|v| v.clip_path)
-            && let Some(b) = self.bounds_in_root(id)
+            && let Some(b) = bounds
             && !clip.contains(b.size, at - b.origin)
         {
             return None;
         }
         // Unclipped children can receive a pointer outside their parent's box.
         if !inside
-            && (receives == PointerEvents::BoxOnly
-                || view.is_some_and(|v| v.clips || v.scroll.is_some()))
+            && (view.is_some_and(|v| v.clips || v.scroll.is_some())
+                || (receives == PointerEvents::BoxOnly && !in_slop))
         {
             return None;
         }
@@ -2880,7 +2960,7 @@ impl Screen {
                 }
             }
         }
-        (inside && receives != PointerEvents::BoxNone).then_some(id)
+        (in_slop && receives != PointerEvents::BoxNone).then_some(id)
     }
 
     /// The view a press on the selector's match goes to: it, or its nearest
@@ -3177,6 +3257,7 @@ impl Screen {
         }
         let view = self.nodes.get(&id)?;
         let mut origin = view.frame.origin;
+        let mut size = view.frame.size;
         // A modal (a window of the app's own too) is placed over its
         // window, wherever it is in the tree: what it holds is where it
         // is in it, in that window's points.
@@ -3187,22 +3268,26 @@ impl Screen {
             let Some(p) = self.nodes.get(&parent) else {
                 break;
             };
-            origin += p.frame.origin;
+            // MagicTutor fork: 累加祖先缩放滚动视口的 zoom 与偏移，保持无窗口坐标与缩放后实际布局一致（64acac031）；退场条件：上游 bounds_in_root 原生处理滚动缩放后可移除。
             if let Some(scroll) = &p.scroll {
-                origin -= nsh_core::Point::new(scroll.x, scroll.y);
+                let zoom = scroll.scale();
+                origin = Point::new(origin.x * zoom - scroll.x, origin.y * zoom - scroll.y);
+                size = size * zoom;
             }
+            origin += p.frame.origin;
             if p.kind == Some(ViewKind::Modal) {
                 break;
             }
             at = p.parent;
         }
-        Some(Bounds::new(origin, view.frame.size))
+        Some(Bounds::new(origin, size))
     }
 
     /// View `id`'s bounds in the root's points, clipped to the boxes of
     /// the views around it that clip (a scroll view's viewport, `overflow:
     /// hidden`): where a finger can land on it. `None` when nothing of it
     /// is visible (a view scrolled out of view).
+    #[allow(dead_code)]
     pub(crate) fn visible_bounds_in_root(&self, id: NodeId) -> Option<Bounds<Points>> {
         let mut visible = self.bounds_in_root(id)?;
         let mut at = self.nodes.get(&id).and_then(|v| v.parent);
@@ -3398,6 +3483,25 @@ impl Screen {
     /// stop; a disabled view of another window is not over it.
     pub(crate) fn accepts_key_focus(&self, id: NodeId) -> bool {
         self.shown().contains(&id) && self.is_tab_stop(id)
+    }
+
+    // MagicTutor fork: 解析聚焦命令的真实焦点目标：若节点自身非 Tab 停靠点，则查找其子树中阅读顺序首个可聚焦节点（f29a2a303）；退场条件：上游 Command::Focus 支持容器向下委托焦点后可移除。
+    /// Where focusing `id` goes: the node itself when it is a Tab stop,
+    /// otherwise the first Tab stop in its subtree, in reading order.
+    pub(crate) fn focus_target(&self, id: NodeId) -> Option<NodeId> {
+        fn first_stop(screen: &Screen, id: NodeId) -> Option<NodeId> {
+            if screen.accepts_key_focus(id) {
+                return Some(id);
+            }
+            screen
+                .children
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .find_map(|child| first_stop(screen, *child))
+        }
+
+        first_stop(self, id)
     }
 
     /// The view a pointer at `at` (in the root) reaches for a target `id`,
@@ -3600,13 +3704,13 @@ impl Screen {
             }
             at = self.nodes.get(&id).and_then(|v| v.parent);
         }
-        let point = self.bounds_in_root(id)?.center();
+        let point = self.visual_bounds_in_root(id)?.center();
         // Topmost by how they are stacked, not by Tab's order (an
         // overlay's content is not last there).
         self.shown().into_iter().rev().find(|stop| {
             stops.contains(stop)
                 && self
-                    .bounds_in_root(*stop)
+                    .visual_bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
         })
     }
@@ -3696,12 +3800,43 @@ impl Screen {
     /// wheel's axis first (a vertical wheel over a horizontal carousel
     /// scrolls the page around it), an inner one passing the wheel on at
     /// its edge, and a disabled (`.scrollable(false)`) one taking nothing.
+    // MagicTutor fork: 支持无窗口捏合缩放路由与可缩放滚动视口双轴滚轮/边界计算（2addcd33d）；退场条件：上游 headless 原生支持 pinch 与可缩放滚动视口后可移除。
+    /// Nearest enabled `on_pinch` (`PinchEvent`) listener around `id`, matching `nsh-platform-macos`.
+    pub(crate) fn pinch_listener(&self, id: NodeId) -> Option<(NodeId, bool)> {
+        let window = self.window_of(id);
+        nsh_core::input::wheel_listener(
+            self.window_chain(id),
+            |&id| self.hears(id, EventKind::Pinch) && !self.disabled_from(id, Some(window)),
+            |&_| false,
+        )
+    }
+
+    /// Nearest enabled `on_pinch_start`/`on_pinch_move`/`on_pinch_end` (`GestureEvent`) listener around `id`.
+    pub(crate) fn gesture_pinch_listener(&self, id: NodeId) -> Option<NodeId> {
+        let window = self.window_of(id);
+        self.window_chain(id).into_iter().find(|&nid| {
+            !self.disabled_from(nid, Some(window))
+                && (self.hears(nid, EventKind::PinchStart)
+                    || self.hears(nid, EventKind::PinchMove)
+                    || self.hears(nid, EventKind::PinchEnd))
+        })
+    }
+
     pub(crate) fn wheel_scroll(&self, id: NodeId, delta: Point<Points>) -> Option<NodeId> {
+        let horizontal_delta = delta.x.0.abs() > delta.y.0.abs();
         nsh_core::input::scroll_target(
             self.window_chain(id),
             delta.x,
             delta.y,
-            |&id| self.scroll(id).map(|scroll| scroll.horizontal),
+            |&id| {
+                self.scroll(id).map(|scroll| {
+                    if scroll.behavior.zooms() {
+                        horizontal_delta
+                    } else {
+                        scroll.horizontal
+                    }
+                })
+            },
             |&id| self.scroll_can_move(id, delta),
         )
     }
@@ -3721,6 +3856,14 @@ impl Screen {
             return false;
         }
         let (dx, dy) = (delta.x.0, delta.y.0);
+        if scroll.behavior.zooms() {
+            let (end_x, end_y) = self.scroll_ends(id);
+            let moves_x = end_x.0 > 0.0
+                && ((dx > 0.0 && scroll.x.0 < end_x.0 - 0.5) || (dx < 0.0 && scroll.x.0 > 0.5));
+            let moves_y = end_y.0 > 0.0
+                && ((dy > 0.0 && scroll.y.0 < end_y.0 - 0.5) || (dy < 0.0 && scroll.y.0 > 0.5));
+            return moves_x || moves_y;
+        }
         let d = if scroll.horizontal {
             if dx != 0.0 { dx } else { dy }
         } else {
@@ -3762,6 +3905,51 @@ impl Screen {
         out
     }
 
+    // MagicTutor fork: 在无窗口模式下按缩放中心调整可缩放滚动视口的 zoom 与双轴偏移（2addcd33d）；退场条件：上游 headless 原生支持 zoom_scroll 后可移除。
+    pub(crate) fn zoom_scroll(
+        &mut self,
+        id: NodeId,
+        scale: f32,
+        at: Point<Points>,
+        center: Option<Point<Points>>,
+    ) {
+        let Some(scroll) = self.scroll_mut(id) else {
+            return;
+        };
+        if !scroll.behavior.zooms() {
+            return;
+        }
+        let scale = scale.clamp(scroll.behavior.min_zoom, scroll.behavior.max_zoom);
+        let content = center.unwrap_or_else(|| {
+            let zoom = scroll.scale();
+            Point::new((at.x + scroll.x) / zoom, (at.y + scroll.y) / zoom)
+        });
+        scroll.zoom = Some(scale);
+        let (end_x, end_y) = self.scroll_ends(id);
+        if let Some(scroll) = self.scroll_mut(id) {
+            scroll.x = (content.x * scale - at.x).clamp(Points::ZERO, end_x);
+            scroll.y = (content.y * scale - at.y).clamp(Points::ZERO, end_y);
+            self.moved(id);
+        }
+    }
+
+    /// How far scroll view `id` goes along both axes, scaled by its zoom.
+    pub(crate) fn scroll_ends(&self, id: NodeId) -> (Points, Points) {
+        let Some(view) = self.nodes.get(&id) else {
+            return (Points::ZERO, Points::ZERO);
+        };
+        let Some(scroll) = &view.scroll else {
+            return (Points::ZERO, Points::ZERO);
+        };
+        match scroll.content {
+            Some(content) => (
+                (content.width * scroll.scale() - view.frame.size.width).max(Points::ZERO),
+                (content.height * scroll.scale() - view.frame.size.height).max(Points::ZERO),
+            ),
+            None => (Points(f32::INFINITY), Points(f32::INFINITY)),
+        }
+    }
+
     /// How far scroll view `id` goes along its axis: its content past its
     /// frame (unbounded while the content's size is not known).
     pub(crate) fn scroll_end(&self, id: NodeId) -> Points {
@@ -3773,9 +3961,11 @@ impl Screen {
         };
         match scroll.content {
             Some(content) if scroll.horizontal => {
-                (content.width - view.frame.size.width).max(Points::ZERO)
+                (content.width * scroll.scale() - view.frame.size.width).max(Points::ZERO)
             }
-            Some(content) => (content.height - view.frame.size.height).max(Points::ZERO),
+            Some(content) => {
+                (content.height * scroll.scale() - view.frame.size.height).max(Points::ZERO)
+            }
             None => Points(f32::INFINITY),
         }
     }

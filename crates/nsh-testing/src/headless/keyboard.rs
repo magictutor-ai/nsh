@@ -694,9 +694,12 @@ impl Headless {
                     to = None;
                     key = None;
                 }
-                Command::Focus if id != ROOT_ID && self.screen.accepts_key_focus(id) => {
-                    to = Some(Some(id));
-                    key = Some(id);
+                // MagicTutor fork: 当容器组件收到 Command::Focus 时解析子树中的首个键盘焦点入口（f29a2a303）；退场条件：上游 headless Focus 命令支持向下解析首选焦点入口后可移除。
+                Command::Focus if id != ROOT_ID => {
+                    if let Some(target) = self.screen.focus_target(id) {
+                        to = Some(Some(target));
+                        key = Some(target);
+                    }
                 }
                 // Out of the window (the core blurred it, its `onBlur`
                 // heard): let go without a second blur (#4757).

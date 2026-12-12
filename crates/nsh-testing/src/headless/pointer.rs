@@ -99,7 +99,25 @@ impl Headless {
         options: DragOptions,
     ) -> Result<(), String> {
         self.step(step_name("drag", selector, by, options));
-        self.drag_from(selector, by, false, options)
+        self.drag_from(selector, None, by, false, options)
+    }
+
+    // MagicTutor fork: 支持从视图局部坐标起拖（drag_at / drag_and_hold_at）及按住期间续拖多段（move_held）；退场条件：上游 Headless 原生支持局部起拖与续拖后可移除。
+    /// The step `dragAt(<selector>, <x>, <y>, <by>)`: [`Self::drag`] from
+    /// a point in the view `selector` names rather than its middle, for
+    /// drags whose start matters (selecting text from a character, a
+    /// divider away from its centre).
+    pub fn drag_at(
+        &mut self,
+        selector: &str,
+        at: Point<Points>,
+        by: Point<Points>,
+    ) -> Result<(), String> {
+        self.step(format!(
+            "dragAt({selector}, {}, {}, {}, {})",
+            at.x, at.y, by.x, by.y
+        ));
+        self.drag_from(selector, Some(at), by, false, DragOptions::default())
     }
 
     /// The step `dragAndHold(<selector>, <by>)`: [`Self::drag`] without the
@@ -112,7 +130,23 @@ impl Headless {
         options: DragOptions,
     ) -> Result<(), String> {
         self.step(step_name("dragAndHold", selector, by, options));
-        self.drag_from(selector, by, true, options)
+        self.drag_from(selector, None, by, true, options)
+    }
+
+    /// The step `dragAndHoldAt(<selector>, <x>, <y>, <by>)`:
+    /// [`Self::drag_and_hold`] from a point in the view rather than its
+    /// middle.
+    pub fn drag_and_hold_at(
+        &mut self,
+        selector: &str,
+        at: Point<Points>,
+        by: Point<Points>,
+    ) -> Result<(), String> {
+        self.step(format!(
+            "dragAndHoldAt({selector}, {}, {}, {}, {})",
+            at.x, at.y, by.x, by.y
+        ));
+        self.drag_from(selector, Some(at), by, true, DragOptions::default())
     }
 
     /// The step `drop()`: the finger [`Self::drag_and_hold`] left down
@@ -126,6 +160,31 @@ impl Headless {
             return Err("`drop()` comes after `dragAndHold`: no finger is down".into());
         }
         self.held_finger_lifted();
+        self.done()
+    }
+
+    // MagicTutor fork: 在 dragAndHold 期间沿新位移续拖多段，复用同一命中链、responder 与帧步进；退场条件：上游 Headless 原生支持 move_held 后可移除。
+    /// Continues the held finger along another segment without landing again.
+    /// Uses the same hit chain, responder, velocity and frame cadence as `drag`.
+    pub fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        self.step(format!("moveHeld({}, {})", by.x, by.y));
+        let mut finger = self.finger.take().ok_or("move_held needs a held finger")?;
+        if let Some(at) = finger.held_at.take() {
+            let still = self.clock.now().saturating_duration_since(at);
+            finger.time += still.as_secs_f64() * 1000.0;
+        }
+        let start = finger.at;
+        let frame = super::animation::FRAME.as_secs_f64() * 1000.0;
+        let steps = (by.x.abs().max(by.y.abs()) / DRAG_STEP).ceil().max(1.0) as u32;
+        for step in 1..=steps {
+            self.display_frame();
+            finger.time += frame;
+            let t = step as f32 / steps as f32;
+            self.finger_moved(&mut finger, point(start.x + by.x * t, start.y + by.y * t));
+            self.responder_granted(&mut finger);
+        }
+        finger.held_at = Some(self.clock.now());
+        self.finger = Some(finger);
         self.done()
     }
 
@@ -158,6 +217,7 @@ impl Headless {
     fn drag_from(
         &mut self,
         selector: &str,
+        at: Option<Point<Points>>,
         by: Point<Points>,
         held: bool,
         options: DragOptions,
@@ -183,9 +243,9 @@ impl Headless {
         let target = self.picked(pick, selector, "view")?;
         let bounds = self
             .screen
-            .bounds_in_root(target)
+            .visual_bounds_in_root(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
-        let start = bounds.center();
+        let start = at.map_or_else(|| bounds.center(), |at| bounds.origin + at);
         let chain = self.screen.chain(target);
         // A finger going down ends what a responder held before.
         self.screen.reset_js_block();
@@ -366,7 +426,12 @@ impl Headless {
             self.cancel_press(finger);
         }
         match finger.mode {
-            Mode::Pan(view) => self.animator.pan_moved(view, point(tx, ty)),
+            // MagicTutor fork: 在无窗口平移拖动手势移动期同步派发 PanMove 事件，使依赖 onPanMove 的交互可被无窗口测试覆盖；退场条件：上游 headless 拖动循环派发 PanMove 后可移除。
+            Mode::Pan(view) => {
+                self.animator.pan_moved(view, point(tx, ty));
+                let payload = self.pan_payload(view, point(tx, ty), finger);
+                self.send(view, EventKind::PanMove, payload);
+            }
             Mode::Scroll(view, from, origin) => {
                 let along = if self.scroll_horizontal(view) {
                     origin.x - at.x
@@ -417,13 +482,16 @@ impl Headless {
                     if let Some(kind) = press.press_in() {
                         self.send(press.target(kind), kind, EventPayload::None);
                     }
-                    let inside = self.screen.bounds_in_root(press.view).is_some_and(|b| {
-                        let r = PRESS_RETENTION;
-                        finger.at.x >= b.origin.x - r
-                            && finger.at.y >= b.origin.y - r
-                            && finger.at.x <= b.origin.x + b.size.width + r
-                            && finger.at.y <= b.origin.y + b.size.height + r
-                    });
+                    let inside = self
+                        .screen
+                        .visual_bounds_in_root(press.view)
+                        .is_some_and(|b| {
+                            let r = PRESS_RETENTION;
+                            finger.at.x >= b.origin.x - r
+                                && finger.at.y >= b.origin.y - r
+                                && finger.at.x <= b.origin.x + b.size.width + r
+                                && finger.at.y <= b.origin.y + b.size.height + r
+                        });
                     for kind in press.press_out(inside) {
                         self.send(press.target(kind), kind, EventPayload::None);
                     }
@@ -450,7 +518,14 @@ impl Headless {
                     Vec::new()
                 },
                 page: finger.at,
-                location: point(finger.at.x - finger.origin.x, finger.at.y - finger.origin.y),
+                // MagicTutor fork: 按祖先滚动缩放比例换算触摸点局部坐标（64acac031）；退场条件：上游 headless 触摸事件按缩放换算局部坐标后可移除。
+                location: {
+                    let zoom = self.screen.ancestor_zoom(finger.target);
+                    point(
+                        (finger.at.x - finger.origin.x) / zoom,
+                        (finger.at.y - finger.origin.y) / zoom,
+                    )
+                },
                 changed: true,
                 pointer_type: finger.pointer,
                 pressure: nsh_core::TouchPoint::default_pressure(phase, true),
@@ -638,29 +713,60 @@ impl Headless {
     pub fn hover(&mut self, selector: &str) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("hover({selector})"));
+        self.hover_impl(selector, &parsed, None, false)
+    }
+
+    // MagicTutor fork: 支持在视图局部坐标悬停（hover_at）以及以锚点视图偏移命中任意目标（hover_point）；退场条件：上游 Headless 原生提供 hover_at/hover_point 后可移除。
+    /// Moves the pointer to `at` (relative to `selector`'s top-left) and
+    /// delivers enter/leave/move events.
+    pub fn hover_at(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(format!("hoverAt({selector}, {}, {})", at.x, at.y));
+        self.hover_impl(selector, &parsed, Some(at), false)
+    }
+
+    /// Moves the mouse to a point relative to an anchor view and hit-tests
+    /// the destination, including points outside that view.
+    pub fn hover_point(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(format!("hoverPoint({selector}, {}, {})", at.x, at.y));
+        self.hover_impl(selector, &parsed, Some(at), true)
+    }
+
+    fn hover_impl(
+        &mut self,
+        selector: &str,
+        parsed: &Selector,
+        offset: Option<Point<Points>>,
+        hit_test: bool,
+    ) -> Result<(), String> {
         if self.pointer() != nsh_core::PointerType::Mouse {
             return Err(
                 "a phone has no mouse to hover with: open the app as a desktop or the web (`platform`)"
                     .into(),
             );
         }
-        let pick = self.screen.view(&parsed);
+        let pick = self.screen.view(parsed);
         let target = self.picked(pick, selector, "view")?;
         let bounds = self
             .screen
-            .bounds_in_root(target)
+            .visual_bounds_in_root(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
-        let at = bounds.center();
-        // A view around the target that takes the pointer hears it with the
-        // target inside (a chart's plot over its labels): only a view over
-        // it (a hit layer) takes its place.
-        let target = match self.screen.receives_pointer(target) {
-            true => target,
-            false => {
-                let hit = self.screen.hit_pointer_at(at, target);
-                match self.screen.chain(target).contains(&hit) {
-                    true => target,
-                    false => hit,
+        let at = offset.map_or_else(|| bounds.center(), |pt| bounds.origin + pt);
+        let target = if hit_test {
+            self.screen.hit_pointer_at(at, target)
+        } else {
+            // A view around the target that takes the pointer hears it with the
+            // target inside (a chart's plot over its labels): only a view over
+            // it (a hit layer) takes its place.
+            match self.screen.receives_pointer(target) {
+                true => target,
+                false => {
+                    let hit = self.screen.hit_pointer_at(at, target);
+                    match self.screen.chain(target).contains(&hit) {
+                        true => target,
+                        false => hit,
+                    }
                 }
             }
         };
@@ -699,10 +805,11 @@ impl Headless {
     fn mouse_at(&self, id: NodeId, at: Point<Points>) -> EventPayload {
         let origin = self
             .screen
-            .bounds_in_root(id)
+            .visual_bounds_in_root(id)
             .map_or(Point::default(), |b| b.origin);
+        let zoom = self.screen.ancestor_zoom(id);
         EventPayload::Mouse(nsh_core::MouseEvent::new(
-            point(at.x - origin.x, at.y - origin.y),
+            point((at.x - origin.x) / zoom, (at.y - origin.y) / zoom),
             at,
             self.held,
             None,

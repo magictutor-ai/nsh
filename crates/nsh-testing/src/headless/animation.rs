@@ -126,6 +126,14 @@ impl Animator {
         self.next = self.graph.animating().then(|| (next + FRAME).max(now));
     }
 
+    // MagicTutor fork: 将动画图求值后的 transform 槽位同步回 Screen，使无窗口视觉坐标命中反映当前动画位移/缩放；退场条件：上游 headless Screen 原生同步动画 transform 后可移除。
+    /// Applies the graph's evaluated transform slots to `screen`.
+    pub(crate) fn write_transforms(&mut self, screen: &mut crate::screen::Screen) {
+        self.graph.write(Some, |id, values, _| {
+            screen.set_anim_transform(id, values.transform)
+        });
+    }
+
     /// The animations that finished since the last call.
     pub(crate) fn take_finished(&mut self) -> Vec<Finished> {
         std::mem::take(&mut self.graph.finished)
