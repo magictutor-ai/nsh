@@ -13,7 +13,12 @@
 
 use std::{collections::HashMap, sync::OnceLock};
 
-use nsh_core::{SvgPaint, element::Painter, prelude::*};
+use nsh_core::{
+    SvgPaint,
+    canvas::{CanvasTextAlign, CanvasTextBaseline},
+    element::Painter,
+    prelude::*,
+};
 use ratex_font::FontId;
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_types::{Color as TexColor, DisplayItem, DisplayList, MathStyle, PathCommand};
@@ -233,23 +238,37 @@ fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
                 char_code,
                 color,
             } => {
-                let Some(face) = face(font) else {
-                    continue;
-                };
                 let id = FontId::parse(font).unwrap_or(FontId::MainRegular);
                 let ch = ratex_font::katex_ttf_glyph_char(id, *char_code);
-                let Some(glyph) = face.glyph_index(ch) else {
-                    continue;
-                };
-                let units = f32::from(face.units_per_em());
-                let mut outline = Outline {
-                    p: Some(paint(p, color).begin_path()),
-                    x: pt(*x),
-                    y: top + pt(*y),
-                    scale: size * *scale as f32 / units,
-                };
-                face.outline_glyph(glyph, &mut outline);
-                outline.p.take().expect("painter").fill()
+                // MagicTutor fork: KaTeX 字体缺失中文等字形时回退到系统字体 Canvas 绘制，避免公式内中文标注空白；退场条件：上游 ratex/math 渲染器原生支持缺字形系统字体回退。
+                if let Some(face) = face(font)
+                    && let Some(glyph) = face.glyph_index(ch)
+                {
+                    let units = f32::from(face.units_per_em());
+                    let mut outline = Outline {
+                        p: Some(paint(p, color).begin_path()),
+                        x: pt(*x),
+                        y: top + pt(*y),
+                        scale: size * *scale as f32 / units,
+                    };
+                    face.outline_glyph(glyph, &mut outline);
+                    outline.p.take().expect("painter").fill()
+                } else if let Some(fallback_ch) = char::from_u32(*char_code) {
+                    // CJK / non-Latin glyphs (e.g. `\text{...}`) are not in KaTeX TTFs
+                    // (or arrive with a non-KaTeX font tag): fall back to system sans-serif.
+                    let px_size = (size * *scale as f32).max(6.0);
+                    let font_css =
+                        format!("{px_size:.1}px \"PingFang SC\", \"Hiragino Sans GB\", sans-serif");
+                    let s = fallback_ch.to_string();
+                    paint(p.save(), color)
+                        .font(&font_css)
+                        .text_align(CanvasTextAlign::Left)
+                        .text_baseline(CanvasTextBaseline::Alphabetic)
+                        .fill_text(&s, pt(*x), top + pt(*y))
+                        .restore()
+                } else {
+                    p
+                }
             }
             DisplayItem::Line {
                 x,
@@ -349,7 +368,7 @@ fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
 }
 
 /// `tex` typeset and drawn at `size` points per em.
-pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
+pub fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
     Some(render(&typeset(tex, display)?, size, display))
 }
 

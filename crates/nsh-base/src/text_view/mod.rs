@@ -12,6 +12,7 @@ mod markdown;
 #[cfg(feature = "math")]
 mod math;
 mod parts;
+mod reveal;
 mod selection;
 mod tex_text;
 mod view;
@@ -21,6 +22,9 @@ mod view;
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
+// MagicTutor fork: 导出底层数学公式渲染入口 render_math_formula，供宿主在富文本公式节点中复用 KaTeX 渲染器；退场条件：上游公开公式渲染 API。
+#[cfg(feature = "math")]
+pub use self::math::formula as render_math_formula;
 pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
     document::{

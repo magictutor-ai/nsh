@@ -43,6 +43,10 @@ pub struct MarkdownNames {
     pub heading_level: String,
     /// Block quotes (`blockquote`).
     pub blockquote: String,
+    // MagicTutor fork: 支持 GFM Alert（[!NOTE]/[!TIP]/[!IMPORTANT]/[!WARNING]/[!CAUTION]）与 blockquote.alert 属性双向 Markdown 转换，用于笔记提示块持久化和导出；退场条件：上游 MarkdownNames 与序列化器原生支持 GFM Alert。
+    /// A GFM alert kind on a block quote (`alert`): `note`, `tip`,
+    /// `important`, `warning` or `caution`.
+    pub blockquote_alert: String,
     /// Fenced and indented code (`codeBlock`).
     pub code_block: String,
     /// The code block's language attribute (`language`).
@@ -86,6 +90,7 @@ impl Default for MarkdownNames {
             heading: "heading".into(),
             heading_level: "level".into(),
             blockquote: "blockquote".into(),
+            blockquote_alert: "alert".into(),
             code_block: "codeBlock".into(),
             code_language: "language".into(),
             horizontal_rule: "horizontalRule".into(),
@@ -865,7 +870,29 @@ impl Writer<'_> {
                 self.inline(node.content())
             )
         } else if name == n.blockquote {
-            prefix_lines(&self.blocks(node), "> ", ">")
+            let body = self.blocks(node);
+            let alert = node
+                .attrs()
+                .get(&n.blockquote_alert)
+                .and_then(Value::as_str)
+                .and_then(|kind| match kind {
+                    "note" => Some("[!NOTE]"),
+                    "tip" => Some("[!TIP]"),
+                    "important" => Some("[!IMPORTANT]"),
+                    "warning" => Some("[!WARNING]"),
+                    "caution" => Some("[!CAUTION]"),
+                    _ => None,
+                });
+            match alert {
+                Some(marker) => {
+                    let lines = std::iter::once(marker)
+                        .chain(body.lines())
+                        .collect::<Vec<_>>()
+                        .join("\n> ");
+                    format!("> {lines}")
+                }
+                None => prefix_lines(&body, "> ", ">"),
+            }
         } else if name == n.code_block {
             let text = node.text_content();
             let fence = "`".repeat(longest_run(&text, '`').max(2) + 1);
@@ -1294,6 +1321,48 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn gfm_alert_attribute_writes_as_a_literal_marker() {
+        use crate::rich_editor::model::AttrSpec;
+
+        let mut spec = starter::schema_spec();
+        let (_, blockquote) = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "blockquote")
+            .unwrap();
+        let mut alert = AttrSpec::default();
+        alert.default = Some(Value::Null);
+        blockquote.attrs.push(("alert".into(), alert));
+        let schema = Schema::new(spec).unwrap();
+        let paragraph = schema
+            .node(
+                "paragraph",
+                None,
+                Fragment::from(vec![schema.text("body", Vec::new())]),
+                Vec::new(),
+            )
+            .unwrap();
+        let mut attrs = Attrs::new();
+        attrs.insert("alert".into(), Value::from("tip"));
+        let quote = schema
+            .node(
+                "blockquote",
+                Some(attrs),
+                Fragment::from(vec![paragraph]),
+                Vec::new(),
+            )
+            .unwrap();
+        let doc = schema
+            .node("doc", None, Fragment::from(vec![quote]), Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            MarkdownFormat::default().serialize(&doc).unwrap(),
+            "> [!TIP]\n> body\n"
+        );
     }
 
     #[test]

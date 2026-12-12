@@ -448,10 +448,12 @@ impl RichEditorSession {
     }
 
     fn over(session: EditorSession, schema: Schema) -> Self {
+        // MagicTutor fork: 从 EditorSession 继承扩展注册的命名命令表，确保 Rust/JS 桥接层保留自定义扩展命令；退场条件：上游 RichEditorSession::over 原生读取 session.commands()。
+        let commands = session.commands();
         Self {
             session: session.clone(),
             schema,
-            commands: CommandRegistry::builtin(),
+            commands,
             hooks: HookRef::new(),
             pending: Arc::default(),
             subscriptions: std::rc::Rc::new(Subscriptions {
@@ -1164,11 +1166,11 @@ impl RichEditorApi {
             }
         }
         let state = EditorState::create(config).map_err(|e| e.to_string())?;
-        let mut editor =
-            RichEditorSession::over(EditorSession::new(state, NodeViews::new()), schema);
+        let session = EditorSession::new(state, NodeViews::new());
         if let Some(manager) = &manager {
-            editor.commands = manager.commands().clone();
+            session.set_commands(manager.commands().clone());
         }
+        let editor = RichEditorSession::over(session, schema);
         if let Some(entries) = &options.extensions {
             let views = extension_api::node_views_of(entries, &editor.schema)?;
             if !views.is_empty() {
@@ -2030,5 +2032,76 @@ mod tests {
             ..RichPluginSpec::default()
         };
         assert!(plugins_of(&bad, &schema).is_err());
+    }
+
+    #[test]
+    fn session_to_js_preserves_attached_extension_commands_and_node_views() {
+        use crate::rich_editor::{
+            commands::command,
+            extensions::{Extension, ExtensionManager, kit},
+            model::Node,
+            view::{NodeView, NodeViewCx},
+        };
+        use nsh_core::prelude::*;
+        use std::sync::Arc;
+
+        struct CustomCardView;
+        impl NodeView for CustomCardView {
+            fn create(&self, _cx: &NodeViewCx, _node: &Node) -> AnyElement {
+                view().into_element()
+            }
+        }
+
+        let custom = Extension::new("customCommands").add_commands(|_| {
+            vec![(
+                "setQuoteBanner".into(),
+                Arc::new(|_args: &JsonValue, _schema: &Schema| {
+                    Ok(command(|state, dispatch| {
+                        let Some(heading) = state.schema().node_type("heading") else {
+                            return false;
+                        };
+                        let mut tr = state.tr();
+                        let from = state.selection().from();
+                        let to = state.selection().to();
+                        let mut attrs = std::collections::BTreeMap::new();
+                        attrs.insert("level".to_owned(), JsonValue::from(3));
+                        if tr.set_block_type(from, to, &heading, Some(attrs)).is_err() {
+                            return false;
+                        }
+                        if let Some(dispatch) = dispatch {
+                            dispatch(tr);
+                        }
+                        true
+                    }))
+                }),
+            )]
+        });
+        let manager = ExtensionManager::with_core(vec![kit::starter_kit(), custom]).unwrap();
+        let schema = manager.schema().clone();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(manager.plugins()))
+                .unwrap();
+        let session =
+            EditorSession::new(state, NodeViews::new()).with_commands(manager.commands().clone());
+        session.insert_node_view("blockquote", Arc::new(CustomCardView));
+        assert!(session.node_views().get("blockquote").is_some());
+
+        let js = RichEditorSession::over(session.clone(), schema);
+        let custom_cmd = js
+            .command(&RichCommand::named("setQuoteBanner", JsonValue::Null))
+            .expect("attached custom extension command must survive session_to_js");
+        assert!(session.run(&custom_cmd));
+        let level3 = std::collections::BTreeMap::from([("level".to_owned(), JsonValue::from(3))]);
+        assert!(session.is_active(Some("heading"), Some(level3)));
+
+        let heading_cmd = js
+            .command(&RichCommand::named(
+                "setHeading",
+                serde_json::json!({ "level": 2 }),
+            ))
+            .expect("extension-registered setHeading command must survive session_to_js");
+        assert!(session.run(&heading_cmd));
+        let level2 = std::collections::BTreeMap::from([("level".to_owned(), JsonValue::from(2))]);
+        assert!(session.is_active(Some("heading"), Some(level2)));
     }
 }

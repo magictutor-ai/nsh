@@ -1,6 +1,10 @@
 //! The `TextView` component: a [`Document`] shown with the primitives.
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use nsh_core::{
     ResizeMode,
@@ -498,6 +502,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     let math_loaded = signal(false);
+    // MagicTutor fork: 流式逐字 60fps 淡入动画的共享时钟与跨块接力排队状态；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    let reveal_clock = RevealClock::new();
+    let reveal_clock_cleanup = reveal_clock.clone();
+    cleanup(move || reveal_clock_cleanup.stop());
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
         document,
@@ -555,6 +563,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             |row: &Row| BlockKey::of(row.index, &row.block),
             move |row, _| {
                 let plugins = row_plugins.clone();
+                // MagicTutor fork: 每个块行持有独立的逐字淡入批次状态并共享文档级 RevealClock；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                let is_streaming_mount = props.options.get_untracked().streaming;
+                let reveal_state = Rc::new(RefCell::new(RowRevealState::new(
+                    is_streaming_mount,
+                    reveal_clock.clone(),
+                )));
                 // The runs of a long list this row has shown (`deferred_list`):
                 // kept by the row, so a render of it again keeps them shown.
                 let shown = ShownRuns::default();
@@ -589,7 +603,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
                 });
                 view().__pass_position(true).child(dynamic(move || {
-                    let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+                    let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
                     if !is_terminal()
                         && props.options.get().streaming
                         && cx.caret.is_none()
@@ -604,6 +618,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         return cx.streaming_code(row, code, shape);
                     }
                     let row = row.get();
+                    // MagicTutor fork: 推进当前块的流式逐字淡入批次并绑定帧时钟与字符游标；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                    let streaming = props.options.get().streaming;
+                    let (active_batches, tick) = reveal_state.borrow_mut().advance(
+                        block_char_count(&row.block),
+                        streaming,
+                        row.last,
+                    );
+                    cx.reveal_batches = active_batches;
+                    cx.reveal_tick = tick;
+                    cx.reveal_cursor.set(0);
                     cx.task.set(row.tasks_before);
                     if !props.options.get().streaming
                         && let Some(list) = cx.deferred_list(&row, &shown)
@@ -711,6 +735,8 @@ impl std::fmt::Debug for CodeHighlighter {
     }
 }
 
+use super::reveal::{RevealBatch, RevealClock, RowRevealState, block_char_count};
+
 /// What the blocks of one run are made with: the props read.
 #[derive(Clone)]
 struct Cx {
@@ -754,6 +780,10 @@ struct Cx {
     links: TextViewLinks,
     context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
+    // MagicTutor fork: 当前块活跃淡入批次、共享帧时钟与全局字符游标；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    reveal_batches: Vec<RevealBatch>,
+    reveal_tick: Signal<u64>,
+    reveal_cursor: Rc<Cell<usize>>,
 }
 
 impl Cx {
@@ -791,7 +821,63 @@ impl Cx {
             links: props.links.get(),
             context_menu: props.context_menu.get(),
             scope,
+            reveal_batches: Vec::new(),
+            reveal_tick: signal(0_u64),
+            reveal_cursor: Rc::new(Cell::new(0)),
         }
+    }
+
+    // MagicTutor fork: 按活跃淡入批次切分文本并驱动 text_color alpha 60fps 线性淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    fn revealed_text(&self, s: &str) -> Text {
+        let len_chars = s.chars().count();
+        let base = self.reveal_cursor.get();
+        let end = base + len_chars;
+        self.reveal_cursor.set(end);
+
+        if self.reveal_batches.is_empty() || len_chars == 0 {
+            return text(s.to_owned());
+        }
+        let first_active = self.reveal_batches[0].start_char;
+        if end <= first_active {
+            return text(s.to_owned());
+        }
+
+        let mut offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+        offsets.push(s.len());
+
+        let tick = self.reveal_tick;
+        let mut container = text("");
+        let mut local = 0_usize;
+        for batch in &self.reveal_batches {
+            if batch.end_char <= base + local {
+                continue;
+            }
+            if batch.start_char >= end {
+                break;
+            }
+            let rel_start = batch.start_char.saturating_sub(base).min(len_chars);
+            let rel_end = batch.end_char.saturating_sub(base).min(len_chars);
+            if rel_start > local {
+                container = container.child(text(s[offsets[local]..offsets[rel_start]].to_owned()));
+            }
+            if rel_end > rel_start {
+                let b = *batch;
+                container = container.child(
+                    text(s[offsets[rel_start]..offsets[rel_end]].to_owned()).text_color(
+                        move || {
+                            let _ = tick.get();
+                            let a = b.alpha_at(Instant::now());
+                            theme().foreground.opacity(a)
+                        },
+                    ),
+                );
+                local = rel_end;
+            }
+        }
+        if local < len_chars {
+            container = container.child(text(s[offsets[local]..].to_owned()));
+        }
+        container
     }
 
     /// `tex` typeset, when it can be now.
@@ -2296,7 +2382,7 @@ impl Cx {
 
     fn inline(&self, inline: &Inline, key: &str) -> AnyElement {
         match inline {
-            Inline::Text { text: t } => text(t.clone()).into_element(),
+            Inline::Text { text: t } => self.revealed_text(t).into_element(),
             Inline::Strong { content } => self
                 .part(
                     self.span(content, key).font_weight(FontWeight::SEMIBOLD),
@@ -2356,10 +2442,10 @@ impl Cx {
                 .part(self.span(content, key).text_size(px(13.0)), Part::Small)
                 .into_element(),
             Inline::Code { code } => self
-                .part(code_span(text(code.clone())), Part::Code)
+                .part(code_span(self.revealed_text(code)), Part::Code)
                 .into_element(),
             Inline::Keyboard { text: keys } => self
-                .part(code_span(text(keys.clone())), Part::Keyboard)
+                .part(code_span(self.revealed_text(keys)), Part::Keyboard)
                 .into_element(),
             Inline::Link {
                 url,

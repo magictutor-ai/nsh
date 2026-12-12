@@ -140,6 +140,7 @@ fn doc_text(doc: &Node) -> String {
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let session = props.session.clone().expect("a session");
+    let escapes = signal(0);
     let read = {
         let session = session.clone();
         move || {
@@ -176,7 +177,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     .editor(session)
                     .size_full()
                     .on_change(move |_: &_| shown.set(on_change()))
-                    .on_selection_change(move |_: &_| shown.set(on_select())),
+                    .on_selection_change(move |_: &_| shown.set(on_select()))
+                    .on_escape(move || escapes.update(|count| *count += 1)),
             ),
         )
         .child(text(move || format!("Doc {:?}", shown.get().0)))
@@ -184,6 +186,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Types {}", shown.get().2)))
         .child(text(move || format!("Bold {}", shown.get().3)))
         .child(text(move || format!("Sel {}", shown.get().4)))
+        .child(text(move || format!("Escapes {}", escapes.get())))
         .child(text("Ready"))
 }
 

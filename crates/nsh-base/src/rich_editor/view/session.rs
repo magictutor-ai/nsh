@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::node_view::NodeView;
 use crate::rich_editor::{
-    commands::{BoxCommand, helpers, tiptap::FOCUS_META},
+    commands::{BoxCommand, CommandRegistry, helpers, tiptap::FOCUS_META},
     formats::{DomParser, slice_from_text},
     model::{Attrs, Slice},
     state::{EditorState, StateError, Transaction, TransactionOrigin},
@@ -277,6 +277,9 @@ pub enum ViewRequest {
     /// The block drag ended: the block drops at the drop cursor, or stays
     /// selected when it never left its place.
     EndDrag,
+    // MagicTutor fork: 允许外部取消进行中的块拖拽而不改动文档；退场条件：上游 ViewRequest 原生支持 CancelDrag。
+    /// Cancel a block drag without dropping the block.
+    CancelDrag,
     /// Measure where the content is on the page again, for the page
     /// queries (`page_coords_at_pos`): what is around it may have moved.
     Place,
@@ -288,6 +291,7 @@ pub(crate) type ViewHook = Arc<dyn Fn(ViewRequest) + Send + Sync>;
 struct Inner {
     state: EditorState,
     node_views: NodeViews,
+    commands: Arc<CommandRegistry>,
     dispatch: Option<DispatchTransaction>,
     subscribers: Vec<(SubscriptionId, Subscriber)>,
     views: Vec<(SubscriptionId, ViewHook)>,
@@ -331,6 +335,7 @@ impl EditorSession {
             inner: Mutex::new(Inner {
                 state,
                 node_views,
+                commands: CommandRegistry::builtin(),
                 dispatch: None,
                 subscribers: Vec::new(),
                 views: Vec::new(),
@@ -342,6 +347,24 @@ impl EditorSession {
             focused: AtomicBool::new(false),
             editable: AtomicBool::new(true),
         }))
+    }
+
+    // MagicTutor fork: 允许将扩展注册的自定义命令表绑定到 EditorSession 并沿 Rust/JS 通道保留，支持扩展命令直接通过 session 调用；退场条件：上游 EditorSession 原生持有并传递扩展 CommandRegistry。
+    /// Attaches the extension-resolved `commands` for this session's named command
+    /// calls (`chain()`, `command()`, `can()` across Rust and JS).
+    pub fn with_commands(self, commands: Arc<CommandRegistry>) -> Self {
+        self.lock().commands = commands;
+        self
+    }
+
+    /// Replaces the named command registry of this session.
+    pub fn set_commands(&self, commands: Arc<CommandRegistry>) {
+        self.lock().commands = commands;
+    }
+
+    /// The named commands attached to this session (`CommandRegistry::builtin()` by default).
+    pub fn commands(&self) -> Arc<CommandRegistry> {
+        self.lock().commands.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -364,6 +387,14 @@ impl EditorSession {
     /// render again).
     pub fn set_node_views(&self, node_views: NodeViews) {
         self.lock().node_views = node_views;
+        let state = self.state();
+        self.notify(&state);
+    }
+
+    // MagicTutor fork: 支持按节点名增量注册/替换单个 NodeView 而无需重建整张表；退场条件：上游 EditorSession 原生提供 insert_node_view。
+    /// Adds or replaces one node view without disturbing the others.
+    pub fn insert_node_view(&self, name: impl Into<String>, view: Arc<dyn NodeView>) {
+        self.lock().node_views.insert(name, view);
         let state = self.state();
         self.notify(&state);
     }
@@ -689,6 +720,12 @@ impl EditorSession {
     /// A block drag ended: the block drops at the drop cursor.
     pub fn end_drag(&self) {
         self.request(ViewRequest::EndDrag);
+    }
+
+    // MagicTutor fork: 供宿主取消块拖拽并清除落点指示器；退场条件：上游 EditorSession 原生提供 cancel_drag。
+    /// Clears the drop indicator and leaves the document as it was.
+    pub fn cancel_drag(&self) {
+        self.request(ViewRequest::CancelDrag);
     }
 
     /// Calls `subscriber` with every new state from now on.

@@ -26,6 +26,7 @@ use nsh_core::{
 use serde_json::Value;
 
 use super::{
+    BubbleMenuAnchor,
     controller::{BlockItem, Rv},
     geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
@@ -94,6 +95,30 @@ fn rect(b: Bounds<Points>) -> View {
         .pointer_events(PointerEvents::None)
 }
 
+// MagicTutor fork: 计算气泡菜单对齐框，SelectionHead 保持水平居中于选区 head 并覆盖完整选区高度；退场条件：上游 RichEditor 原生支持 BubbleMenuAnchor::SelectionHead。
+/// The box a bubble menu is placed against. `SelectionHead` keeps the
+/// menu's horizontal centre on the selection's moving head while using
+/// the full selection height for top/bottom flipping.
+fn bubble_menu_anchor_box(
+    anchor: BubbleMenuAnchor,
+    selection: Option<Bounds<Points>>,
+    head: Option<Bounds<Points>>,
+) -> Option<Bounds<Points>> {
+    let selection = selection?;
+    match anchor {
+        BubbleMenuAnchor::Selection => Some(selection),
+        BubbleMenuAnchor::SelectionHead => Some(
+            head.map(|head| {
+                Bounds::new(
+                    Point::new(head.origin.x, selection.origin.y),
+                    Size::new(px(0.0), selection.size.height),
+                )
+            })
+            .unwrap_or(selection),
+        ),
+    }
+}
+
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
@@ -119,6 +144,15 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // the root insets both together and the sink stays in the viewport's
     // coordinates. Both use `flex_auto` so an editor without a height is as
     // tall as its document, and past its `max-height` it scrolls.
+    // MagicTutor fork: auto_height 模式下省略内部 ScrollView 直接展开文档并延迟挂载 sink，供画布卡片复用外层视口滚动；退场条件：上游 RichEditor 原生支持 auto_height 与延迟挂载 sink。
+    if rv.props.auto_height.get() {
+        return root
+            .flex_shrink(0.)
+            .on_layout(move |b: &Bounds<Points>| layout_rv.viewport.set(b.size))
+            .child(content(rv.clone()))
+            .child(sink_slot(rv))
+            .into_element();
+    }
     let viewport = view()
         .relative()
         .flex_auto()
@@ -141,9 +175,9 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                 })
                 .child(content(rv.clone())),
         )
-        .child(sink(rv.clone()));
+        .child(sink_slot(rv.clone()));
     if desktop {
-        return root.child(viewport);
+        return root.child(viewport).into_element();
     }
     // On a touch screen, the viewport and the handles' layer over it in a
     // box that does not clip (its corners, the root's inside its borders
@@ -151,14 +185,16 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // clips, stays a box of its own when the app styles none of its layout:
     // laid out through, the box would fill the editor's parent rather than
     // the editor (an editor without a height in a `flex: 1` column).
-    root.own_box().child(
-        view()
-            .relative()
-            .flex_auto()
-            .parent_corners()
-            .child(viewport)
-            .child(handle_layer(rv)),
-    )
+    root.own_box()
+        .child(
+            view()
+                .relative()
+                .flex_auto()
+                .parent_corners()
+                .child(viewport)
+                .child(handle_layer(rv)),
+        )
+        .into_element()
 }
 
 /// The layer the touch selection's handles are in: over the viewport, in
@@ -211,11 +247,27 @@ fn content(rv: Rv) -> impl IntoElement {
     let claim = rv.clone();
     let placed = rv.clone();
     let height = rv.content_height;
+    // MagicTutor fork: 暴露文档内容区稳定 test_id 并支持 auto_height 下的 flex_shrink 与 ContentSizeChange 上报；退场条件：上游 RichEditor 原生支持 content_test_id 与 auto_height。
+    let extent_cx = rv.cx;
+    let auto_height = rv.props.auto_height;
+    let content_id = rv.props.content_test_id.get_untracked();
+    let last_width = std::cell::Cell::new(f32::NAN);
     part(
         view()
+            .test_id(content_id.as_deref().unwrap_or("rich-editor-content"))
             .element_ref(&rv.content)
+            .flex_shrink(move || if auto_height.get() { 0_f32 } else { 1_f32 })
             .on_layout(move |b: &Bounds<Points>| {
-                height.set(b.size.height);
+                if last_width.replace(b.size.width.0) != b.size.width.0
+                    || height.get_untracked() != b.size.height
+                {
+                    height.set(b.size.height);
+                    if auto_height.get_untracked() {
+                        extent_cx.emit(super::RichEditorEvent::ContentSizeChange {
+                            content_size: b.size,
+                        });
+                    }
+                }
                 placed.place();
             })
             .relative()
@@ -424,7 +476,13 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
+                // MagicTutor fork: 气泡菜单按 bubble_menu_anchor 计算定位框并支持自定义安全边距与稳定 test_id；退场条件：上游 RichEditor 原生支持 bubble_menu_anchor/margin。
+                let b = bubble_menu_anchor_box(
+                    rv.props.bubble_menu_anchor.get(),
+                    rv.selection_box(),
+                    rv.caret_rect(),
+                )
+                .unwrap_or_default();
                 let at = |key: StyleKey, value: Points| {
                     let value = key.number_value(value.0);
                     (key, value.unwrap_or(PropertyValue::Default))
@@ -440,6 +498,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 )
             };
             let box_ = view()
+                .test_id("rich-editor-bubble-anchor")
                 .element_ref(&anchor)
                 .absolute()
                 .pointer_events(PointerEvents::None)
@@ -449,6 +508,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 .placement(props.bubble_menu_placement)
                 .align(Align::Center)
                 .offset(props.bubble_menu_offset)
+                .margin(props.bubble_menu_margin)
                 .child(props.bubble_menu.place(|slot| slot));
             [box_.into_element(), menu.into_element()]
         },
@@ -2191,27 +2251,43 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             if let Some(token) = token {
                 *span.style() = token.style();
             }
-            span.app_class(move || {
-                props.classes.with(|c| {
-                    let mut list: Vec<String> = marks
-                        .iter()
-                        .flat_map(|m| parts::mark_classes(c, m))
-                        .collect();
-                    list.extend(classes.iter().cloned());
-                    parts::join(list)
+            let rendered = span
+                .app_class(move || {
+                    props.classes.with(|c| {
+                        let mut list: Vec<String> = marks
+                            .iter()
+                            .flat_map(|m| parts::mark_classes(c, m))
+                            .collect();
+                        list.extend(classes.iter().cloned());
+                        parts::join(list)
+                    })
                 })
-            })
-            .inline_style(move || {
-                props.styles.with(|s| {
-                    let list: Vec<Style> = style_marks
-                        .iter()
-                        .flat_map(|m| parts::mark_styles(s, m))
-                        .collect();
-                    merge_styles(&list)
+                .inline_style({
+                    let style_marks = style_marks.clone();
+                    move || {
+                        props.styles.with(|s| {
+                            let list: Vec<Style> = style_marks
+                                .iter()
+                                .flat_map(|m| parts::mark_styles(s, m))
+                                .collect();
+                            merge_styles(&list)
+                        })
+                    }
                 })
-            })
-            .when_some(hint, |t, hint| t.child(hint))
-            .into_element()
+                .when_some(hint, |t, hint| t.child(hint));
+            // MagicTutor fork: 只读态下点击带 link mark 的文本直接调用 open_url 打开外部链接，避免阅读笔记卡片时链接无法点击；退场条件：上游 RichEditor 在只读态原生处理链接点击打开。
+            if !props.editable.get()
+                && let Some((href, _)) = link_destination(&style_marks)
+            {
+                rendered
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |_: &()| {
+                        drop(nsh_core::element::open_url(href.to_string()));
+                    })
+                    .into_element()
+            } else {
+                rendered.into_element()
+            }
         }
         Piece::Leaf { node, text, .. } => {
             let SpanKey::Leaf(ordinal, _) = first.key else {
@@ -2524,12 +2600,15 @@ fn selection_rects(rv: Rv, id: u64) -> impl IntoElement {
         rects
             .get()
             .into_iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(index, b)| {
+                // MagicTutor fork: 为每个选区高亮矩形暴露稳定 test_id，供 CUA 核验多行选区几何；退场条件：上游 RichEditor 原生为选区矩形提供稳定 test_id。
                 part(
                     rect(b).bg(move || theme().selection()),
                     &rv,
                     Part::Selection,
                 )
+                .test_id(&format!("rich-editor-selection-{index}"))
             })
             .collect::<Vec<_>>()
     })
@@ -2659,6 +2738,19 @@ fn caret(rv: Rv) -> impl IntoElement {
     })
 }
 
+// MagicTutor fork: 只读态下延迟挂载原生 InputPad sink，仅在可编辑、自动聚焦或请求聚焦时挂载，大幅降低大量只读笔记卡片的原生输入控件开销；退场条件：上游 RichEditor 在只读态原生延迟挂载 sink。
+/// Mounts the hidden input sink only while editing or when focus/autofocus
+/// requests it, so read-only editors pay no native input cost.
+fn sink_slot(rv: Rv) -> impl IntoElement {
+    let props = rv.props;
+    let want = rv.want_focus;
+    let focused = rv.focused;
+    when(
+        move || props.editable.get() || props.auto_focus.get() || focused.get() || want.get(),
+        move || sink(rv.clone()),
+    )
+}
+
 /// The native input that takes typed text and input methods, kept at the
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
@@ -2731,10 +2823,20 @@ fn sink(rv: Rv) -> impl IntoElement {
     let moved = rv.clone();
     let trackpad = rv.clone();
     let text = rv.clone();
+    // MagicTutor fork: 支持 input_test_id 暴露稳定无障碍身份，并在延迟挂载的 sink 首次 Layout 时消费 focus_pending；退场条件：上游 RichEditor 原生支持 input_test_id 与延迟聚焦。
+    let layout_focus = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
     input()
+        .when_some(props.input_test_id.get_untracked(), |el, id| {
+            el.test_id(&id)
+        })
         .element_ref(&rv.input)
+        .on(EventKind::Layout, move |_: &EventPayload| {
+            if layout_focus.focus_pending.replace(false) {
+                layout_focus.input.focus();
+            }
+        })
         .focusable(true)
         .absolute()
         .left(move || Length::from(at.get().x))

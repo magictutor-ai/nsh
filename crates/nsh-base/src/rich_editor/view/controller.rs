@@ -28,7 +28,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
+    RichEditorScrollOptions, RichEditorSelection, RichEditorSelectionDrag, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
@@ -436,6 +436,9 @@ pub(crate) struct Rv {
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
+    // MagicTutor fork: 配合只读态延迟挂载 InputPad sink，记录焦点请求与挂载后待消费的聚焦标记；退场条件：上游 RichEditor 原生支持只读态延迟挂载 sink。
+    pub(crate) want_focus: Signal<bool>,
+    pub(crate) focus_pending: Rc<Cell<bool>>,
     pub(crate) blink: Signal<bool>,
     pub(crate) composition: Signal<Option<String>>,
     pub(crate) sink_value: Signal<String>,
@@ -484,6 +487,9 @@ pub(crate) struct Rv {
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
+    // MagicTutor fork: 追踪指针拖选状态，用于去重派发 SelectionDragChange；退场条件：上游 RichEditor 原生支持 SelectionDragChange。
+    /// A pointer is down and has extended the selection since it pressed.
+    selection_dragging: Rc<Cell<bool>>,
     /// Pending scrolling state and in-flight slot measurement count.
     scroll_wait: Rc<Cell<ScrollWait>>,
     /// Component owner used to schedule post-layout `after_answer` scrolls.
@@ -573,6 +579,8 @@ impl Rv {
             doc_frames_pending: Rc::default(),
             notified: signal(0),
             focused: signal(false),
+            want_focus: signal(false),
+            focus_pending: Rc::default(),
             blink: signal(true),
             composition: signal(None),
             sink_value: signal(String::new()),
@@ -598,6 +606,7 @@ impl Rv {
             content_height: signal(px(0.0)),
             document_size: signal(Size::default()),
             autoscroll: Rc::default(),
+            selection_dragging: Rc::default(),
             scroll_wait: Rc::default(),
             scroll_owner: Owner::current(),
             mounted_window: Rc::default(),
@@ -688,6 +697,8 @@ impl Rv {
                         }
                         ViewRequest::DragTo(page) => rv.drag_to(page),
                         ViewRequest::EndDrag => rv.release(),
+                        // MagicTutor fork: 响应 session.cancel_drag()，清除块拖拽与落点指示器而不改动文档；退场条件：上游 ViewRequest 原生支持 CancelDrag。
+                        ViewRequest::CancelDrag => rv.cancel_block_drag(),
                         ViewRequest::Place => rv.place(),
                     }
                 }
@@ -1278,6 +1289,8 @@ impl Rv {
         if self.some_hook(&state, |p, d| {
             p.handle_text_input(&state, from, to, text, d)
         }) {
+            // MagicTutor fork: input rule 消费原始 Markdown 语法后立即清空隐藏 sink，避免残留 "# " 或 "**" 导致辅助功能与下次 IME 组合失步；退场条件：上游 handle_text_input 命中后自动清空 sink。
+            self.empty_sink();
             return;
         }
         let mut tr = state.tr();
@@ -1314,7 +1327,7 @@ impl Rv {
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
         let holds_context = sink_holds_context();
-        let (edit, replaced, composed, astray) = {
+        let (edit, replaced, display, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
             // What the sink was set to when emptied: nothing, or on iOS the
             // text before the caret.
@@ -1346,7 +1359,13 @@ impl Rv {
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, None, sink.composition.is_some(), !aligned)
+                (
+                    edit,
+                    None,
+                    text.to_owned(),
+                    sink.composition.is_some(),
+                    !aligned,
+                )
             } else {
                 let set_prefix = common_prefix(&set, text);
                 // The platform dropped the latest value set: the text still
@@ -1371,6 +1390,13 @@ impl Rv {
                             && (old.len() > set_prefix || (set_prefix == 0 && old.is_empty()))
                     })
                     .max_by_key(String::len);
+                // MagicTutor fork: AppKit 可能在清空 sink 生效前先派发下一次 ChangeText；当目标值本应为空且命中旧前缀时，仅向 sink_value 展示新输入后缀，避免旧语法残留到 AX 值；退场条件：上游在 stale emptied 命中时同步剥离旧前缀显示值。
+                let display = match (&matched, set.is_empty()) {
+                    (Some(old), true) if text.starts_with(old.as_str()) => {
+                        text[old.len()..].to_owned()
+                    }
+                    _ => text.to_owned(),
+                };
                 let (base, caret) = match matched {
                     Some(old) => {
                         let len = old.len();
@@ -1390,10 +1416,10 @@ impl Rv {
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, replaced, sink.composition.is_some(), false)
+                (edit, replaced, display, sink.composition.is_some(), false)
             }
         };
-        self.sink_value.set(text.to_owned());
+        self.sink_value.set(display);
         // Reported here, not in `text_input`: a soft keyboard's text reaches
         // the editor only through the sink, and `text_input` also takes the
         // app's own `insertText`, which is not the user typing.
@@ -1950,6 +1976,8 @@ impl Rv {
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
             }
+            // MagicTutor fork: 向宿主派发 Escape 事件，供内嵌编辑器退出编辑态；退场条件：上游 RichEditor 原生派发 Escape 事件。
+            self.cx.emit(RichEditorEvent::Escape);
             return;
         }
         // Plain Tab / Shift-Tab that no node view, plugin, or keymap handled
@@ -3149,6 +3177,8 @@ impl Rv {
         let Some(drag) = self.drag.borrow().clone() else {
             return;
         };
+        // MagicTutor fork: 指针拖动进入选区扩展态时通知宿主；退场条件：上游 RichEditor 原生派发 SelectionDragChange。
+        self.set_selection_dragging(true);
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
         let at = Point::new(page.x + drag.shift.x, page.y + drag.shift.y + scrolled);
         if let Some(moving) = &drag.moving {
@@ -3303,6 +3333,8 @@ impl Rv {
     /// The press ended: a drag that moves the selection drops it where
     /// the drop cursor is, or selects as a press when it never moved.
     pub(crate) fn release(&self) {
+        // MagicTutor fork: 释放指针时结束选区拖拽态；退场条件：上游 RichEditor 原生派发 SelectionDragChange。
+        self.set_selection_dragging(false);
         if self.table_dragging() {
             return self.table_release();
         }
@@ -3330,6 +3362,14 @@ impl Rv {
                 }
             }
         }
+    }
+
+    // MagicTutor fork: 取消块拖拽并复位落点指示器，不提交任何文档变更；退场条件：上游 ViewRequest 原生支持 CancelDrag。
+    fn cancel_block_drag(&self) {
+        self.set_selection_dragging(false);
+        self.autoscroll.borrow_mut().stop();
+        self.drag.borrow_mut().take();
+        self.drop_at.set(None);
     }
 
     /// Widens a selection across sibling blocks to cover them whole.
@@ -3487,11 +3527,19 @@ impl Rv {
 
     // Focus and the caret.
 
+    // MagicTutor fork: 只读态延迟挂载 sink 时先置 want_focus/focus_pending，若原生节点已存在则立即聚焦，否则在 sink Layout 后消费；退场条件：上游 RichEditor 原生支持延迟挂载 sink。
     pub(crate) fn focus(&self) {
-        self.input.focus();
+        self.focus_pending.set(true);
+        self.want_focus.set(true);
+        if self.input.node().is_some() {
+            self.focus_pending.set(false);
+            self.input.focus();
+        }
     }
 
     pub(crate) fn blur(&self) {
+        self.focus_pending.set(false);
+        self.want_focus.set(false);
         self.input.blur();
     }
 
@@ -3507,6 +3555,9 @@ impl Rv {
             RichEditorEvent::Blur
         });
         if !focused {
+            self.focus_pending.set(false);
+            self.want_focus.set(false);
+            self.set_selection_dragging(false);
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();
@@ -3515,6 +3566,16 @@ impl Rv {
             self.end_floating_cursor();
         }
         self.restart_blink();
+    }
+
+    // MagicTutor fork: 选区拖拽状态去重广播；退场条件：上游 RichEditor 原生支持 SelectionDragChange。
+    fn set_selection_dragging(&self, dragging: bool) {
+        if self.selection_dragging.replace(dragging) == dragging {
+            return;
+        }
+        self.cx.emit(RichEditorEvent::SelectionDragChange(
+            RichEditorSelectionDrag { dragging },
+        ));
     }
 
     /// Whether the viewport is being resized: it changed size less than

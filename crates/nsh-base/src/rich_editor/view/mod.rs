@@ -45,9 +45,29 @@ pub use self::{
 };
 use crate::rich_editor::state::EditorState;
 
+// MagicTutor fork: 气泡菜单支持按选区头端水平对齐（同时保留选区整行垂直范围），供划词工具栏贴合光标移动端弹出；退场条件：上游 RichEditor 原生支持 BubbleMenuAnchor::SelectionHead。
+/// What a rich editor's bubble menu is aligned to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+pub enum BubbleMenuAnchor {
+    /// The box around the whole selection. This keeps the historical
+    /// Tiptap-style behavior.
+    #[default]
+    Selection,
+    /// The selection head's horizontal position, spanning the first row
+    /// through the last row of the selection. Top and bottom placement can
+    /// therefore share one anchor: a menu above the selection opens off
+    /// its first row, while a menu below it opens off its last row.
+    SelectionHead,
+}
+
 /// A rich text editor over a document the schema defines.
 #[derive(Clone, Copy, PartialEq, Props)]
 pub struct RichEditorProps {
+    // MagicTutor fork: 允许富文本卡片在外部画布滚动容器内自适应文档高度（不嵌套内部 ScrollView）；退场条件：上游 RichEditor 原生支持 auto_height 无内滚模式。
+    /// Grow to the document's measured height without an internal scroll view.
+    /// The owning canvas keeps viewport scrolling and a user minimum height.
+    #[prop(default)]
+    pub auto_height: Prop<bool>,
     /// The editor the view shows and edits, shared with the app's code
     /// (its state, commands, node views). Taken when the view is made: a
     /// new session needs a new view (a `key`).
@@ -120,6 +140,11 @@ pub struct RichEditorProps {
     pub styles: Prop<RichEditorStyles>,
     /// What screen readers call the editor.
     pub accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 暴露文档内容区与隐藏原生输入框的稳定 test_id，供 CUA 自动化定位与聚焦验证；退场条件：上游 RichEditor 原生暴露 content_test_id/input_test_id。
+    /// Stable identity of the document area exposed to native accessibility.
+    pub content_test_id: Prop<Option<SharedString>>,
+    /// Stable identity of the native input that receives keyboard focus.
+    pub input_test_id: Prop<Option<SharedString>>,
     /// Shows the input accessory with this `nativeID` over the keyboard
     /// while the editor has the focus (`input_accessory_view`, TS
     /// `InputAccessoryView` of `nsh/mobile`; iOS), as `Input`'s
@@ -145,6 +170,11 @@ pub struct RichEditorProps {
     /// there is no room, in an overlay that follows the text as it
     /// scrolls. It looks like nothing: the app's content is the menu.
     pub bubble_menu: Prop<Option<Slot>>,
+    // MagicTutor fork: 气泡菜单对齐锚点与视口安全边距，支持 SelectionHead 与自定义安全边距；退场条件：上游 RichEditor 原生支持 bubble_menu_anchor/bubble_menu_margin。
+    /// The part of the selection the bubble menu is placed against
+    /// (default its whole selection box).
+    #[prop(default = BubbleMenuAnchor::Selection)]
+    pub bubble_menu_anchor: Prop<BubbleMenuAnchor>,
     /// Where the bubble menu goes against the selection (default
     /// `"top"`; it flips to the other side without room).
     #[prop(default = Placement::Top)]
@@ -159,6 +189,10 @@ pub struct RichEditorProps {
     /// in the content box's points, where `nodeRect` and `coordsAtPos`
     /// answer.
     pub content_layer: Prop<Option<Slot>>,
+    /// The distance the bubble menu keeps from the root view's safe area
+    /// (default 8).
+    #[prop(default = px(8.0))]
+    pub bubble_menu_margin: Prop<Points>,
 }
 
 /// A change of a `RichEditor`'s document. The document itself is read on
@@ -246,6 +280,23 @@ impl RichEditorSelection {
     }
 }
 
+// MagicTutor fork: 暴露文档实测尺寸与选区拖拽状态事件载荷，供笔记画布同步卡片高度并在拖选期间抑制气泡菜单闪烁；退场条件：上游 RichEditor 原生提供对应事件与载荷。
+/// Measured document extent, including all native text and image blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+pub struct RichEditorContentSize {
+    /// Content width in layout points.
+    pub width: f32,
+    /// Content height in layout points.
+    pub height: f32,
+}
+
+/// A pointer drag that is extending the selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+pub struct RichEditorSelectionDrag {
+    /// The pointer is down and has changed the selection since it pressed.
+    pub dragging: bool,
+}
+
 /// How [`RichEditorApi::scroll_to_position`] places a document position.
 #[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -302,6 +353,10 @@ pub enum RichEditorEvent {
     /// The selection changed.
     #[args(selection)]
     SelectionChange(RichEditorSelection),
+    // MagicTutor fork: 通知宿主指针是否正处于选区拖拽中，避免拖选过程中过早弹出气泡工具栏；退场条件：上游 RichEditor 原生派发 SelectionDragChange 事件。
+    /// The pointer began or ended extending the selection.
+    #[args(drag)]
+    SelectionDragChange(RichEditorSelectionDrag),
     /// Files were pasted (images, files copied in a file manager): the
     /// selection is where the app inserts them.
     #[args(paste)]
@@ -310,6 +365,11 @@ pub enum RichEditorEvent {
     Focus,
     /// The editor lost the focus.
     Blur,
+    // MagicTutor fork: 未被插件或 IME 消费的 Escape 通知宿主，用于画布内嵌卡片的提交/退出编辑边界；退场条件：上游 RichEditor 原生派发 Escape 事件。
+    /// Escape reached the editor without an active input-method composition.
+    /// Plugins and node views get the key first; the owning surface can use
+    /// this event for its commit or cancel boundary.
+    Escape,
     /// An input method started or ended composition in this view. Reports
     /// only state transitions, after the session and composition are
     /// updated; a cancel can end composition without a document change.

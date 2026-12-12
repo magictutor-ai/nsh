@@ -465,13 +465,19 @@ fn apply_transaction(history: &HistoryState, old: &EditorState, tr: &Transaction
     }
     if tr.add_to_history() {
         let composition = tr.get_meta("composition").and_then(Value::as_i64);
+        let continues_composition =
+            composition.is_some() && history.prev_composition == composition;
+        // MagicTutor fork: 在进入/退出 IME 组合输入或切换 composition id 边界强制切分 undo 历史组，避免中英文混输被合并成单步撤销；退场条件：上游 history 扩展在 IME 组合边界自动切分 undo 组。
+        let composition_boundary = history.prev_composition != composition;
         let new_group = history.prev_time == 0
             || (!appended
-                // A change outside a composition never matches the last
-                // one (ProseMirror's -1), so only IME input stays grouped.
-                && (composition.is_none() || history.prev_composition != composition)
-                && (history.prev_time + options.new_group_delay_ms < tr.time
-                    || !is_adjacent_to(tr, history.prev_ranges.as_deref())));
+                // Every composition id is one event. Entering or leaving a
+                // composition also starts a new event, even when recent
+                // adjacent typing would otherwise be grouped by the delay.
+                && (composition_boundary
+                    || (!continues_composition
+                        && (history.prev_time + options.new_group_delay_ms < tr.time
+                            || !is_adjacent_to(tr, history.prev_ranges.as_deref())))));
         let prev_ranges = if appended {
             map_ranges(history.prev_ranges.as_deref(), &tr.mapping)
         } else {
@@ -482,9 +488,7 @@ fn apply_transaction(history: &HistoryState, old: &EditorState, tr: &Transaction
         history.undone = Branch::default();
         history.prev_ranges = prev_ranges;
         history.prev_time = tr.time;
-        if composition.is_some() {
-            history.prev_composition = composition;
-        }
+        history.prev_composition = composition;
         return history;
     }
     if let Some(rebased) = tr.get_meta("rebased").and_then(Value::as_u64) {
@@ -715,6 +719,14 @@ mod tests {
         apply(state, tr)
     }
 
+    fn compose_at(state: &EditorState, text: &str, time: u64, composition: i64) -> EditorState {
+        let mut tr = state.tr();
+        tr.insert_text(text, None, None);
+        tr.set_time(time);
+        tr.set_meta("composition", Value::from(composition));
+        apply(state, tr)
+    }
+
     fn new_state() -> EditorState {
         let schema = starter::schema();
         let config =
@@ -753,6 +765,32 @@ mod tests {
         let closed = apply(&abc, tr);
         let abcd = type_at(&closed, "d", 5010);
         assert_eq!(undo_depth(&abcd), 3, "close_history starts an event");
+    }
+
+    #[test]
+    fn composition_boundaries_start_new_history_events() {
+        let start = new_state();
+        let plain = type_at(&start, "ab", 1000);
+        assert_eq!(undo_depth(&plain), 1);
+
+        let composed = compose_at(&plain, "日本", 1100, 1);
+        assert_eq!(
+            undo_depth(&composed),
+            2,
+            "starting a composition starts one event even beside recent typing"
+        );
+        let plain_again = type_at(&composed, "cd", 1200);
+        assert_eq!(
+            undo_depth(&plain_again),
+            3,
+            "typing after a composition starts its own event"
+        );
+        let second_composition = compose_at(&plain_again, "語", 1300, 2);
+        assert_eq!(
+            undo_depth(&second_composition),
+            4,
+            "a new composition id starts a new event"
+        );
     }
 
     #[test]
