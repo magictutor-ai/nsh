@@ -136,6 +136,11 @@ pub struct DockTab {
     pub closable: bool,
     /// Its group is zoomed.
     pub zoomed: bool,
+    // MagicTutor fork: 拖拽预览需要源标签的实测尺寸，避免浮动预览与原标签尺寸跳变；退场条件：上游 DockTab 原生透传拖拽预览尺寸。
+    /// Source tab width while rendering a drag preview, otherwise zero.
+    pub drag_width: f32,
+    /// Source tab height while rendering a drag preview, otherwise zero.
+    pub drag_height: f32,
 }
 
 /// Where a drag would land, as `renderDropIndicator` renders it.
@@ -187,6 +192,13 @@ impl Default for DockInfo {
 pub struct DockPanelOptions {
     /// The panel's key.
     pub id: PanelId,
+    // MagicTutor fork: 暴露标签的自定义无障碍名称与稳定 test_id，供 CUA 自动化精确定位与语义断言；退场条件：上游 DockPanelOptions 原生支持 tab_label/tab_test_id。
+    /// The application-facing name announced for the tab.
+    #[prop(skip_none)]
+    pub tab_label: Option<SharedString>,
+    /// The application's stable test id for the tab.
+    #[prop(skip_none)]
+    pub tab_test_id: Option<SharedString>,
     /// It may be closed (default true).
     #[prop(skip_none)]
     pub closable: Option<bool>,
@@ -275,11 +287,20 @@ pub struct DockAreaProps {
     /// A panel's content, keyed by its id: it keeps its state as the panel
     /// moves between groups and docks.
     pub render_panel: Prop<Option<Renderer<DockPanel>>>,
+    // MagicTutor fork: 允许标签组共享单个统一内容视图并限制拖拽仅在标签栏重排，满足阅读器多文档单宿主视图架构；退场条件：上游 DockArea 原生支持 render_group_content。
+    /// A single content view for each tab group, shared by all its tabs.
+    /// Receives the group id (zero in compact mode) and confines tab drops
+    /// to tab bars. When set, the displayed panel's renderer is unused.
+    pub render_group_content: Prop<Option<Renderer<u64>>>,
     /// What a tab shows (the panel's key without one); the area makes it
     /// the tab: a press selects it, a drag moves it. It is one view inside
     /// the tab, so a row of a title and a close button is a `flex-row` view
     /// of them.
     pub render_tab: Prop<Option<Renderer<DockTab>>>,
+    // MagicTutor fork: 在标签列表末尾、可拖拽标签外部挂载操作区（如新建标签按钮）；退场条件：上游 DockArea 原生支持按 group id 渲染 tab_bar_end。
+    /// Content following the tabs, outside every draggable tab. Receives
+    /// the stable group id (zero for the combined compact bar).
+    pub render_tab_bar_end: Prop<Option<Renderer<u64>>>,
     /// The toolbar at the end of a tab group's tab bar, given its displayed
     /// tab: that panel's actions (as a GPUI dock panel's toolbar buttons).
     pub render_toolbar: Prop<Option<Renderer<DockTab>>>,
@@ -310,6 +331,25 @@ pub struct DockAreaProps {
     /// The style of each tab bar.
     #[prop(default)]
     pub tab_bar_style: Prop<Style>,
+    // MagicTutor fork: 桌面浏览器级标签栏交互（压缩不滚动、双域宽分配、重排缓动、按下即选、栏内约束拖拽）；退场条件：上游 DockArea 原生支持同类标签栏交互策略。
+    /// Shrink tabs to share the bar when their requested widths exceed it
+    /// (default false). Tabs remain in one fixed row; the bar never scrolls.
+    #[prop(default)]
+    pub tab_bar_shrink: Prop<bool>,
+    /// Explicit two-domain width allocation for regular horizontal tab bars.
+    /// Unset keeps the app's intrinsic and flex sizing.
+    pub tab_sizing: Prop<Option<super::DockTabSizing>>,
+    /// Use a quadratic ease-out reorder animation of this duration in
+    /// milliseconds. Without a value, tabs use the default spring.
+    pub tab_reorder_duration_ms: Prop<Option<f32>>,
+    /// Select tabs on press-down rather than release. Cancelling a drag
+    /// restores the selection from before that press.
+    #[prop(default)]
+    pub tab_select_on_press_down: Prop<bool>,
+    /// While dragging over the source horizontal bar, constrain the preview
+    /// to its baseline and edges and omit the pane drop indicator there.
+    #[prop(default)]
+    pub tab_drag_in_bar: Prop<bool>,
     /// The classes of each tab (`selected:` for the displayed one).
     pub tab_class: Prop<Option<SharedString>>,
     /// The style of each tab.
@@ -413,6 +453,14 @@ pub struct DockAreaApi {
 
 #[methods]
 impl DockAreaApi {
+    // MagicTutor fork: 实时查询标签拖拽或落位动画是否进行中，供宿主在交互期间抑制 hover 高亮闪烁；退场条件：上游 DockAreaApi 原生暴露 tab_motion_active。
+    /// Whether a tab is being dragged or its drop/cancel preview is settling.
+    /// Reads the live signals so custom tab styles can suppress hover until
+    /// the entire pointer interaction has finished.
+    pub fn tab_motion_active(&self) -> bool {
+        self.a.drag.with(Option::is_some) || self.a.settling.with(Option::is_some)
+    }
+
     /// The layout shown.
     pub fn layout(&self) -> DockAreaLayout {
         self.a.area.get_untracked().to_layout()
@@ -443,8 +491,61 @@ impl DockAreaApi {
     /// nothing beside it.
     pub fn close_panel(&self, panel: PanelId) {
         if self.a.has_panel("closePanel", &panel) {
+            // MagicTutor fork: 非指针关闭立即解除标签宽冻结；退场条件：上游 DockArea 原生支持双域标签宽冻结策略。
+            let group = self
+                .a
+                .area
+                .with_untracked(|area| area.group_of_panel(panel.as_str()));
+            self.a.refs.with(|refs| {
+                for refs in refs.iter().filter(|refs| refs.group == group) {
+                    if let Some(sizing) = refs.sizing {
+                        sizing.frozen.set(None);
+                    }
+                }
+            });
             self.a.close(&panel);
         }
+    }
+
+    // MagicTutor fork: 指针点击关闭标签时按 Chrome/Safari 习惯冻结剩余标签宽度，保持后续关闭按钮位置不变，指针离开关闭区再解冻；退场条件：上游 DockArea 原生支持指针关闭冻结。
+    /// Close a tab from a pointer action, keeping following close targets
+    /// in place until the pointer leaves the bar's closing region.
+    pub fn close_panel_from_pointer(&self, panel: PanelId) {
+        if !self.a.has_panel("closePanelFromPointer", &panel)
+            || !untracked(|| self.a.closable(&panel))
+        {
+            return;
+        }
+        let group = self.a.area.with_untracked(|area| {
+            area.group_of_panel(panel.as_str())
+                .and_then(|node| area.group(node))
+        });
+        if let (Some(group), Some(policy)) = (group, self.a.props.tab_sizing.get_untracked()) {
+            let refs = self.a.refs.with(|refs| {
+                refs.iter()
+                    .find(|refs| refs.group == Some(group.node))
+                    .cloned()
+            });
+            if let Some(sizing) = refs.and_then(|refs| refs.sizing) {
+                let panels: Vec<_> = group
+                    .panels
+                    .iter()
+                    .filter(|panel| untracked(|| self.a.visible(panel)))
+                    .collect();
+                if let Some(index) = panels.iter().position(|id| **id == panel) {
+                    let active = group
+                        .active()
+                        .and_then(|active| panels.iter().position(|id| **id == *active))
+                        .unwrap_or(0);
+                    sizing.frozen.set(policy.after_pointer_close(
+                        &sizing.widths.get_untracked(),
+                        index,
+                        active,
+                    ));
+                }
+            }
+        }
+        self.a.close(&panel);
     }
 
     /// Moves panel `panel` to `target` (a panel the area does not hold yet
@@ -610,7 +711,25 @@ pub(crate) struct TabDrag {
     pub(crate) source: Option<NodeId>,
     /// The pointer, in the root view's coordinates.
     pub(crate) pointer: Point<Points>,
+    // MagicTutor fork: 记录拖拽起点、源标签几何、按下前激活面板以及异步测量中的延迟落位，防止快速拖放因测量未完成而静默取消；退场条件：上游 TabDrag 原生维护这些字段。
+    pub(crate) origin: Point<Points>,
+    pub(crate) source_bounds: Option<Bounds<Points>>,
+    pub(crate) original_active: Option<PanelId>,
+    pub(crate) measuring: bool,
+    pub(crate) pending_drop: Option<Point<Points>>,
     pub(crate) target: Option<DropAt>,
+}
+
+// MagicTutor fork: 标签放下/取消后的落位缓动状态与相邻标签布局补偿；退场条件：上游 DockArea 原生支持拖拽预览落位动画。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettlingTab {
+    pub(crate) panel: PanelId,
+    pub(crate) source_bounds: Bounds<Points>,
+    pub(crate) start: Point<Points>,
+    pub(crate) target: Option<Point<Points>>,
+    pub(crate) generation: u64,
+    pub(crate) committed: bool,
+    pub(crate) layout_offsets: Vec<(PanelId, Point<Points>)>,
 }
 
 /// Where a drag would land.
@@ -619,6 +738,10 @@ pub(crate) struct DropAt {
     pub(crate) group: NodeId,
     pub(crate) side: Option<Placement>,
     pub(crate) index: Option<usize>,
+    // MagicTutor fork: 记录视觉标签栏内的槽位索引，供实时重排位移动画与双域宽补偿计算；退场条件：上游 DropAt 原生区分视觉栏槽位。
+    /// The slot among every tab in the visual bar. It differs from
+    /// `index` in compact mode, where one bar lists several groups.
+    pub(crate) bar_index: Option<usize>,
     /// The group's content frame, in the root view's coordinates.
     pub(crate) content: Bounds<Points>,
     /// Over a tab bar (`index` some): the insertion line at the slot, in
@@ -635,6 +758,14 @@ pub(crate) struct GroupRefs {
     pub(crate) bar: ElementRef,
     pub(crate) content: Option<ElementRef>,
     pub(crate) tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    // MagicTutor fork: 关联该标签组的双域宽度与关闭冻结状态；退场条件：上游 DockArea 原生内置双域宽分配。
+    pub(crate) sizing: Option<GroupTabSizing>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GroupTabSizing {
+    pub(crate) frozen: Signal<Option<f32>>,
+    pub(crate) widths: Memo<Vec<f32>>,
 }
 
 /// A group's measured views, in the root view's coordinates.
@@ -661,6 +792,8 @@ pub(crate) type AreaEmit = Rc<dyn Fn(DockAreaEvent)>;
 /// What the area's views and listeners share (`Copy`: handles).
 #[derive(Clone, Copy)]
 pub(crate) struct AreaCx {
+    // MagicTutor fork: 保留组件 Owner 供取消拖拽后的异步测量任务在有效响应式作用域内 spawn；退场条件：上游 AreaCx 原生处理落位异步测量作用域。
+    pub(crate) owner: Owner,
     pub(crate) props: DockAreaProps,
     emit: Stored<AreaEmit>,
     /// The user resizes the splits and the docks by their handles. Off for
@@ -672,6 +805,9 @@ pub(crate) struct AreaCx {
     own: Signal<Area>,
     pub(crate) zoomed: Signal<Option<NodeId>>,
     pub(crate) drag: Signal<Option<TabDrag>>,
+    // MagicTutor fork: 拖拽落位动画状态与拖拽代次计数，防止异步测量竞态污染后续拖拽；退场条件：上游 DockArea 原生支持落位动画与代次防护。
+    pub(crate) settling: Signal<Option<SettlingTab>>,
+    pub(crate) drag_generation: Stored<u64>,
     pub(crate) zones: Stored<Vec<Zone>>,
     pub(crate) refs: Stored<Vec<GroupRefs>>,
     pub(crate) compact: Memo<bool>,
@@ -723,6 +859,7 @@ impl AreaCx {
         });
         let emit: AreaEmit = Rc::new(emit);
         Self {
+            owner: Owner::current(),
             props,
             emit: stored(emit),
             resizable,
@@ -730,6 +867,8 @@ impl AreaCx {
             own,
             zoomed: signal(None),
             drag: signal(None),
+            settling: signal(None),
+            drag_generation: stored(0),
             zones: stored(Vec::new()),
             refs: stored(Vec::new()),
             compact,
@@ -829,6 +968,20 @@ impl AreaCx {
             self.emit(DockAreaEvent::PanelRemove(panel));
         }
         true
+    }
+
+    // MagicTutor fork: 读取指定面板的 DockPanelOptions（供标签读取 tab_label 与 tab_test_id）；退场条件：上游 DockPanelOptions 原生暴露标签身份与无障碍名。
+    pub(crate) fn options(self, panel: &PanelId) -> DockPanelOptions {
+        self.props.panels.with(|panels| {
+            panels
+                .iter()
+                .find(|p| p.id == *panel)
+                .cloned()
+                .unwrap_or_else(|| DockPanelOptions {
+                    id: panel.clone(),
+                    ..Default::default()
+                })
+        })
     }
 
     /// Panel `panel`'s flag `flag` (tracked): on unless `panels` lists the
@@ -966,6 +1119,14 @@ impl AreaCx {
     /// (each edge once, deactivations first), and the zoom ending with its
     /// group.
     fn watch(self) {
+        // MagicTutor fork: 标签拖拽期间绑定全局 Escape 取消拖拽并还原按下前激活标签；退场条件：上游 DockArea 原生支持 Escape 取消拖拽。
+        let dragging = computed(move || self.drag.with(Option::is_some));
+        crate::keys::bind_while_when(
+            move || dragging.get(),
+            nsh_core::keymap::When::Always,
+            &[("escape", false, ())],
+            move |_| self.cancel_drag(),
+        );
         effect(move || {
             self.area.with(|_| ());
             self.pending.replace(None);
@@ -1458,17 +1619,59 @@ fn end_dock_drag(a: AreaCx, placement: DockPlacement, raw: Points) {
 /// [`AreaCx::indicator_shown`] (a region run again would keep its node and
 /// its place), so it stays on top (the indicator's outline would cross the
 /// dragged tab's label in a terminal).
+// MagicTutor fork: 拖拽预览支持源标签几何对齐、落位缓动动画、drag_width/drag_height 透传与稳定 test_id("dock-drag-preview")；退场条件：上游 DockArea 原生支持拖拽预览落位动画与尺寸透传。
 fn drag_preview(a: AreaCx) -> AnyElement {
     let shown = computed(move || {
-        a.drag.with(|drag| drag.is_some()) && a.props.render_drag_preview.with(Option::is_some)
+        a.drag.with(|drag| {
+            drag.as_ref()
+                .is_some_and(|drag| drag.source_bounds.is_some())
+        }) || a.settling.with(Option::is_some)
     });
-    let dragged = computed(move || a.drag.with(|drag| drag.as_ref().map(|d| d.panel.clone())));
+    let shown = computed(move || shown.get() && a.props.render_drag_preview.with(Option::is_some));
+    let dragged = computed(move || {
+        a.drag
+            .with(|drag| drag.as_ref().map(|d| d.panel.clone()))
+            .or_else(|| {
+                a.settling
+                    .with(|settling| settling.as_ref().map(|settling| settling.panel.clone()))
+            })
+    });
     let x = animated_value(0.0);
     let y = animated_value(0.0);
     effect(move || {
-        if let Some(at) = a.drag.with(|drag| drag.as_ref().map(|d| d.pointer)) {
+        if let Some(at) = a
+            .drag
+            .with(|drag| drag.as_ref().map(|drag| a.preview_origin(drag)))
+        {
             x.set(at.x.0);
             y.set(at.y.0);
+            return;
+        }
+        if let Some(settling) = a.settling.get() {
+            let Some(target) = settling.target else {
+                x.set(settling.start.x.0);
+                y.set(settling.start.y.0);
+                return;
+            };
+            let duration = if reduce_motion() {
+                0.0
+            } else {
+                a.props.tab_reorder_duration_ms.get().unwrap_or(0.0)
+            };
+            let easing = Easing::Curve(Curve::Quad, EaseMode::Out);
+            let horizontal = x.timing(target.x.0, duration, easing);
+            let vertical = y.timing(target.y.0, duration, easing);
+            spawn(async move {
+                let _ = horizontal.await;
+                let _ = vertical.await;
+                if a.settling.with_untracked(|current| {
+                    current
+                        .as_ref()
+                        .is_some_and(|current| current.generation == settling.generation)
+                }) {
+                    a.settling.set(None);
+                }
+            });
         }
     });
     // One row while the drag shows its preview, keyed by the indicator's
@@ -1491,7 +1694,22 @@ fn preview(
     x: AnimatedValue,
     y: AnimatedValue,
 ) -> impl IntoElement {
+    let size = computed(move || {
+        a.drag
+            .with(|drag| {
+                drag.as_ref()
+                    .and_then(|drag| drag.source_bounds.map(|bounds| bounds.size))
+            })
+            .or_else(|| {
+                a.settling.with(|settling| {
+                    settling
+                        .as_ref()
+                        .map(|settling| settling.source_bounds.size)
+                })
+            })
+    });
     overlay()
+        .test_id("dock-drag-preview")
         .pointer_events(PointerEvents::None)
         .focusable(false)
         .left(Points::ZERO)
@@ -1500,7 +1718,11 @@ fn preview(
         .bind_translate_y(&y)
         .child(dynamic(move || {
             let panel = dragged.get()?;
-            let tab = untracked(|| super::tab_group::tab_value(a, &panel))?;
+            let mut tab = untracked(|| super::tab_group::tab_value(a, &panel))?;
+            if let Some(size) = size.get() {
+                tab.drag_width = size.width.0;
+                tab.drag_height = size.height.0;
+            }
             a.props
                 .render_drag_preview
                 .get()

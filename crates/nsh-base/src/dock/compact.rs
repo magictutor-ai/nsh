@@ -40,7 +40,7 @@ use super::{
     dock_area::{AreaCx, DockInfo, DockTab, GroupRefs, dock_key, region},
     layout::PanelId,
     state::DockPlacement,
-    tab_group::{panel_slot, shown_of, tab, tab_value},
+    tab_group::{group_content, panel_slot, shown_of, tab, tab_bar, tab_value},
 };
 use crate::popup::{SheetMotion, bottom_panel_max_height, keyboard_lift};
 
@@ -85,6 +85,7 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
         bar: element_ref(),
         content: None,
         tabs: Rc::default(),
+        sizing: None,
     };
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
@@ -104,37 +105,34 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                 .min_h(px(0.0))
                 .app_class(a.props.group_class)
                 .inline_style(a.props.group_style)
-                .child(
-                    view()
-                        .role(AccessibilityRole::Tablist)
-                        .element_ref(&refs.bar)
-                        .app_class(a.props.tab_bar_class)
-                        .inline_style(a.props.tab_bar_style)
-                        .child(super::tab_group::prefix(a, current))
-                        .child(super::tab_group::tab_strip(
-                            strip,
-                            each(
-                                move || tabs.get(),
-                                |panel: &PanelId| panel.clone(),
-                                move |panel, index| {
-                                    let id = panel.get_untracked();
-                                    let value = {
-                                        let id = id.clone();
-                                        computed(move || {
-                                            tab_value(a, &id).map(|tab| DockTab {
-                                                index: index.get(),
-                                                active: shown.with(|s| s.as_ref() == Some(&id)),
-                                                ..tab
-                                            })
-                                        })
-                                    };
-                                    tab(a, id, None, value, content, tab_refs.clone(), strip)
-                                },
-                            ),
-                        ))
-                        // The group shown: the bar's tabs are every group's.
-                        .child(super::tab_group::toolbar(a, current)),
-                )
+                // MagicTutor fork: 复用统一 tab_bar 与 render_group_content，确保紧凑模式同样支持 tab_bar_end 与单宿主内容视图；退场条件：上游 DockArea 原生支持 render_tab_bar_end 与 render_group_content。
+                .child(tab_bar(
+                    a,
+                    refs.bar,
+                    None,
+                    None,
+                    None,
+                    current,
+                    strip,
+                    each(
+                        move || tabs.get(),
+                        |panel: &PanelId| panel.clone(),
+                        move |panel, index| {
+                            let id = panel.get_untracked();
+                            let value = {
+                                let id = id.clone();
+                                computed(move || {
+                                    tab_value(a, &id).map(|tab| DockTab {
+                                        index: index.get(),
+                                        active: shown.with(|s| s.as_ref() == Some(&id)),
+                                        ..tab
+                                    })
+                                })
+                            };
+                            tab(a, id, None, value, content, tab_refs.clone(), strip, None)
+                        },
+                    ),
+                ))
                 .child(
                     view()
                         .role(AccessibilityRole::TabPanel)
@@ -145,17 +143,30 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                         .element_ref(&content)
                         .app_class(a.props.content_class)
                         .inline_style(a.props.content_style)
-                        .child(each(
-                            move || panels.get(),
-                            |panel: &PanelId| panel.clone(),
-                            move |panel, _| {
-                                let id = panel.get_untracked();
-                                let me = id.clone();
-                                panel_slot(a, id, move || shown.with(|s| s.as_ref() == Some(&me)))
-                            },
-                        ))
+                        .child(
+                            when(
+                                move || a.props.render_group_content.get().is_some(),
+                                move || group_content(a, 0),
+                            )
+                            .otherwise(move || {
+                                each(
+                                    move || panels.get(),
+                                    |panel: &PanelId| panel.clone(),
+                                    move |panel, _| {
+                                        let id = panel.get_untracked();
+                                        let me = id.clone();
+                                        panel_slot(a, id, move || {
+                                            shown.with(|s| s.as_ref() == Some(&me))
+                                        })
+                                    },
+                                )
+                            }),
+                        )
                         .child(when(
-                            move || panels.with(Vec::is_empty),
+                            move || {
+                                a.props.render_group_content.get().is_none()
+                                    && panels.with(Vec::is_empty)
+                            },
                             move || {
                                 dynamic(move || {
                                     a.props

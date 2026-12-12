@@ -51,6 +51,7 @@ use super::{
     dock_area::{AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag, Zone},
     drag::{DropPlaceholderBounds, split_placement_at},
     layout::{InsertTarget, NodeId, PanelId},
+    tab_drag::{move_tab_value, reorder_offset},
 };
 
 /// How far the pointer moves on a tab before it drags it.
@@ -84,6 +85,8 @@ pub(crate) fn tab_value(a: AreaCx, panel: &PanelId) -> Option<DockTab> {
         active: shown_of(a, &group).as_ref() == Some(panel),
         closable: a.closable(panel),
         zoomed: a.zoomed.get() == Some(group.node),
+        drag_width: 0.0,
+        drag_height: 0.0,
     })
 }
 
@@ -158,11 +161,41 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
             .collect::<Vec<_>>()
     });
     let shown = computed(move || group.with(|g| g.as_ref().and_then(|g| shown_of(a, g))));
+    // MagicTutor fork: 双域标签宽分配与指针关闭宽冻结状态，窗口缩宽或指针离开关闭区时自动解冻；退场条件：上游 DockArea 原生支持双域标签宽分配。
+    let bar_width = signal(0.0);
+    let bar_height = signal(0.0);
+    let frozen = signal(None::<f32>);
+    let previous_width = stored(0.0);
+    effect(move || {
+        let width = bar_width.get();
+        if previous_width.replace(width) != width {
+            frozen.set(None);
+        }
+    });
+    let widths = computed(move || {
+        let panels = tabs.get();
+        let active = shown
+            .get()
+            .and_then(|panel| panels.iter().position(|id| *id == panel))
+            .unwrap_or(0);
+        a.props
+            .tab_sizing
+            .get()
+            .map(|policy| {
+                policy.widths(
+                    panels.len(),
+                    active,
+                    frozen.get().unwrap_or(bar_width.get()).min(bar_width.get()),
+                )
+            })
+            .unwrap_or_default()
+    });
     let refs = GroupRefs {
         group: Some(node),
         bar: element_ref(),
         content: Some(element_ref()),
         tabs: Rc::default(),
+        sizing: Some(super::dock_area::GroupTabSizing { frozen, widths }),
     };
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
@@ -175,30 +208,47 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
         .min_h(px(0.0))
         .app_class(a.props.group_class)
         .inline_style(a.props.group_style)
-        .child(
-            view()
-                .role(AccessibilityRole::Tablist)
-                .element_ref(&refs.bar)
-                .app_class(a.props.tab_bar_class)
-                .inline_style(a.props.tab_bar_style)
-                .child(prefix(a, group))
-                .child(tab_strip(
-                    strip,
-                    each(
-                        move || tabs.get(),
-                        |panel: &PanelId| panel.clone(),
-                        move |panel, _| {
-                            let id = panel.get_untracked();
-                            let value = {
-                                let id = id.clone();
-                                computed(move || tab_value(a, &id))
-                            };
-                            tab(a, id, Some(node), value, content, tab_refs.clone(), strip)
-                        },
-                    ),
-                ))
-                .child(toolbar(a, group)),
-        )
+        .on_mouse_leave(move |_: &MouseEvent| frozen.set(None))
+        .on_mouse_move(move |event: &MouseEvent| {
+            if frozen.get_untracked().is_some()
+                && (event.position.y.0 < 0.0
+                    || event.position.y.0 > bar_height.get_untracked() + 40.0
+                    || event.position.x.0 < 0.0
+                    || event.position.x.0 > bar_width.get_untracked() + 60.0)
+            {
+                frozen.set(None);
+            }
+        })
+        .child(tab_bar(
+            a,
+            refs.bar,
+            Some(node),
+            Some(bar_width),
+            Some(bar_height),
+            group,
+            strip,
+            each(
+                move || tabs.get(),
+                |panel: &PanelId| panel.clone(),
+                move |panel, _| {
+                    let id = panel.get_untracked();
+                    let value = {
+                        let id = id.clone();
+                        computed(move || tab_value(a, &id))
+                    };
+                    tab(
+                        a,
+                        id,
+                        Some(node),
+                        value,
+                        content,
+                        tab_refs.clone(),
+                        strip,
+                        Some(widths),
+                    )
+                },
+            ),
+        ))
         .child(
             view()
                 .role(AccessibilityRole::TabPanel)
@@ -209,16 +259,82 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                 .element_ref(&content)
                 .app_class(a.props.content_class)
                 .inline_style(a.props.content_style)
-                .child(each(
-                    move || panels.get(),
-                    |panel: &PanelId| panel.clone(),
-                    move |panel, _| {
-                        let id = panel.get_untracked();
-                        let me = id.clone();
-                        panel_slot(a, id, move || shown.with(|s| s.as_ref() == Some(&me)))
-                    },
-                )),
+                .child(
+                    when(
+                        move || a.props.render_group_content.get().is_some(),
+                        move || group_content(a, node.as_u64()),
+                    )
+                    .otherwise(move || {
+                        each(
+                            move || panels.get(),
+                            |panel: &PanelId| panel.clone(),
+                            move |panel, _| {
+                                let id = panel.get_untracked();
+                                let me = id.clone();
+                                panel_slot(a, id, move || shown.with(|s| s.as_ref() == Some(&me)))
+                            },
+                        )
+                    }),
+                ),
         )
+        .into_element()
+}
+
+// MagicTutor fork: 统一标签组内容渲染器，供常规模式与紧凑模式复用；退场条件：上游 DockArea 原生支持 render_group_content。
+pub(crate) fn group_content(a: AreaCx, group: u64) -> impl IntoElement {
+    dynamic(move || {
+        a.props.render_group_content.get().map(|render| {
+            render
+                .render(format!("group-content-{group}"), group)
+                .flex_1()
+                .min_h(px(0.))
+        })
+    })
+}
+
+// MagicTutor fork: 统一标签栏容器，兼容上游 prefix/scroll-strip/toolbar 与 fork 的 tab_sizing/tab_bar_shrink/render_tab_bar_end；退场条件：上游 DockArea 原生支持非滚动定宽压缩与 tab_bar_end。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tab_bar(
+    a: AreaCx,
+    bar: ElementRef,
+    group_id: Option<NodeId>,
+    width: Option<Signal<f32>>,
+    height: Option<Signal<f32>>,
+    group: Memo<Option<Group>>,
+    strip: Signal<Option<Points>>,
+    content: AnyElement,
+) -> AnyElement {
+    let fixed_row =
+        untracked(|| a.props.tab_sizing.get().is_some() || a.props.tab_bar_shrink.get());
+    let tabs_el = if fixed_row {
+        content
+    } else {
+        tab_strip(strip, content)
+    };
+    view()
+        .role(AccessibilityRole::Tablist)
+        .element_ref(&bar)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            if let Some(width) = width {
+                width.set(bounds.size.width.0);
+            }
+            if let Some(height) = height {
+                height.set(bounds.size.height.0);
+            }
+        })
+        .app_class(a.props.tab_bar_class)
+        .inline_style(a.props.tab_bar_style)
+        .child(prefix(a, group))
+        .child(tabs_el)
+        .child(dynamic(move || {
+            a.props.render_tab_bar_end.get().map(|render| {
+                let gid = group_id.map_or(0, NodeId::as_u64);
+                render
+                    .render(format!("tab-bar-end-{gid}"), gid)
+                    .flex_shrink(0.0)
+            })
+        }))
+        .child(toolbar(a, group))
         .into_element()
 }
 
@@ -227,10 +343,13 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
 /// app's `renderPanel`. The placeholder is a grid of one cell, so what JS
 /// renders into it fills it.
 pub(crate) fn panel_slot(a: AreaCx, id: PanelId, shown: impl Fn() -> bool + 'static) -> View {
+    let shown = computed(shown);
     view()
         .absolute()
         .inset_0()
-        .style_when(move || !shown(), |s| s.hidden())
+        .style_when(move || !shown.get(), |s| s.hidden())
+        // MagicTutor fork: 隐藏非当前面板的辅助功能子树，避免 macOS AX 树暴露不可见标签页控件；退场条件：上游 DockArea 原生对隐藏 panel_slot 设置 accessibility_elements_hidden。
+        .accessibility_elements_hidden(move || !shown.get())
         .child(dynamic(move || {
             a.props.render_panel.get().map(|r| {
                 r.render(id.key().clone(), DockPanel { id: id.clone() })
@@ -290,9 +409,16 @@ pub(crate) fn drop_indicator(a: AreaCx) -> AnyElement {
             return None;
         }
         a.drag.with(|drag| {
-            drag.as_ref()
-                .and_then(|d| d.target)
-                .filter(|t| t.line.is_none())
+            drag.as_ref().and_then(|d| {
+                d.target
+                    .filter(|t| t.line.is_none())
+                    // MagicTutor fork: tab_drag_in_bar 模式下在源标签栏内重排时不显示面板落点遮罩；退场条件：上游 DockArea 原生支持栏内重排模式。
+                    .filter(|target| {
+                        !(a.props.tab_drag_in_bar.get()
+                            && d.source == Some(target.group)
+                            && target.bar_index.is_some())
+                    })
+            })
         })
     });
     when(
@@ -352,8 +478,18 @@ const LINE_THICKNESS: Points = px(2.0);
 pub(crate) fn drop_line(a: AreaCx) -> AnyElement {
     let terminal = crate::terminal::is_terminal();
     let line = computed(move || {
-        a.drag
-            .with(|drag| drag.as_ref().and_then(|d| d.target).and_then(|t| t.line))
+        a.drag.with(|drag| {
+            drag.as_ref().and_then(|d| {
+                d.target
+                    // MagicTutor fork: tab_drag_in_bar 模式下由相邻标签平滑位移动画指示落位，隐藏插入竖线；退场条件：上游 DockArea 原生支持栏内实时重排让位动画。
+                    .filter(|target| {
+                        !(a.props.tab_drag_in_bar.get()
+                            && d.source == Some(target.group)
+                            && target.bar_index.is_some())
+                    })
+                    .and_then(|t| t.line)
+            })
+        })
     });
     when(
         move || line.with(Option::is_some),
@@ -391,7 +527,7 @@ fn indicator_overlay(
     effect(move || {
         let now = place();
         let before = shown.replace(now);
-        if before != now && !terminal {
+        if before != now && !terminal && !a.settling.with_untracked(Option::is_some) {
             animate_indicator(before.is_none());
         }
     });
@@ -421,6 +557,7 @@ fn indicator_overlay(
 /// state, the tab panel `content` as what it controls, a press that
 /// selects it and a drag that moves it. It registers its view in `tabs`
 /// for the drags to measure.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tab(
     a: AreaCx,
     panel: PanelId,
@@ -429,6 +566,7 @@ pub(crate) fn tab(
     content: ElementRef,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
     strip: Signal<Option<Points>>,
+    widths: Option<Memo<Vec<f32>>>,
 ) -> View {
     let me = element_ref();
     tabs.borrow_mut().push((panel.clone(), me));
@@ -447,6 +585,8 @@ pub(crate) fn tab(
     // once; a finger's needs a long press first.
     let hovered = stored(false);
     let armed = stored(false);
+    let press_origin = stored(None::<Point<Points>>);
+    let original_active = stored(None::<PanelId>);
     let can_drag = move || {
         untracked(|| match source {
             Some(node) => a.draggable(node),
@@ -471,9 +611,82 @@ pub(crate) fn tab(
         }
     });
     let pressed = panel.clone();
+    let pressed_down = panel.clone();
     let dragged = panel.clone();
+    // MagicTutor fork: 拖拽重排实时让位动画与落位补偿、提离隐藏、自定义 test_id/tab_label、tab_bar_shrink/tab_sizing 定宽以及按下即选；退场条件：上游 DockArea 原生支持同类标签栏交互。
+    let x = animated_value(0.0);
+    let y = animated_value(0.0);
+    let last_offset = stored(Point::<Points>::default());
+    let last_commit = stored(None::<u64>);
+    let offset_panel = panel.clone();
+    effect(move || {
+        let drag = a.drag.get();
+        let settling = a.settling.get();
+        let commit = settling
+            .as_ref()
+            .filter(|settling| drag.is_none() && settling.committed)
+            .filter(|settling| {
+                last_commit.replace(Some(settling.generation)) != Some(settling.generation)
+            });
+        let offset = drag
+            .as_ref()
+            .and_then(|drag| {
+                a.zones
+                    .get()
+                    .into_iter()
+                    .find(|zone| zone.tabs.iter().any(|(panel, _)| *panel == drag.panel))
+                    .map(|zone| reorder_offset(&zone, drag, &offset_panel))
+            })
+            .unwrap_or(Point::default());
+        let previous = last_offset.replace(offset);
+        let compensation = commit
+            .map(|settling| {
+                if settling.panel == offset_panel {
+                    return Point::default();
+                }
+                settling
+                    .layout_offsets
+                    .iter()
+                    .find(|(panel, _)| *panel == offset_panel)
+                    .map(|(_, delta)| *delta)
+                    .unwrap_or(previous)
+            })
+            .unwrap_or_default();
+        let changed = previous != offset || compensation != Point::default();
+        if compensation != Point::default() {
+            x.set_offset(-compensation.x.0);
+            y.set_offset(-compensation.y.0);
+            x.flatten_offset();
+            y.flatten_offset();
+        }
+        let duration = a.props.tab_reorder_duration_ms.get();
+        move_tab_value(x, offset.x.0, changed, duration);
+        move_tab_value(y, offset.y.0, changed, duration);
+    });
+    let lifted_panel = panel.clone();
+    let lifted = move || {
+        a.drag
+            .with(|drag| drag.as_ref().is_some_and(|drag| drag.panel == lifted_panel))
+            || a.settling.with(|settling| {
+                settling
+                    .as_ref()
+                    .is_some_and(|settling| settling.panel == lifted_panel)
+            })
+    };
+    let test_id = untracked(|| a.options(&panel).tab_test_id)
+        .unwrap_or_else(|| SharedString::from(format!("dock-tab-{panel}")));
+    let label_panel = panel.clone();
     view()
+        .test_id(&test_id)
+        .optional_label(move || a.options(&label_panel).tab_label)
         .role(AccessibilityRole::Tab)
+        .bind_translate_x(&x)
+        .bind_translate_y(&y)
+        .style_when(
+            move || a.props.tab_bar_shrink.get(),
+            |style| style.flex_shrink(1.0).min_w(px(0.0)).overflow_hidden(),
+        )
+        .style_when(lifted, |style| style.invisible())
         .accessibility_state(move || AccessibilityState {
             selected: selected(),
             ..AccessibilityState::default()
@@ -481,6 +694,21 @@ pub(crate) fn tab(
         .accessibility_controls(Some(content))
         .app_class(a.props.tab_class)
         .inline_style(a.props.tab_style)
+        .style_with(move |style| {
+            if !widths.is_some_and(|widths| !widths.with(Vec::is_empty)) {
+                return style;
+            }
+            let index = value.with(|value| value.as_ref().map_or(0, |tab| tab.index));
+            let width = widths
+                .and_then(|widths| widths.with(|widths| widths.get(index).copied()))
+                .unwrap_or(0.0);
+            style
+                .w(px(width))
+                .flex_shrink(0.0)
+                .flex_grow(0.0)
+                .min_w(px(0.0))
+                .overflow_hidden()
+        })
         .element_ref(&me)
         .on_press(move || a.select(&pressed))
         .on_mouse_enter(move |_: &MouseEvent| {
@@ -491,6 +719,18 @@ pub(crate) fn tab(
         })
         .on_press_down(move || {
             armed.replace(false);
+            press_origin.replace(None);
+            original_active.replace(None);
+            if a.props.tab_select_on_press_down.get_untracked() {
+                original_active.replace(untracked(|| {
+                    a.area.with(|area| {
+                        let node = area.group_of_panel(pressed_down.as_str())?;
+                        let group = area.group(node)?;
+                        shown_of(a, &group)
+                    })
+                }));
+                a.select(&pressed_down);
+            }
         })
         .on_long_press(move || {
             armed.replace(true);
@@ -504,6 +744,7 @@ pub(crate) fn tab(
             }
             let moved = request.event.gesture.delta;
             if moved.x.0.hypot(moved.y.0) >= DRAG_SLOP.0 {
+                press_origin.replace(Some(request.event.gesture.origin));
                 request.claim();
             }
         }))
@@ -520,7 +761,15 @@ pub(crate) fn tab(
             ))
         })
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| a.start_drag(dragged.clone(), source, e.page))
+        .on_responder_grant(move |e: &ResponderEvent| {
+            a.start_drag(
+                dragged.clone(),
+                source,
+                e.page,
+                press_origin.get().unwrap_or(e.page),
+                original_active.get(),
+            )
+        })
         .on_responder_move(move |e: &ResponderEvent| a.drag_to(e.page))
         .on_responder_release(move |e: &ResponderEvent| a.drop_at(e.page))
         .on_responder_terminate(move |_: &ResponderEvent| a.cancel_drag())
@@ -534,7 +783,7 @@ pub(crate) fn tab(
 }
 
 /// A measured view's bounds in the root view's coordinates.
-fn page_bounds(m: nsh_core::Measurement) -> Bounds<Points> {
+pub(super) fn page_bounds(m: nsh_core::Measurement) -> Bounds<Points> {
     Bounds {
         origin: m.page,
         size: m.frame.size,
@@ -640,68 +889,6 @@ impl AreaCx {
         !self.props.locked.get() && self.zoomed.get().is_none()
     }
 
-    /// A tab's drag began at `pointer`: the groups are measured.
-    pub(crate) fn start_drag(self, panel: PanelId, source: Option<NodeId>, pointer: Point<Points>) {
-        self.drag.set(Some(TabDrag {
-            panel,
-            source,
-            pointer,
-            target: None,
-        }));
-        self.zones.replace(Vec::new());
-        let compact = self.compact.get_untracked();
-        let refs: Vec<GroupRefs> = self.refs.with(|all| {
-            all.iter()
-                .filter(|r| r.group.is_none() == compact)
-                .cloned()
-                .collect()
-        });
-        spawn(async move {
-            let pending: Vec<_> = refs
-                .iter()
-                .map(|r| {
-                    let tabs: Vec<_> = r
-                        .tabs
-                        .borrow()
-                        .iter()
-                        .map(|(p, e)| (p.clone(), e.measure()))
-                        .collect();
-                    (
-                        r.group,
-                        r.bar.measure(),
-                        r.content.map(|c| c.measure()),
-                        tabs,
-                    )
-                })
-                .collect();
-            let mut zones = Vec::with_capacity(pending.len());
-            for (group, bar, content, tabs) in pending {
-                let bar = bar.await.map(page_bounds);
-                let content = match content {
-                    Some(content) => content.await.map(page_bounds),
-                    None => None,
-                };
-                let mut measured = Vec::with_capacity(tabs.len());
-                for (panel, tab) in tabs {
-                    if let Some(m) = tab.await {
-                        measured.push((panel, page_bounds(m)));
-                    }
-                }
-                zones.push(Zone {
-                    group,
-                    bar,
-                    content,
-                    tabs: measured,
-                });
-            }
-            self.zones.replace(zones);
-            let pointer = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer));
-            if let Some(pointer) = pointer {
-                self.drag_to(pointer);
-            }
-        });
-    }
-
     /// The pointer moved to `pointer`: where the drag would land.
     pub(crate) fn drag_to(self, pointer: Point<Points>) {
         let Some(drag) = self.drag.get_untracked() else {
@@ -716,15 +903,43 @@ impl AreaCx {
     }
 
     /// The pointer lifted at `pointer`: the panel moves where it lands.
+    // MagicTutor fork: 同栏落位时启动 SettlingTab 缓动并计算相邻标签布局位移补偿；退场条件：上游 DockArea 原生支持标签落位动画。
     pub(crate) fn drop_at(self, pointer: Point<Points>) {
+        if self
+            .drag
+            .with_untracked(|drag| drag.as_ref().is_some_and(|drag| drag.measuring))
+        {
+            self.drag.update(|drag| {
+                if let Some(drag) = drag {
+                    drag.pointer = pointer;
+                    drag.pending_drop = Some(pointer);
+                }
+            });
+            return;
+        }
         self.drag_to(pointer);
         let Some(drag) = self.drag.get_untracked() else {
             return;
         };
-        self.cancel_drag();
         let Some(at) = drag.target else {
+            self.cancel_drag();
             return;
         };
+        let source_ref = self.refs.with(|refs| {
+            refs.iter()
+                .flat_map(|refs| refs.tabs.borrow().clone())
+                .find(|(panel, _)| *panel == drag.panel)
+                .map(|(_, tab)| tab)
+        });
+        let settle = at.side.is_none()
+            && Some(at.group) == drag.source
+            && at.bar_index.is_some()
+            && self.begin_settle(&drag, true, None);
+        if !settle {
+            self.clear_drag();
+        }
+        let generation = self.drag_generation.get();
+        let panel = drag.panel.clone();
         let target = match at.side {
             Some(placement) => InsertTarget::Split {
                 node: at.group,
@@ -741,12 +956,88 @@ impl AreaCx {
             self.current.set(Some(at.group));
         }
         self.edit(|area| area.move_panel(drag.panel, target));
+        if settle {
+            spawn(async move {
+                let target = match source_ref {
+                    Some(tab) => tab.measure().await.map(|measurement| measurement.page),
+                    None => None,
+                };
+                if self.settling.with_untracked(|current| {
+                    current.as_ref().is_some_and(|current| {
+                        current.generation == generation && current.panel == panel
+                    })
+                }) {
+                    if let Some(target) = target {
+                        self.settling.update(|settling| {
+                            if let Some(settling) = settling {
+                                settling.target = Some(target);
+                            }
+                        });
+                    } else {
+                        self.settling.set(None);
+                    }
+                }
+            });
+        }
     }
 
     /// The drag ended without a drop.
+    // MagicTutor fork: 取消拖拽时恢复按下前激活面板并平滑回弹预览到原槽位；退场条件：上游 DockArea 原生支持取消拖拽回弹与选中恢复。
     pub(crate) fn cancel_drag(self) {
-        self.drag.set(None);
-        self.zones.replace(Vec::new());
+        if let Some(drag) = self.drag.get_untracked() {
+            let restore = drag.original_active.as_ref().filter(|panel| {
+                untracked(|| self.visible(panel))
+                    && self
+                        .area
+                        .with_untracked(|area| area.group_of_panel(panel.as_str()).is_some())
+            });
+            if let Some(panel) = restore {
+                self.select(panel);
+            }
+            let target = if restore.is_some() {
+                None
+            } else {
+                drag.source_bounds.map(|bounds| bounds.origin)
+            };
+            if self.begin_settle(&drag, false, target) {
+                if restore.is_some() {
+                    let generation = self.drag_generation.get();
+                    let source = self.refs.with(|refs| {
+                        refs.iter()
+                            .flat_map(|refs| refs.tabs.borrow().clone())
+                            .find(|(panel, _)| *panel == drag.panel)
+                            .map(|(_, tab)| tab)
+                    });
+                    self.owner.run(|| {
+                        spawn(async move {
+                            let target = match source {
+                                Some(tab) => {
+                                    tab.measure().await.map(|measurement| measurement.page)
+                                }
+                                None => None,
+                            };
+                            if self.settling.with_untracked(|current| {
+                                current
+                                    .as_ref()
+                                    .is_some_and(|current| current.generation == generation)
+                            }) {
+                                if let Some(target) = target {
+                                    self.settling.update(|current| {
+                                        if let Some(current) = current {
+                                            current.target = Some(target);
+                                        }
+                                    });
+                                } else {
+                                    self.settling.set(None);
+                                }
+                            }
+                        })
+                    });
+                }
+                return;
+            }
+        }
+        self.clear_drag();
     }
 
     /// Where `drag` would land with the pointer at `at`.
@@ -759,11 +1050,16 @@ impl AreaCx {
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
         {
-            return self
-                .resolve_bar(drag, zone, at)
-                .filter(|t| !self.is_own_slot(drag, t));
+            let resolved = self.resolve_bar(drag, zone, at);
+            // MagicTutor fork: tab_drag_in_bar 模式下保留原槽位命中以维持栏内预览约束；非栏内模式沿用上游原槽位过滤；退场条件：上游支持栏内重排模式。
+            return if self.props.tab_drag_in_bar.get() {
+                resolved
+            } else {
+                resolved.filter(|t| !self.is_own_slot(drag, t))
+            };
         }
-        if !self.droppable() {
+        // MagicTutor fork: 设置 render_group_content 时禁止在内容区分屏落位，仅允许标签栏重排；退场条件：上游支持 render_group_content。
+        if !self.droppable() || self.props.render_group_content.get().is_some() {
             return None;
         }
         zones.iter().find_map(|zone| {
@@ -782,6 +1078,7 @@ impl AreaCx {
                 group,
                 side,
                 index: None,
+                bar_index: None,
                 content,
                 line: None,
             })
@@ -826,6 +1123,7 @@ impl AreaCx {
                     group,
                     side: None,
                     index: Some(index),
+                    bar_index: Some(index),
                     content: zone.content.unwrap_or(bar),
                     line,
                 })
@@ -844,6 +1142,7 @@ impl AreaCx {
                         group: group.node,
                         side: None,
                         index: Some(at),
+                        bar_index: Some(index),
                         content: bar,
                         line,
                     })
