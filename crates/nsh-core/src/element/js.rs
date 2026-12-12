@@ -333,6 +333,20 @@ pub trait JsHost {
         self.free(value);
         Err(PropError("a reactive value cannot cross to JS here".into()))
     }
+    // MagicTutor fork: 允许将 Rust 原生动画图节点以只读包装导出给 JS 侧并保活至 JS 释放；退场条件：上游 JsHost 原生支持导出只读 AnimatedNode 后可移除。
+    /// A read-only animated node of the native graph. The JS wrapper keeps
+    /// `keep_alive` until its bindings and derived nodes no longer use it.
+    /// A host without animation graphs refuses the export.
+    fn native_animated_node(
+        &self,
+        id: crate::animation::NodeId,
+        keep_alive: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        let _ = (id, keep_alive);
+        Err(PropError(
+            "native animated nodes cannot be exported here".into(),
+        ))
+    }
     /// The JS object of `instance`: the one it has, or a new one of its
     /// class.
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError>;

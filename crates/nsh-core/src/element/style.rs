@@ -1090,6 +1090,46 @@ impl StyleRefinement {
         }
     }
 
+    /// Appends `other`'s declarations onto `self` (later declarations win).
+    pub fn merge(&mut self, other: StyleRefinement) {
+        self.extend_as(Variant::default(), other);
+    }
+
+    /// Styles applied while hovered (`hover:`), for typed part styles (`*_style`).
+    pub fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::HOVER, s);
+        self
+    }
+
+    /// Styles applied while pressed (`active:`), for typed part styles (`*_style`).
+    pub fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::ACTIVE, s);
+        self
+    }
+
+    /// Styles applied while focused (`focus:`), for typed part styles (`*_style`).
+    pub fn focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::FOCUS, s);
+        self
+    }
+
+    /// Styles applied while focus-visible (`focus-visible:`), for typed part styles (`*_style`).
+    pub fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::FOCUS_VISIBLE, s);
+        self
+    }
+
+    /// Styles applied while disabled (`disabled:`), for typed part styles (`*_style`).
+    pub fn disabled_style(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::DISABLED, s);
+        self
+    }
+
     /// `other`'s declarations, applying while in `variant` (and in their
     /// own).
     pub(crate) fn extend_as(&mut self, variant: Variant, other: StyleRefinement) {
@@ -1318,6 +1358,10 @@ pub trait Styled: Sized {
         bottom => [Bottom],
         /// Distance from the parent's left edge
         left => [Left],
+        /// Distance from the parent's leading edge (absolute layout)
+        inset_s => [Start],
+        /// Distance from the parent's trailing edge (absolute layout)
+        inset_e => [End],
         /// Distance from every edge of the parent
         inset => [Top, Right, Bottom, Left],
         /// The flex basis
@@ -4313,6 +4357,16 @@ pub trait Styled: Sized {
         let layers: Arc<[crate::TextShadow]> = layers.into_iter().collect();
         self.style()
             .push(Declaration::TextShadows(TextLayers(layers)));
+        self
+    }
+
+    // MagicTutor fork: 提供逻辑起始边文本对齐（随 LTR/RTL 翻转），对齐 MagicTutor 多语言界面；退场条件：上游 Styled 原生提供 text_start 后可移除。
+    /// Text aligned to the leading edge in the current layout direction.
+    fn text_start(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Left), false),
+        );
         self
     }
 

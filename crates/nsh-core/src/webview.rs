@@ -52,6 +52,47 @@ pub use downloads::{
     download_offer, download_progress,
 };
 
+/// Paper and margin settings for a paginated WebView PDF.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintOptions {
+    /// Paper width in points.
+    pub paper_width_pt: f64,
+    /// Paper height in points.
+    pub paper_height_pt: f64,
+    /// Margin on each edge in points.
+    pub margin_pt: f64,
+    /// Includes backgrounds in the printed page.
+    pub print_backgrounds: bool,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self {
+            paper_width_pt: 595.0,
+            paper_height_pt: 842.0,
+            margin_pt: 36.0,
+            print_backgrounds: true,
+        }
+    }
+}
+
+impl PrintOptions {
+    pub(crate) fn valid(self) -> bool {
+        let Self {
+            paper_width_pt,
+            paper_height_pt,
+            margin_pt,
+            ..
+        } = self;
+        [paper_width_pt, paper_height_pt, margin_pt]
+            .into_iter()
+            .all(f64::is_finite)
+            && margin_pt >= 0.0
+            && paper_width_pt.min(paper_height_pt) > 2.0 * margin_pt
+            && paper_width_pt.max(paper_height_pt) <= 14400.0
+    }
+}
+
 /// What a web view is asked to do ([`crate::Command::WebViewRequest`]).
 ///
 /// A platform answers each with [`crate::EventKind::WebViewReply`]:
@@ -59,8 +100,15 @@ pub use downloads::{
 /// continued, `CancelDownload` only after its writer stopped.
 #[doc(hidden)]
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum WebViewOperation {
+    /// Print the currently loaded document to the core's private staging file.
+    PrintToPdf {
+        /// A file that does not yet exist, within an existing private directory.
+        staging: PathBuf,
+        /// Paper and margin settings.
+        options: PrintOptions,
+    },
     /// Writes the download `id` into `staging` (a file that does not
     /// exist yet, inside a private directory the core made; its parent
     /// exists).
@@ -82,7 +130,7 @@ pub enum WebViewOperation {
 /// platform's reply names it ([`crate::EventKind::WebViewReply`]).
 #[doc(hidden)]
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WebViewRequest {
     /// The request's id, assigned by the core.
     pub id: u64,

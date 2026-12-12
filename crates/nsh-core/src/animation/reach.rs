@@ -48,6 +48,9 @@ enum Def {
     Value {
         own: Span,
         offset: Span,
+        // MagicTutor fork: 追踪动画节点最新值与偏移，供 visual_bounds 直接估算变换后视觉包围盒而不必往返平台动画器；退场条件：上游 Reach 原生提供当前值求值或视觉包围盒计算后可移除。
+        current: f32,
+        current_offset: f32,
         free: bool,
         /// It has run an animation: it may be moving when the next starts
         /// with the velocity it has ([`Driver::Spring`]'s `velocity: None`).
@@ -97,6 +100,8 @@ impl Reach {
                     Def::Value {
                         own: (*value, *value),
                         offset: (0.0, 0.0),
+                        current: *value,
+                        current_offset: 0.0,
                         free: !value.is_finite(),
                         moved: false,
                     },
@@ -160,7 +165,12 @@ impl Reach {
                 );
                 false
             }
-            AnimationOp::Set { node, value } => self.widen_own(*node, (*value, *value)),
+            AnimationOp::Set { node, value } => {
+                if let Some(Def::Value { current, .. }) = self.nodes.get_mut(node) {
+                    *current = *value;
+                }
+                self.widen_own(*node, (*value, *value))
+            }
             AnimationOp::Start { node, driver, .. } => self.run(*node, driver),
             AnimationOp::StartComposite { spec, .. } => {
                 // Twice: a loop's later runs start where the first left
@@ -170,23 +180,47 @@ impl Reach {
                 widened
             }
             AnimationOp::SetOffset { node, offset } => {
-                let Some(Def::Value { offset: o, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    offset: o,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current_offset = *offset;
                 widen(o, (*offset, *offset))
             }
             AnimationOp::FlattenOffset { node } => {
-                let Some(Def::Value { own, offset, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    own,
+                    offset,
+                    current,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current += *current_offset;
+                *current_offset = 0.0;
                 // Its own value takes in the offset, which goes to 0.
                 let sum = (own.0 + offset.0, own.1 + offset.1);
                 widen(own, sum) | widen(offset, (0.0, 0.0))
             }
             AnimationOp::ExtractOffset { node } => {
-                let Some(Def::Value { own, offset, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    own,
+                    offset,
+                    current,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current_offset += *current;
+                *current = 0.0;
                 // The offset takes in its own value, which goes to 0.
                 let sum = (own.0 + offset.0, own.1 + offset.1);
                 widen(offset, sum) | widen(own, (0.0, 0.0))
@@ -214,6 +248,82 @@ impl Reach {
                 true
             }
             _ => false,
+        }
+    }
+
+    // MagicTutor fork: 求值动画节点的最新已知值/目标值，供 Core::visual_bounds 定位锚定在缩放/平移动画容器内的 Overlay；退场条件：上游支持变换后视觉锚点定位后可移除。
+    /// The latest known or target value of `node` from the animation ops
+    /// the core has seen, for placing anchored overlays against animated
+    /// transforms without round-tripping to the platform animator.
+    pub(crate) fn value(&self, node: NodeId) -> Option<f32> {
+        self.eval_value(node, 0).filter(|v| v.is_finite())
+    }
+
+    fn eval_value(&self, node: NodeId, depth: u32) -> Option<f32> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match self.nodes.get(&node)? {
+            Def::Value {
+                current,
+                current_offset,
+                ..
+            } => Some(*current + *current_offset),
+            Def::Interpolate {
+                input,
+                first,
+                last,
+                left,
+                right,
+                ..
+            } => {
+                let x = self.eval_value(*input, depth + 1)?;
+                let (i0, o0) = first[0];
+                let (in_last, o_last) = last[1];
+                if x <= i0 {
+                    Some(match left {
+                        Extrapolate::Clamp => o0,
+                        Extrapolate::Identity => x,
+                        Extrapolate::Extend => extend(first[0], first[1], x),
+                    })
+                } else if x >= in_last {
+                    Some(match right {
+                        Extrapolate::Clamp => o_last,
+                        Extrapolate::Identity => x,
+                        Extrapolate::Extend => extend(last[0], last[1], x),
+                    })
+                } else {
+                    let denom = in_last - i0;
+                    if denom.abs() < f32::EPSILON {
+                        Some(o0)
+                    } else {
+                        Some(o0 + (o_last - o0) * ((x - i0) / denom))
+                    }
+                }
+            }
+            Def::DiffClamp { min, max } => {
+                let lo = self.eval_operand(*min, depth)?;
+                let hi = self.eval_operand(*max, depth)?;
+                Some((lo + hi) * 0.5)
+            }
+            Def::Math { op, a, b } => {
+                let a = self.eval_operand(*a, depth)?;
+                let b = self.eval_operand(*b, depth)?;
+                match op {
+                    MathOp::Add => Some(a + b),
+                    MathOp::Sub => Some(a - b),
+                    MathOp::Mul => Some(a * b),
+                    MathOp::Div => (b.abs() > f32::EPSILON).then_some(a / b),
+                    MathOp::Mod => (b.abs() > f32::EPSILON).then_some(a % b),
+                }
+            }
+        }
+    }
+
+    fn eval_operand(&self, operand: Operand, depth: u32) -> Option<f32> {
+        match operand {
+            Operand::Const(c) => Some(c),
+            Operand::Node(node) => self.eval_value(node, depth + 1),
         }
     }
 
@@ -323,11 +433,21 @@ impl Reach {
     /// Value `node` runs `driver` from anywhere it may be.
     fn run(&mut self, node: NodeId, driver: &Driver) -> bool {
         let Some(Def::Value {
-            own, free, moved, ..
+            own,
+            current,
+            free,
+            moved,
+            ..
         }) = self.nodes.get_mut(&node)
         else {
             return false;
         };
+        match *driver {
+            Driver::Timing { to, .. } | Driver::Spring { to, .. } if to.is_finite() => {
+                *current = to;
+            }
+            _ => {}
+        }
         if *free {
             return false;
         }

@@ -1351,6 +1351,12 @@ impl Overlay {
         )
     }
 
+    // MagicTutor fork: 退场期间冻结 Overlay 定位原点，避免锚点变动导致弹窗跳动；退场条件：上游 Overlay 原生支持 hold_position 后可移除。
+    /// Keeps the last placed origin while the overlay's exit runs.
+    pub fn hold_position(self, hold: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(hold, |hold| Prop::Overlay(OverlayProp::HoldPosition(hold)))
+    }
+
     /// Places it beside the element carrying `anchor`, outside the edges
     /// of the one carrying `edges` (the menu around it), as a submenu
     /// beside its row ([`OverlayAnchor::Beside`]).
@@ -1741,6 +1747,19 @@ impl Orientation {
 }
 
 impl WebView {
+    /// On macOS, passes top-level PDF responses to the download handler,
+    /// including PDFs WebKit would otherwise display inline.
+    pub fn capture_pdf_navigation(self, capture: bool) -> Self {
+        self.set(Prop::Native(NativeProp::CapturePdfNavigation(capture)))
+    }
+
+    /// On macOS, use WebKit's own page canvas instead of letting a
+    /// transparent page show the app background (default).
+    pub fn page_background(self, enabled: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(enabled, |enabled: bool| {
+            Prop::Native(NativeProp::PageBackground(enabled))
+        })
+    }
     /// Loads `html` (relative links against `base_url`) instead of a URL;
     /// a bound page loads again when it changes.
     pub fn html(self, html: impl IntoReactive<String>, base_url: Option<&str>) -> Self {
@@ -2278,6 +2297,12 @@ pub struct Painter {
 }
 
 impl Painter {
+    /// Hints the platform backend to paint this drawing synchronously within
+    /// the same frame transaction instead of deferring to async layer threads.
+    pub fn synchronous(mut self) -> Self {
+        self.drawing.synchronous = true;
+        self
+    }
     /// An empty drawing.
     pub fn new() -> Self {
         Self::default()
@@ -2909,6 +2934,53 @@ impl Painter {
         self.op(CanvasOp::DrawImage {
             image: CanvasImage { uri: uri.into() },
             source,
+            dest: nums(dest),
+        })
+    }
+
+    /// Paints a rounded rectangle's shadow without painting the rectangle.
+    pub fn draw_shadow(
+        self,
+        rect: Bounds<Points>,
+        radius: Points,
+        color: impl Into<Hsla>,
+        blur: Points,
+        offset: Point<Points>,
+    ) -> Self {
+        self.op(CanvasOp::DrawShadow {
+            rect: [
+                Num::Const(rect.origin.x.0),
+                Num::Const(rect.origin.y.0),
+                Num::Const(rect.size.width.0),
+                Num::Const(rect.size.height.0),
+            ],
+            radius: Num::Const(radius.0.max(0.)),
+            color: color.into().into(),
+            blur,
+            offset,
+        })
+    }
+
+    /// Synchronously draws a premultiplied sRGB RGBA8 pixel buffer into `dest`.
+    pub fn draw_rgba(
+        self,
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+        dest: Bounds<Points>,
+    ) -> Self {
+        self.op(CanvasOp::DrawRgba {
+            width,
+            height,
+            pixels,
+            dest: nums(dest),
+        })
+    }
+
+    /// Zero-copy displays an Apple `IOSurface` (by `IOSurfaceID`) in `dest` via Core Animation.
+    pub fn draw_gpu_surface(self, id: u32, dest: Bounds<Points>) -> Self {
+        self.op(CanvasOp::DrawGpuSurface {
+            id,
             dest: nums(dest),
         })
     }

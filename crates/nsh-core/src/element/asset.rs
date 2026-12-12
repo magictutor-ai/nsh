@@ -152,6 +152,19 @@ impl From<&ImageAsset> for ImageSrc {
 }
 
 impl ImageSrc {
+    /// Encoded image bytes already owned by the app. Backends decode them
+    /// with the same pipeline as a `data:` image. Equal content shares
+    /// image cache entries, without base64 encoding or opening a file.
+    pub fn encoded(mime: &str, bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        let data = crate::ImageData::new(bytes);
+        Self {
+            uri: crate::image::data_key(mime, data.bytes()).into(),
+            size: None,
+            scales: crate::ImageScales::NONE,
+            data: Some(data),
+        }
+    }
+
     /// The natural size in points that [`super::image`] lays out at when
     /// its style leaves width or height unset. A single styled dimension
     /// keeps this size's aspect ratio; two styled dimensions set the box.

@@ -98,11 +98,15 @@ struct EnvSignals {
     reserved_regions: Memo<crate::platform::ReservedRegions>,
     title_bar: Memo<crate::geometry::Edges<crate::geometry::Points>>,
     window_state: Memo<Option<crate::desktop::WindowState>>,
+    title_bar_controls: Memo<crate::Bounds<Points>>,
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
+    increase_contrast: Memo<bool>,
+    reduce_transparency: Memo<bool>,
+    differentiate_without_color: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -146,11 +150,15 @@ impl EnvSignals {
                 reserved_regions: part!(reserved_regions),
                 title_bar: part!(title_bar),
                 window_state: part!(window_state),
+                title_bar_controls: part!(title_bar_controls),
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
+                increase_contrast: part!(increase_contrast),
+                reduce_transparency: part!(reduce_transparency),
+                differentiate_without_color: part!(differentiate_without_color),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -373,6 +381,13 @@ pub fn safe_area() -> EdgeInsets {
     env(|e| e.safe_area)
 }
 
+// MagicTutor fork: 响应式读取隐藏标题栏中原生交通灯控件的实测几何，便于工具栏避让；退场条件：上游 Environment 原生提供 title_bar_controls 后可移除。
+/// Native window-control bounds inside a hidden title bar, relative to the
+/// content view's top-left.
+pub fn title_bar_controls() -> crate::Bounds<Points> {
+    env(|e| e.title_bar_controls)
+}
+
 /// The parts of the surface the device reserves inside the safe area, in
 /// the surface's points (reactive; TS: `reservedRegions()`): the fold of a
 /// partly folded display ([`crate::platform::ReservedRegionKind::Division`]),
@@ -415,6 +430,22 @@ pub fn font_scale() -> f32 {
 /// The user asked for less motion (TS: `reduceMotion()`).
 pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
+}
+
+// MagicTutor fork: 响应式读取 macOS/iOS 系统增强对比度无障碍偏好，驱动边框与高亮对比度适配；退场条件：上游 Environment 原生提供 increase_contrast 后可移除。
+/// The user asked for higher visual contrast (macOS/iOS Increase Contrast).
+pub fn increase_contrast() -> bool {
+    env(|e| e.increase_contrast)
+}
+
+/// The user asked to reduce translucent surfaces (macOS/iOS Reduce Transparency).
+pub fn reduce_transparency() -> bool {
+    env(|e| e.reduce_transparency)
+}
+
+/// The user asked not to convey state by color alone.
+pub fn differentiate_without_color() -> bool {
+    env(|e| e.differentiate_without_color)
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
@@ -606,12 +637,45 @@ pub fn is_desktop() -> bool {
         .with_untracked(|e| e.idiom.desktop_on(e.os))
 }
 
+#[derive(Clone)]
+struct ScopedTokens(Memo<Arc<Tokens>>);
+
 /// The design tokens the app is drawn with (reading them subscribes: new
-/// tokens reach what read them).
+/// tokens reach what read them). Honors the nearest [`with_tokens`] scope.
 pub fn tokens() -> Arc<Tokens> {
+    if let Some(scoped) = super::use_context::<ScopedTokens>() {
+        return scoped.0.get();
+    }
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()
+}
+
+// MagicTutor fork: 在局部子树中叠加覆写设计令牌（Tokens）而不影响兄弟节点，用于阅读器明暗纸面/独立面板主题；退场条件：上游原生提供作用域内 Tokens 覆写原语后可移除。
+/// Mounts `build`'s elements inside a dedicated child owner whose [`tokens()`]
+/// overlays `patch` on top of the enclosing tokens (`patch.over(&parent)`),
+/// without affecting sibling nodes.
+pub fn with_tokens<E: super::IntoElements>(
+    patch: Tokens,
+    build: impl Fn() -> E + 'static,
+) -> super::AnyElement {
+    super::flow::dynamic(move || {
+        super::untracked(|| {
+            let parent_scoped = super::use_context::<ScopedTokens>();
+            let patch = patch.clone();
+            let merged = computed(move || {
+                let base = match &parent_scoped {
+                    Some(s) => s.0.get(),
+                    None => with_data(|d| d.ambient.tokens)
+                        .expect("the core sets the tokens")
+                        .get(),
+                };
+                Arc::new(patch.over(&base))
+            });
+            super::provide_context(ScopedTokens(merged));
+            build().into_elements()
+        })
+    })
 }
 
 /// Draws the app with the design tokens `tokens` (the app's own, which an
@@ -1446,8 +1510,56 @@ pub fn prefetch_image(src: impl Into<String>) -> super::Prefetch {
 /// file the app ships: the engine answers it from the host's assets, with
 /// no capability needed.
 pub fn fetch(request: impl Into<crate::platform::HttpRequest>) -> super::Fetch {
-    let (answer, action) = super::services::fetch(request.into());
+    let (answer, action) = super::services::fetch(request.into(), None);
     act(action);
+    answer
+}
+
+// MagicTutor fork: 为 HTTP 请求增加响应体字节上限保护，防止网页抓图/远程资源导入触发 OOM；退场条件：上游 fetch/HttpRequest 原生支持 max_bytes 上限后可移除。
+/// Like [`fetch`], but cancels the request if the delivered response body
+/// would exceed `max_bytes`.
+pub fn fetch_limited(
+    request: impl Into<crate::platform::HttpRequest>,
+    max_bytes: usize,
+) -> super::Fetch {
+    let (answer, action) = super::services::fetch(request.into(), Some(max_bytes));
+    act(action);
+    answer
+}
+
+/// Measures a view at a fixed logical width and unconstrained height with
+/// the same layout and text engines as a mounted view.
+pub async fn measure_layout(
+    width: Points,
+    build: impl FnOnce() -> super::AnyElement + 'static,
+) -> Option<Size<Points>> {
+    let (pending, answer) = Answer::new();
+    act(Action::MeasureLayout {
+        width,
+        owner: Owner::current(),
+        build: Box::new(build),
+        answer,
+    });
+    pending.await
+}
+
+/// Reads a multi-format clipboard item for the requested custom `formats`.
+pub fn clipboard_item(
+    formats: Vec<String>,
+) -> Answer<Result<Option<crate::clipboard::ClipboardItem>, String>> {
+    let (answer, slot) = Answer::new();
+    act(Action::ClipboardItem(task::ClipboardItemRequest::Read(
+        formats, slot,
+    )));
+    answer
+}
+
+/// Writes a multi-format clipboard item atomically.
+pub fn write_clipboard_item(item: crate::clipboard::ClipboardItem) -> Answer<Result<(), String>> {
+    let (answer, slot) = Answer::new();
+    act(Action::ClipboardItem(task::ClipboardItemRequest::Write(
+        item, slot,
+    )));
     answer
 }
 
@@ -1490,6 +1602,11 @@ impl<T> Spawned<T> {
     /// Ends the task now.
     pub fn cancel(self) {
         self.0.handle().cancel();
+    }
+
+    /// Explicitly detaches the task handle (it still ends with its owner).
+    pub fn detach(self) {
+        self.0.detach();
     }
 }
 

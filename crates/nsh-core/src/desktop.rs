@@ -1407,10 +1407,28 @@ impl MenuRole {
     }
 }
 
+// MagicTutor fork: 原生弹出菜单锚点描述，用于在 macOS 上将菜单贴合到指定控件下方/上方并携带 RTL 方向；退场条件：上游 DesktopCommand::PopupMenu 原生支持控件锚点后可移除。
+/// A native menu's attachment to a control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuAnchor {
+    /// The rendered control.
+    pub node: crate::NodeId,
+    /// The space between the control and the menu.
+    pub gap: Points,
+    /// The control's writing direction, resolved by the core before mounting.
+    pub rtl: bool,
+}
+
 /// A desktop command, on a window's root node (the root for the main
 /// window and what is the app's: menus, the tray, global shortcuts).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesktopCommand {
+    // MagicTutor fork: 通知 macOS 平台应用内分栏拖宽期间进入/退出交互式 live resize，推迟离屏视图几何提交以保 120Hz；退场条件：上游支持应用内交互式 resize 节流命令后可移除。
+    /// Starts or ends an interactive resize of the window's content
+    /// (a panel divider dragged inside it, not the window's own edge).
+    /// macOS defers the frames of off-screen views until the resize ends,
+    /// as it does for a window's live resize. Other platforms ignore it.
+    SetLiveResize(bool),
     /// Shows the dialog root the command is addressed to in a window of its
     /// own, until the node is removed. Sent before the node is inserted; a
     /// platform without windows of its own ignores it (the runtime does not
@@ -1469,13 +1487,15 @@ pub enum DesktopCommand {
     /// The core translated the labels of NSH's menus for the language
     /// the app shows. Native backends update their menus at once.
     SetMenuLabels(Box<MenuLabels>),
-    /// Shows a context menu at `at` (root coordinates, points) or at the
-    /// pointer.
+    /// Shows a native menu at a control, a point in root coordinates, or the pointer.
     PopupMenu {
         /// Its items.
         items: Arc<[MenuItem]>,
-        /// Where its top left corner goes.
+        /// Where its top left corner goes without a control anchor.
         at: Option<Point<Points>>,
+        // MagicTutor fork: 支持在 macOS 上将原生弹出菜单锚定到指定控件并保留间距；退场条件：上游 PopupMenu 原生支持控件锚点后可移除。
+        /// On macOS, the control and the gap to keep between it and the menu.
+        anchor: Option<MenuAnchor>,
     },
     /// Closes the context menu [`DesktopCommand::PopupMenu`] showed, if
     /// it is still open, with nothing chosen. The core sends it when the

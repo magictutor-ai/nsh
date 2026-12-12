@@ -504,6 +504,82 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved = true;
     }
 
+    // MagicTutor fork: 在根视口模式下沿祖先链回推平移/缩放与裁剪框交集到列表局部坐标，为嵌套在缩放画布内的父视口列表精确计算可视窗口与挂载预算；退场条件：上游父视口列表原生支持祖先裁剪与变换反算后可移除。
+    /// The root and clipping ancestors, expressed in a list's local units.
+    /// Camera transforms are axis-aligned; a rotated or projected plane
+    /// keeps the ordinary layout-based window.
+    fn root_list_window(
+        &self,
+        mut key: Key,
+        root: Key,
+        size: [f32; 2],
+    ) -> Option<([f32; 2], [f32; 2])> {
+        let mut scale = [1.0_f32; 2];
+        let mut offset = [0.0_f32; 2];
+        let mut min = [f32::NEG_INFINITY; 2];
+        let mut max = [f32::INFINITY; 2];
+        while key != root {
+            let node = &self.nodes[key as usize];
+            let parent = node.parent;
+            if parent == NO_KEY {
+                return None;
+            }
+            let ancestor = &self.nodes[parent as usize];
+            let mut shift = [node.frame.origin.x.0, node.frame.origin.y.0];
+            let mut factor = [1.0, 1.0];
+            if !node.view_style.transform.is_identity() {
+                let style = self.mounted_view_style(key);
+                let matrix = style.transform.matrix(|_| None).0;
+                if [1, 2, 3, 4, 6, 7, 8, 9, 11]
+                    .iter()
+                    .any(|&entry| matrix[entry].abs() > 1e-9)
+                    || (matrix[15] - 1.0).abs() > 1e-9
+                {
+                    return None;
+                }
+                factor = [matrix[0] as f32, matrix[5] as f32];
+                let (origin, _) = style.transform_origin.offset(node.frame.size);
+                shift[0] += matrix[12] as f32
+                    + (1.0 - factor[0]) * (node.frame.size.width.0 / 2.0 + origin.x.0);
+                shift[1] += matrix[13] as f32
+                    + (1.0 - factor[1]) * (node.frame.size.height.0 / 2.0 + origin.y.0);
+            }
+            for axis in 0..2 {
+                offset[axis] = offset[axis] * factor[axis] + shift[axis];
+                scale[axis] *= factor[axis];
+            }
+            if matches!(ancestor.kind, Kind::Scroll | Kind::List)
+                && ancestor.list.as_ref().is_none_or(|list| !list.parent)
+                && let Some(scroll) = ancestor.scroll.as_ref()
+            {
+                offset[0] = offset[0] * scroll.zoom - scroll.offset.0;
+                offset[1] = offset[1] * scroll.zoom - scroll.offset.1;
+                scale[0] *= scroll.zoom;
+                scale[1] *= scroll.zoom;
+            }
+            if scale.iter().any(|v| !v.is_finite() || *v <= 0.0)
+                || offset.iter().any(|v| !v.is_finite())
+            {
+                return None;
+            }
+            let clip = if parent == root {
+                Some(size)
+            } else if ancestor.clips_children() {
+                Some([ancestor.frame.size.width.0, ancestor.frame.size.height.0])
+            } else {
+                None
+            };
+            if let Some(clip) = clip {
+                for axis in 0..2 {
+                    min[axis] = min[axis].max(-offset[axis] / scale[axis]);
+                    max[axis] = max[axis].min((clip[axis] - offset[axis]) / scale[axis]);
+                }
+            }
+            key = parent;
+        }
+        Some((min, max))
+    }
+
     /// Where list `key` is in the view it is virtualized against, and
     /// where that view is; `None` while the list or a view between them is
     /// not laid out.
@@ -544,7 +620,20 @@ impl<M: TextEngine> Core<M> {
                 let l = self.rounded_layout(view.layout?);
                 crate::geometry::size_pt(l.size.width, l.size.height)
             };
-            (0.0, main(size.width, size.height), 0.0, 0.0, true)
+            let mut viewport = main(size.width, size.height);
+            if let Some((min, max)) =
+                self.root_list_window(key, outer.view, [size.width.0, size.height.0])
+            {
+                let axis = usize::from(!horizontal);
+                let across = 1 - axis;
+                start = inset.0 - min[axis];
+                viewport = if max[across].min(inset.1 + cross) > min[across].max(inset.1) {
+                    (max[axis] - min[axis]).max(0.0)
+                } else {
+                    0.0
+                };
+            }
+            (0.0, viewport, 0.0, 0.0, true)
         } else {
             let scroll = view.scroll.as_ref()?;
             match view.list.as_ref() {

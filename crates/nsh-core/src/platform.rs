@@ -442,6 +442,10 @@ pub struct Environment {
     /// The engine holds back a move or resize until the window stops for
     /// a moment, so platforms report every change.
     pub window_state: Option<crate::desktop::WindowState>,
+    // MagicTutor fork: 透传隐藏标题栏内原生窗口控制按钮几何，供工具栏精确避让；退场条件：上游 Environment 原生包含 title_bar_controls 后可移除。
+    /// Native window-control bounds inside a hidden title bar, relative to
+    /// the content view's top-left. Zero while the system shows its title bar.
+    pub title_bar_controls: crate::geometry::Bounds<Points>,
     /// Height of the software keyboard over the surface; 0 when hidden.
     pub keyboard_height: Points,
     /// Duration of the keyboard's show / hide animation in milliseconds.
@@ -455,6 +459,13 @@ pub struct Environment {
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
+    // MagicTutor fork: 透传 macOS/iOS 系统增强对比度无障碍开关；退场条件：上游 Environment 原生包含 increase_contrast 后可移除。
+    /// The user asked for higher visual contrast (macOS/iOS Increase Contrast).
+    pub increase_contrast: bool,
+    /// The user asked to reduce translucent surfaces (macOS/iOS Reduce Transparency).
+    pub reduce_transparency: bool,
+    /// The user asked not to convey state by color alone.
+    pub differentiate_without_color: bool,
     /// Device pixels per point.
     pub pixel_ratio: f32,
     /// A screen reader runs (VoiceOver, TalkBack).
@@ -656,12 +667,16 @@ impl Default for Environment {
             reserved_regions: ReservedRegions::NONE,
             title_bar: Edges::default(),
             window_state: None,
+            title_bar_controls: crate::geometry::Bounds::default(),
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
             font_scale: 1.0,
             rtl: false,
             reduce_motion: false,
+            increase_contrast: false,
+            reduce_transparency: false,
+            differentiate_without_color: false,
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,

@@ -24,6 +24,8 @@ pub struct Environment {
     pub title_bar: crate::geometry::Edges<crate::geometry::Points>,
     /// The app's window: its bounds, mode and display (desktops).
     pub window_state: Option<crate::desktop::WindowState>,
+    /// Native window-control bounds relative to the content view's top-left.
+    pub title_bar_controls: crate::geometry::Bounds<crate::geometry::Points>,
     /// The software keyboard's height, 0 when hidden.
     pub keyboard_height: Points,
     /// How long the keyboard's show / hide animation takes, in milliseconds.
@@ -34,6 +36,12 @@ pub struct Environment {
     pub font_scale: f32,
     /// Less motion asked for.
     pub reduce_motion: bool,
+    /// Higher visual contrast asked for.
+    pub increase_contrast: bool,
+    /// Reduced translucency asked for.
+    pub reduce_transparency: bool,
+    /// State should not rely on color alone.
+    pub differentiate_without_color: bool,
     /// A screen reader runs.
     pub screen_reader: bool,
     /// The platform's screen readers follow active descendants
@@ -142,11 +150,15 @@ impl Default for Environment {
             reserved_regions: crate::platform::ReservedRegions::NONE,
             title_bar: crate::geometry::Edges::default(),
             window_state: None,
+            title_bar_controls: crate::geometry::Bounds::default(),
             keyboard_height: Points(0.0),
             keyboard_duration: 0.0,
             dark: false,
             font_scale: 1.0,
             reduce_motion: false,
+            increase_contrast: false,
+            reduce_transparency: false,
+            differentiate_without_color: false,
             screen_reader: false,
             reads_active_descendants: false,
             rtl: false,

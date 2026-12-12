@@ -454,6 +454,8 @@ pub const HOST_PROPS: &[&str] = &[
     "focusable",
     "onLayout",
     "onFileDragEnter",
+    // MagicTutor fork: 透传 onFileDragMove 宿主属性，支持桌面拖拽悬停时的实时定位反馈；退场条件：上游 HOST_PROPS 原生包含 onFileDragMove 后可移除。
+    "onFileDragMove",
     "onFileDragLeave",
     "onFileDrop",
     "onMouseEnter",
@@ -612,6 +614,8 @@ pub(crate) trait AnyInstance {
 #[derive(Clone)]
 pub struct Root {
     make: Arc<dyn Fn() -> super::AnyElement + Send + Sync>,
+    // MagicTutor fork: 允许 Rust 根组件按解析后的应用数据目录构造默认 EngineContext，供各平台引擎在首次挂载前注入应用级服务；退场条件：上游 Root 原生支持按数据目录构造默认 EngineContext 后可移除。
+    engine_context: Option<fn(Option<&std::path::Path>) -> super::EngineContext>,
     tokens: Option<Arc<super::Tokens>>,
     fonts: Vec<Arc<[u8]>>,
     appearance: Option<crate::platform::Appearance>,
@@ -630,6 +634,7 @@ impl Root {
     pub fn new<C: Component>(props: impl Fn() -> C::Props + Send + Sync + 'static) -> Self {
         Self {
             make: Arc::new(move || super::IntoElement::into_element(C::element(props()))),
+            engine_context: None,
             tokens: None,
             fonts: Vec::new(),
             appearance: None,
@@ -642,6 +647,28 @@ impl Root {
             translations: None,
             app_info: None,
         }
+    }
+
+    /// Provides app-owned context values once per engine, before the first
+    /// mount. The factory receives the resolved app data path, if the host
+    /// has one. It may be a virtual path on the web. Explicit host values
+    /// take precedence over defaults of the same type.
+    // MagicTutor fork: 为纯 Rust 根提供默认 EngineContext 工厂，便于隔离实例与桌面宿主注入依赖；退场条件：上游 Root 原生支持 engine_context 注入后可移除。
+    pub fn engine_context(
+        mut self,
+        factory: fn(Option<&std::path::Path>) -> super::EngineContext,
+    ) -> Self {
+        self.engine_context = Some(factory);
+        self
+    }
+
+    /// Builds the root's default context for this engine's data path.
+    #[doc(hidden)]
+    pub fn default_engine_context(
+        &self,
+        data_dir: Option<&std::path::Path>,
+    ) -> Option<super::EngineContext> {
+        self.engine_context.map(|factory| factory(data_dir))
     }
 
     /// The app's translations (its `locales/` files, which nsh's generated

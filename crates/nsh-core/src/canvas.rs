@@ -859,6 +859,44 @@ pub enum CanvasOp {
         /// Where it goes.
         dest: [Num; 4],
     },
+    // MagicTutor fork: 新增 DrawShadow/DrawRgba/DrawGpuSurface 画布原语，分别用于圆角阴影绘制、同步 RGBA 光栅块绘制及 macOS IOSurface/WebGL2 零拷贝 GPU 表面合成（PDF 渲染与画布笔迹）；退场条件：上游 CanvasOp 原生提供阴影、同步 RGBA 与零拷贝 GPU 表面绘制后可移除。
+    /// A rounded rectangle's shadow, without drawing the rectangle itself.
+    #[op(code = CV_DRAW_SHADOW, method = "drawShadow", params = "x, y, width, height, radius, color, blur, offsetX, offsetY")]
+    DrawShadow {
+        /// The rectangle: x, y, width, height.
+        rect: [Num; 4],
+        /// The corner radius.
+        radius: Num,
+        /// The shadow's color and alpha.
+        color: Color,
+        /// The blur radius in points.
+        blur: Points,
+        /// The offset in the canvas view's points.
+        offset: Point<Points>,
+    },
+    /// Synchronously blits a premultiplied sRGB RGBA8 pixel buffer into `dest`
+    /// without async image loading or URI caching.
+    #[op(code = CV_DRAW_RGBA, with = crate::js::canvas::decode_draw_rgba)]
+    DrawRgba {
+        /// Buffer width in pixels.
+        width: u32,
+        /// Buffer height in pixels.
+        height: u32,
+        /// Premultiplied sRGB RGBA8 bytes (`width * height * 4`).
+        pixels: Arc<[u8]>,
+        /// Destination rectangle `[x, y, w, h]` in canvas points.
+        dest: [Num; 4],
+    },
+    /// Zero-copy GPU surface handle composited directly on GPU:
+    /// - macOS / iOS: `IOSurfaceID` via Core Animation `CALayer.contents`
+    /// - Web: offscreen WebGL 2 `<canvas>` handle in `globalThis.__nshGpuSurfaces`
+    #[op(code = CV_DRAW_GPU_SURFACE, with = crate::js::canvas::decode_draw_gpu_surface)]
+    DrawGpuSurface {
+        /// Platform-native GPU surface handle.
+        id: u32,
+        /// Destination rectangle `[x, y, w, h]` in canvas points.
+        dest: [Num; 4],
+    },
 }
 
 impl CanvasOp {
@@ -875,6 +913,9 @@ impl CanvasOp {
                 | CanvasOp::FillText { .. }
                 | CanvasOp::StrokeText { .. }
                 | CanvasOp::DrawImage { .. }
+                | CanvasOp::DrawShadow { .. }
+                | CanvasOp::DrawRgba { .. }
+                | CanvasOp::DrawGpuSurface { .. }
         )
     }
 }
@@ -898,6 +939,10 @@ pub struct Drawing {
     /// app's `fill-*` / `stroke-*` classes and the appearance without
     /// being recorded again.
     pub view_paints: Vec<(u32, ViewPaint)>,
+    // MagicTutor fork: 允许画布声明与兄弟图层同步提交（关闭 macOS drawsAsynchronously），避免缩放/滚动时 PDF 与批注层脱帧错位；退场条件：上游 Drawing 原生支持同步呈现开关后可移除。
+    /// Keep platform presentation synchronous with sibling layers rather than
+    /// promoting to `drawsAsynchronously`.
+    pub synchronous: bool,
 }
 
 /// An operation of a [`Drawing`] that takes its value from the canvas

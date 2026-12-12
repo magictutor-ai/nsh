@@ -137,7 +137,8 @@ pub(super) struct CoreTooltip {
 
 /// The binding id of Escape while an overlay listens to `onCancel`: above
 /// any JS gives and any view's ([`crate::element::keys::FIRST_ID`] counts up).
-pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+// MagicTutor fork: 复用公开常量 OVERLAY_ESCAPE_BINDING，与平台层/宿主统一 Overlay Escape 绑定标识；退场条件：上游公开该常量后可移除。
+pub(super) use crate::keymap::OVERLAY_ESCAPE_BINDING as ESCAPE_BINDING;
 
 /// An overlay's own state.
 #[derive(Debug)]
@@ -155,6 +156,9 @@ pub(super) struct OverlayState {
     pub(super) in_view: bool,
     /// Where it was placed last, as `onPosition` reported it.
     pub(super) placed: Option<(Placed, Bounds<Points>)>,
+    // MagicTutor fork: 记录上次锚定原点，供 hold_position 在退场动画期间保持位置稳定；退场条件：上游 OverlayState 原生支持 hold_position 后可移除。
+    /// The last anchored origin, retained across configuration changes.
+    last_origin: Option<Point<Points>>,
     pub(super) native_anchor: Option<crate::overlay::PlacedAnchor>,
     /// The platform shows it beyond its root view
     /// ([`crate::ViewProps::beyond_root`]): it is anchored and placed in the
@@ -343,6 +347,7 @@ impl<M: TextEngine> Core<M> {
                 host: None,
                 in_view: false,
                 placed: None,
+                last_origin: None,
                 native_anchor: None,
                 beyond_root: false,
                 platform_placed: None,
@@ -1163,6 +1168,7 @@ impl<M: TextEngine> Core<M> {
             let state = self.overlay_mut(key).expect("overlay");
             state.host = target_id;
             state.placed = None;
+            state.last_origin = None;
             state.platform_placed = None;
             state.platform_room = None;
             if let Some(host) = target_id {
@@ -2710,6 +2716,12 @@ impl<M: TextEngine> Core<M> {
         let (config, Some(host)) = (state.config, state.host) else {
             return frame.origin;
         };
+        // MagicTutor fork: 退场阶段若启用 hold_position，直接沿用上次定位原点；退场条件：上游 Overlay 原生支持 hold_position 后可移除。
+        if config.hold_position
+            && let Some(origin) = state.last_origin
+        {
+            return origin;
+        }
         let resolved_anchor = self.resolved_anchor(key);
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -2729,32 +2741,17 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {
-                origin: m.page,
-                size: m.frame.size,
-            }),
+            // MagicTutor fork: 使用经过祖先 transform/缩放后的视觉包围盒锚定 Overlay，避免缩放画布内弹窗错位；退场条件：上游 Overlay 锚点原生采用视觉边界后可移除。
+            OverlayAnchor::Node(id) => self.visual_bounds(id),
             OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.measure(node), self.measure(edges)) {
+                match (self.visual_bounds(node), self.visual_bounds(edges)) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(
-                            e.page.x.0,
-                            n.page.y.0,
-                            e.frame.size.width.0,
-                            n.frame.size.height.0,
-                        )
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
-                        rect(
-                            n.page.x.0,
-                            e.page.y.0,
-                            n.frame.size.width.0,
-                            e.frame.size.height.0,
-                        )
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
                     }),
-                    (Some(n), None) => Some(Bounds {
-                        origin: n.page,
-                        size: n.frame.size,
-                    }),
+                    (Some(n), None) => Some(n),
                     _ => None,
                 }
             }
@@ -2933,6 +2930,7 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (id, listens) = (node.id, node.events.contains(EventKind::Position));
         let state = self.overlay_mut(key).expect("overlay");
+        state.last_origin = Some(placed.origin);
         if state.placed != Some((placed, bounds)) {
             state.placed = Some((placed, bounds));
             if listens {
@@ -2947,6 +2945,7 @@ impl<M: TextEngine> Core<M> {
                         ),
                         ("bounds", PayloadValue::Bounds(bounds)),
                         ("available", PayloadValue::Size(placed.available)),
+                        ("anchor", PayloadValue::Bounds(anchor)),
                     ]),
                 ));
             }
@@ -3375,7 +3374,8 @@ impl<M: TextEngine> Core<M> {
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
     fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let own = self.measure(id)?;
+        // MagicTutor fork: content_bounds 同样基于 visual_bounds 计算并按缩放比例换算 padding/border，确保缩放画布内触发器的内容锚点准确；退场条件：上游 Overlay 锚点原生支持视觉边界后可移除。
+        let own = self.visual_bounds(id)?;
         let key = self.key(id).ok()?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         for &c in &self.nodes[key as usize].children {
@@ -3383,11 +3383,11 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some(m) = self.measure(n.id) else {
+            let Some(m) = self.visual_bounds(n.id) else {
                 continue;
             };
-            let (x0, y0) = (m.page.x.0, m.page.y.0);
-            let (x1, y1) = (x0 + m.frame.size.width.0, y0 + m.frame.size.height.0);
+            let (x0, y0) = (m.origin.x.0, m.origin.y.0);
+            let (x1, y1) = (m.right().0, m.bottom().0);
             out = Some(match out {
                 None => (x0, y0, x1, y1),
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
@@ -3398,33 +3398,40 @@ impl<M: TextEngine> Core<M> {
             // around them (a trigger draws those too), within its frame.
             Some((x0, y0, x1, y1)) => {
                 let l = self.rounded_layout(self.nodes[key as usize].layout?);
-                let (left, top) = (own.page.x.0, own.page.y.0);
-                let (right, bottom) =
-                    (left + own.frame.size.width.0, top + own.frame.size.height.0);
+                let frame = self.nodes[key as usize].frame.size;
+                let scale_x = if frame.width.0.abs() > f32::EPSILON {
+                    own.size.width.0 / frame.width.0
+                } else {
+                    1.0
+                };
+                let scale_y = if frame.height.0.abs() > f32::EPSILON {
+                    own.size.height.0 / frame.height.0
+                } else {
+                    1.0
+                };
+                let (left, top) = (own.origin.x.0, own.origin.y.0);
+                let (right, bottom) = (own.right().0, own.bottom().0);
                 let size = self.layout.style(self.nodes[key as usize].layout?).size;
                 let auto = taffy::Dimension::auto();
                 let (x0, x1) = if size.width == auto {
                     (
-                        (x0 - l.padding.left - l.border.left).max(left),
-                        (x1 + l.padding.right + l.border.right).min(right),
+                        (x0 - (l.padding.left + l.border.left) * scale_x).max(left),
+                        (x1 + (l.padding.right + l.border.right) * scale_x).min(right),
                     )
                 } else {
                     (left, right)
                 };
                 let (y0, y1) = if size.height == auto {
                     (
-                        (y0 - l.padding.top - l.border.top).max(top),
-                        (y1 + l.padding.bottom + l.border.bottom).min(bottom),
+                        (y0 - (l.padding.top + l.border.top) * scale_y).max(top),
+                        (y1 + (l.padding.bottom + l.border.bottom) * scale_y).min(bottom),
                     )
                 } else {
                     (top, bottom)
                 };
                 rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             }
-            None => Bounds {
-                origin: own.page,
-                size: own.frame.size,
-            },
+            None => own,
         })
     }
 

@@ -807,14 +807,21 @@ impl<M: TextEngine> Core<M> {
                     RegionElement::Kept(key) => NewChild::Kept(key),
                 })
                 .collect();
-            if stay == 0 {
+            // MagicTutor fork: 嵌套在 Slot Fill 内的动态区域（when/dynamic/each）继承所属 fill，避免刷新时退回普通 children；退场条件：上游在区域更新时原生保留并恢复 components.filling 后可移除。
+            let prev_filling = std::mem::replace(
+                &mut self.components.filling,
+                state.fill.map(|name| (parent, name)),
+            );
+            let matched = if stay == 0 {
                 self.match_children(parent, children, new, host, &mut inst)
             } else {
                 let old = children.split_off(stay);
                 let (rest, placeholder) = self.match_children(parent, old, new, host, &mut inst);
                 children.extend(rest);
                 (children, placeholder.map(|at| at + stay))
-            }
+            };
+            self.components.filling = prev_filling;
+            matched
         };
         #[cfg(test)]
         {
@@ -1248,7 +1255,6 @@ impl<M: TextEngine> Core<M> {
     /// and its slot prop follows whether there are any.
     fn refill(&mut self, nested: NodeId, name: &'static str) {
         self.components.mark(nested);
-        self.join_fill(nested, name, None);
         self.place_fill(nested, name);
     }
 

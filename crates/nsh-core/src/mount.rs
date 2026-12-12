@@ -105,6 +105,12 @@ pub struct WebProps {
     /// web view's backend.
     #[doc(hidden)]
     pub defer_downloads: bool,
+    // MagicTutor fork: 捕获主框架 PDF 导航作为下载并控制 macOS WebKit 页面背景绘制，用于内置浏览器导入 PDF 与透明/白底适配；退场条件：上游 WebProps 原生支持 PDF 导航拦截与页面背景开关后可移除。
+    /// Offer main-frame PDF responses as downloads on macOS.
+    pub capture_pdf_navigation: bool,
+    /// Let WebKit paint its page canvas on macOS, including the browser
+    /// default background for a page without its own.
+    pub page_background: bool,
 }
 
 impl Default for WebProps {
@@ -125,6 +131,8 @@ impl Default for WebProps {
             zoomable: false,
             url_schemes: Vec::new(),
             defer_downloads: false,
+            capture_pdf_navigation: false,
+            page_background: false,
         }
     }
 }
@@ -1240,10 +1248,89 @@ pub struct MountBatch {
     pub items: Vec<MountItem>,
 }
 
+// MagicTutor fork: 同帧合并非结构性 MountBatch 并去重每个视图的最终几何/文本/滚动内容，避免高频拖动/缩放时同帧重复提交布局造成 macOS 掉帧；退场条件：上游 MountBatch 原生支持同帧合并与结构性判断后可移除。
+impl MountBatch {
+    /// Whether applying it changes the native view tree. A platform must
+    /// settle any deferred geometry before it changes structure, so child
+    /// views cannot be reordered while their parent is still drawn at an
+    /// older frame.
+    pub fn structural(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                MountItem::TreeOrder(_)
+                    | MountItem::Create { .. }
+                    | MountItem::Insert { .. }
+                    | MountItem::Remove { .. }
+                    | MountItem::Delete { .. }
+            )
+        })
+    }
+
+    /// Folds `next`, which the platform will apply in the same UI frame,
+    /// into this batch. Layout-only items for a view keep the last state
+    /// (its final frame, overflow, text layout and scroll extent), while
+    /// every other item keeps its order.
+    ///
+    /// A batch that starts or ends a frame-scoped visual transition
+    /// ([`MountItem::LayoutAnimation`], [`MountItem::ShaderTransition`],
+    /// [`MountItem::NavShader`]) must keep its own frame; `next` is
+    /// returned then.
+    pub fn merge_in_frame(&mut self, next: MountBatch) -> Result<(), MountBatch> {
+        if self.structural()
+            || next.structural()
+            || self.items.iter().chain(&next.items).any(|item| {
+                matches!(
+                    item,
+                    MountItem::LayoutAnimation(_)
+                        | MountItem::ShaderTransition { .. }
+                        | MountItem::NavShader { .. }
+                )
+            })
+        {
+            return Err(next);
+        }
+
+        let replaced: std::collections::HashSet<_> =
+            next.items.iter().filter_map(layout_key).collect();
+        self.items
+            .retain(|item| layout_key(item).is_none_or(|key| !replaced.contains(&key)));
+
+        let mut seen = std::collections::HashSet::new();
+        let mut tail = Vec::with_capacity(next.items.len());
+        for item in next.items.into_iter().rev() {
+            if let Some(key) = layout_key(&item)
+                && !seen.insert(key)
+            {
+                continue;
+            }
+            tail.push(item);
+        }
+        tail.reverse();
+        self.items.extend(tail);
+        Ok(())
+    }
+}
+
+/// The state of a view that only its latest value in a UI frame can show.
+fn layout_key(item: &MountItem) -> Option<(u8, NodeId)> {
+    match item {
+        MountItem::Frame { id, .. } => Some((0, *id)),
+        MountItem::Overflow { id, .. } => Some((1, *id)),
+        MountItem::Text { id, .. } => Some((2, *id)),
+        MountItem::ScrollContent { id, .. } => Some((3, *id)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::px;
+    use crate::geometry::{bounds, point, px, size};
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
+        bounds(point(px(x), px(y)), size(px(width), px(height)))
+    }
 
     #[test]
     fn snap_targets() {
@@ -1308,5 +1395,123 @@ mod tests {
             ScrollBehavior::default().snap_target(px(10.0), px(10.0), 1.0, px(300.0), px(2000.0)),
             None
         );
+    }
+
+    #[test]
+    fn batches_in_one_frame_keep_only_the_last_layout_per_view() {
+        let mut first = MountBatch {
+            items: vec![
+                MountItem::Frame {
+                    id: 1,
+                    frame: rect(0., 0., 100., 20.),
+                },
+                MountItem::Overflow {
+                    id: 1,
+                    extent: Some(rect(-4., -4., 108., 28.)),
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0., 20., 100., 20.),
+                },
+            ],
+        };
+        let next = MountBatch {
+            items: vec![
+                MountItem::Frame {
+                    id: 1,
+                    frame: rect(0., 0., 120., 20.),
+                },
+                MountItem::Overflow {
+                    id: 1,
+                    extent: None,
+                },
+                MountItem::ViewStyle {
+                    id: 1,
+                    style: Box::default(),
+                },
+            ],
+        };
+
+        first.merge_in_frame(next).expect("no transition");
+
+        assert!(matches!(
+            first.items.as_slice(),
+            [
+                MountItem::Frame { id: 2, .. },
+                MountItem::Frame { id: 1, frame },
+                MountItem::Overflow {
+                    id: 1,
+                    extent: None
+                },
+                MountItem::ViewStyle { id: 1, .. },
+            ] if *frame == rect(0., 0., 120., 20.)
+        ));
+    }
+
+    #[test]
+    fn a_transition_batch_keeps_its_frame() {
+        let mut first = MountBatch {
+            items: vec![MountItem::Frame {
+                id: 1,
+                frame: rect(0., 0., 100., 20.),
+            }],
+        };
+        let next = MountBatch {
+            items: vec![
+                MountItem::LayoutAnimation(LayoutAnimation::EASE_IN_EASE_OUT),
+                MountItem::Frame {
+                    id: 1,
+                    frame: rect(0., 0., 120., 20.),
+                },
+            ],
+        };
+
+        assert!(first.merge_in_frame(next).is_err());
+        assert!(matches!(
+            first.items.as_slice(),
+            [MountItem::Frame { id: 1, frame }] if *frame == rect(0., 0., 100., 20.)
+        ));
+    }
+
+    #[test]
+    fn structural_batches_keep_their_frame() {
+        let mut first = MountBatch {
+            items: vec![MountItem::Frame {
+                id: 1,
+                frame: rect(0., 0., 100., 20.),
+            }],
+        };
+        let next = MountBatch {
+            items: vec![MountItem::Remove { id: 2 }],
+        };
+
+        assert!(next.structural());
+        assert!(first.merge_in_frame(next).is_err());
+        assert!(!first.structural());
+    }
+
+    #[test]
+    fn duplicate_layout_items_in_the_later_batch_keep_their_last() {
+        let mut first = MountBatch::default();
+        let next = MountBatch {
+            items: vec![
+                MountItem::ScrollContent {
+                    id: 3,
+                    size: size(px(100.), px(200.)),
+                },
+                MountItem::ScrollContent {
+                    id: 3,
+                    size: size(px(100.), px(400.)),
+                },
+            ],
+        };
+
+        first.merge_in_frame(next).expect("no transition");
+
+        assert!(matches!(
+            first.items.as_slice(),
+            [MountItem::ScrollContent { id: 3, size: got }]
+                if *got == size(px(100.), px(400.))
+        ));
     }
 }

@@ -87,6 +87,8 @@ pub struct JsCall {
     settles: bool,
     /// The reply wants what was thrown whole ([`Exception::thrown`]).
     traced: bool,
+    // MagicTutor fork: 为已入队但尚未分发的 JS 宿主回调增加取消守卫，避免订阅注销后仍触发过时回调；退场条件：上游 JsCall/Callback 原生支持取消守卫后可移除。
+    guard: Option<Box<dyn FnOnce() -> bool>>,
 }
 
 impl JsCall {
@@ -103,7 +105,13 @@ impl JsCall {
             reply,
             settles,
             traced,
+            guard: None,
         }
+    }
+
+    /// Whether this call is still wanted when the VM starts to deliver it.
+    pub fn should_run(&mut self) -> bool {
+        self.guard.take().is_none_or(|guard| guard())
     }
 
     /// The function to call.
@@ -272,6 +280,16 @@ impl<A: CallbackArgs + 'static, R: CallbackRet + 'static> Callback<A, R> {
     pub fn post(&self, args: A) {
         self.handle
             .post(JsCall::new(self.handle.clone(), args, None, false, false));
+    }
+
+    // MagicTutor fork: 在回调真正分发前执行取消守卫，丢弃取消订阅前已排队的通知；退场条件：上游 Callback 原生提供条件投递后可移除。
+    /// Like [`Self::post`], checking `guard` just before calling the JS
+    /// function. A stopped subscription can use this to discard notifications
+    /// which were already queued when it stopped.
+    pub fn post_if(&self, args: A, guard: impl FnOnce() -> bool + 'static) {
+        let mut call = JsCall::new(self.handle.clone(), args, None, false, false);
+        call.guard = Some(Box::new(guard));
+        self.handle.post(call);
     }
 
     /// Calls the function in the next JS turn: its result (a promise it

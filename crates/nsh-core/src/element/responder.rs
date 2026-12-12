@@ -123,6 +123,35 @@ impl ResponderEvent {
     }
 }
 
+// MagicTutor fork: 声明触摸响应者协商优先级，使悬浮工具栏/批注控件自动高于外层画布捕获而不被吞掉事件；退场条件：上游 Responder 协商原生支持层级优先级仲裁后可移除。
+/// Priority order used during touch responder negotiation.
+///
+/// A claim on an ancestor is skipped automatically when any hit descendant
+/// declares a strictly higher [`InteractionOrder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InteractionOrder(pub i32);
+
+impl InteractionOrder {
+    /// Low-priority background layer.
+    pub const LOW: Self = Self(-100);
+    /// Default priority for ordinary content and interactive leaves.
+    pub const DEFAULT: Self = Self(0);
+    /// Elevated priority for ancestor capture (e.g. active exclusive tools).
+    pub const ELEVATED: Self = Self(100);
+    /// Overlay priority for floating controls that stay above ancestor capture.
+    pub const OVERLAY: Self = Self(1000);
+
+    /// Creates a custom interaction order value.
+    pub const fn new(order: i32) -> Self {
+        Self(order)
+    }
+
+    /// Returns the numeric order value.
+    pub const fn value(self) -> i32 {
+        self.0
+    }
+}
+
 /// When a claim is asked ([`TouchClaim::ask`]): the listener claims the
 /// touches with [`ClaimRequest::claim`] (TS: `on…ShouldSetResponder`
 /// returning true).
@@ -130,15 +159,23 @@ impl ResponderEvent {
 pub struct ClaimRequest {
     /// The touch the question is about.
     pub event: ResponderEvent,
+    target_order: InteractionOrder,
     claimed: Cell<bool>,
 }
 
 impl ClaimRequest {
-    pub(crate) fn new(event: ResponderEvent) -> Self {
+    pub(crate) fn new(event: ResponderEvent, target_order: InteractionOrder) -> Self {
         Self {
             event,
+            target_order,
             claimed: Cell::new(false),
         }
+    }
+
+    /// Highest [`InteractionOrder`] declared by any hit descendant below the
+    /// element being asked.
+    pub fn target_order(&self) -> InteractionOrder {
+        self.target_order
     }
 
     /// The element takes the touches.
@@ -175,6 +212,7 @@ pub struct TouchClaim {
     pub(crate) phase: ClaimPhase,
     pub(crate) capture: bool,
     pub(crate) block_native: bool,
+    pub(crate) order: InteractionOrder,
     pub(crate) ask: Option<Listener<ClaimRequest>>,
     /// The pan the platform recognizes ([`TouchClaim::on_pan`]).
     pub(crate) pan: Option<PanActivation>,
@@ -186,6 +224,7 @@ impl TouchClaim {
             phase,
             capture: false,
             block_native: true,
+            order: InteractionOrder::DEFAULT,
             ask: None,
             pan: None,
         }
@@ -235,6 +274,13 @@ impl TouchClaim {
         self
     }
 
+    /// Sets the [`InteractionOrder`] of this claim. A claim is skipped
+    /// automatically if any hit descendant declares a strictly higher order.
+    pub fn order(mut self, order: InteractionOrder) -> Self {
+        self.order = order;
+        self
+    }
+
     /// Whether native scroll views around the element stop taking the
     /// touches while it has them (default true; TS: `onResponderGrant`
     /// returning true, `PanResponder`'s `onShouldBlockNativeResponder`). A
@@ -251,6 +297,7 @@ pub(crate) struct ResponderEl {
     pub(crate) claims: Vec<TouchClaim>,
     /// Refuses to hand the touches over.
     pub(crate) keep: bool,
+    pub(crate) order: Option<InteractionOrder>,
     pub(crate) grant: Option<Listener<ResponderEvent>>,
     pub(crate) reject: Option<Listener<ResponderEvent>>,
     pub(crate) start: Option<Listener<ResponderEvent>>,

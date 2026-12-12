@@ -791,6 +791,7 @@ fn a_spans_test_id_is_in_its_blocks_text() {
         [crate::SpanTestId {
             start: 4,
             end: 8,
+            node: 4,
             test_id: "docs".into(),
         }]
     );
@@ -37764,7 +37765,7 @@ mod rust_menus {
             .iter()
             .filter_map(desktop)
             .find_map(|c| match c {
-                DesktopCommand::PopupMenu { items, at } => match &items[0] {
+                DesktopCommand::PopupMenu { items, at, .. } => match &items[0] {
                     Item::Action(a) if a.label == "Rename" => Some((a.id, *at)),
                     _ => None,
                 },
@@ -37802,7 +37803,7 @@ mod rust_menus {
             .iter()
             .filter_map(desktop)
             .find_map(|c| match c {
-                DesktopCommand::PopupMenu { items, at } => {
+                DesktopCommand::PopupMenu { items, at, .. } => {
                     assert_eq!(*at, Some(point(px(0.0), px(0.0))));
                     match &items[0] {
                         Item::Action(a) => Some(a.id),

@@ -103,6 +103,9 @@ pub enum AccessibilityRole {
     /// A column's header cell.
     #[prop(rename = "columnheader")]
     ColumnHeader,
+    /// A row's header cell.
+    #[prop(rename = "rowheader")]
+    RowHeader,
     /// A group of a table's rows: its header, body or footer.
     #[prop(rename = "rowgroup")]
     RowGroup,

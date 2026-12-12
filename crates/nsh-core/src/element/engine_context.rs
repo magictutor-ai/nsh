@@ -37,6 +37,19 @@ impl EngineContext {
         self
     }
 
+    // MagicTutor fork: 合并 Root 默认 EngineContext 与宿主显式注入值（显式值优先），用于桌面与应用隔离实例初始化；退场条件：上游 EngineContext 原生支持默认值合并后可移除。
+    /// Adds default values for types this context does not contain.
+    pub fn with_defaults(mut self, defaults: Self) -> Self {
+        if self.values.is_empty() {
+            return defaults;
+        }
+        let values = Arc::make_mut(&mut self.values);
+        for (key, value) in defaults.values.iter() {
+            values.entry(*key).or_insert_with(|| value.clone());
+        }
+        self
+    }
+
     /// Its `T`, if it has one.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.values

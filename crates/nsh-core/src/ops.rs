@@ -239,6 +239,7 @@ events! {
     MouseEnter = "onMouseEnter": "The mouse came over the view or a view inside it (never on touches; payload: [`EventPayload::Mouse`]).",
     MouseLeave = "onMouseLeave": "The mouse left the view and the views inside it, or the window (payload: [`EventPayload::Mouse`], where it was last).",
     FileDragEnter = "onFileDragEnter": "A drag of local files or web links entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`], or [`EventPayload::FileContents`] for contents and web links).",
+    FileDragMove = "onFileDragMove": "A local file drag moved within an eligible desktop drop destination (payload: [`EventPayload::FileDragMove`]).",
     FileDragLeave = "onFileDragLeave": "A drag of local files or web links left its drop destination, on desktops, iOS and Android.",
     FileDrop = "onFileDrop": "Local files or web links were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point; [`EventPayload::FileContents`] for contents and web links).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
@@ -276,6 +277,8 @@ events! {
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
     DownloadProgress = "onDownloadProgress" as "": "A held download received bytes (payload: [`EventPayload::Json`], [`crate::webview::DownloadProgress`]; never reaches a listener).",
     DownloadEnd = "onDownloadEnd" as "": "A platform's download ended (payload: [`EventPayload::Json`], [`crate::webview::DownloadEnd`]; never reaches a listener).",
+    PanMove = "onPanMove": "A continuous pan sample (payload: Pan).",
+    PinchMove = "onPinchMove": "A continuous pinch sample (payload: scale, velocity, pagePosition).",
     DetentChange = "onDetentChange": "The user moved an iOS sheet dialog to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader; payload: [`EventPayload::Json`], `{ detent }`, [`SheetDetent::change_payload`]).",
     FocusIn = "onFocusIn": "The keyboard focus came into the view: onto it or a view inside it, from outside (it entered `focus-within`; raised by the core). Moving between views inside it is no new coming in.",
     FocusOut = "onFocusOut": "The keyboard focus left the view: from it or a view inside it to one outside, or to none (it left `focus-within`; raised by the core).",
@@ -952,6 +955,27 @@ pub struct WheelEvent {
     pub delta: WheelDelta,
     /// The modifier keys held (Control + wheel zooms by convention).
     pub modifiers: crate::keymap::Modifiers,
+    /// Trackpad gesture phase (`Discrete` for mouse wheel notches).
+    pub phase: WheelPhase,
+}
+
+// MagicTutor fork: 为滚轮/触控板滚动事件补充生命周期阶段（Begin/Change/End/Cancel/Momentum），区分精确触控板手势与惯性滑行以支持画布/阅读器缩放与阻尼；退场条件：上游 WheelEvent 原生提供阶段枚举后可移除。
+/// Lifecycle phase of a wheel/trackpad scroll gesture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WheelPhase {
+    /// Mouse wheel notch or synthetic step without gesture boundaries.
+    #[default]
+    Discrete,
+    /// Trackpad two-finger scroll gesture began.
+    Begin,
+    /// Trackpad two-finger scroll gesture moved.
+    Change,
+    /// Trackpad two-finger scroll gesture ended (fingers lifted).
+    End,
+    /// Trackpad two-finger scroll gesture was cancelled.
+    Cancel,
+    /// Post-lift system momentum scroll.
+    Momentum,
 }
 
 impl WheelEvent {
@@ -968,7 +992,14 @@ impl WheelEvent {
             page_position,
             delta,
             modifiers,
+            phase: WheelPhase::Discrete,
         }
+    }
+
+    /// Returns a copy of this event tagged with `phase`.
+    pub fn with_phase(mut self, phase: WheelPhase) -> Self {
+        self.phase = phase;
+        self
     }
 }
 
@@ -1424,6 +1455,15 @@ pub enum EventPayload {
         uris: Vec<String>,
         /// The drop point in the window's coordinates.
         page_position: Point<Points>,
+        /// Where the files were let go in the receiving view, when known.
+        position: Option<Point<Points>>,
+    },
+    /// A local file drag moved within a drop destination.
+    FileDragMove {
+        /// Where the files are held, in the window's coordinates.
+        page_position: Point<Points>,
+        /// Where the files are held in the receiving view.
+        position: Point<Points>,
     },
     /// Files a drag offers or drops where the platform hands over their
     /// contents rather than local paths (the Web), or a drag that carries
@@ -2738,6 +2778,10 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    // MagicTutor fork: 退场期间冻结 Overlay 定位原点的属性；退场条件：上游 OverlayProp 原生支持 HoldPosition 后可移除。
+    /// Keep the last placed origin while the overlay's exit runs.
+    #[prop(reset = OverlayProp::HoldPosition(false))]
+    HoldPosition(bool),
     /// Internal (components): replaces the placement anchor as the view
     /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
     /// `Some(None)` excludes no external view, `None` falls back to the
@@ -3155,6 +3199,20 @@ pub enum Command {
     /// text only. New formats of [`crate::element::ClipboardItem`] come in
     /// the same command.
     SetClipboardItem(crate::element::ClipboardItem),
+    /// Reads a multi-format clipboard item for the requested formats.
+    ReadClipboardItem {
+        /// The request id.
+        id: u32,
+        /// Custom format identifiers to read alongside plain text.
+        formats: Vec<String>,
+    },
+    /// Writes a multi-format clipboard item atomically.
+    WriteClipboardItem {
+        /// The request id.
+        id: u32,
+        /// The multi-format payload.
+        item: crate::clipboard::ClipboardItem,
+    },
     /// Read the system clipboard and report it as [`EventKind::Clipboard`]
     /// `id` (on the root): `has` and, unless `has_only`, `text`. Asking
     /// only whether it holds text does not read it (no iOS paste notice).
@@ -4161,6 +4219,9 @@ pub enum Prop {
     /// `testID`: an identifier for UI tests.
     #[prop(js = "testID")]
     TestId(Option<Arc<str>>),
+    /// Native diagnostic provenance for the complete content of a text block.
+    #[prop(internal, reset = Prop::TextContentStamp(None))]
+    TextContentStamp(Option<crate::input_trace::ContentStamp>),
     /// Internal: the view already stands clear of the software keyboard
     /// (a bottom sheet the keyboard lifts), so `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree: padding by it there would lift
@@ -4324,6 +4385,12 @@ pub enum NativeProp {
     /// `html` (web views): the page to show instead of loading `src`.
     #[prop(js = "html", on = WEBVIEW)]
     Html(Option<Arc<str>>),
+    /// On macOS, whether WebKit draws its own page background.
+    #[prop(internal)]
+    PageBackground(bool),
+    /// On macOS, passes top-level PDF responses to the download handler.
+    #[prop(internal)]
+    CapturePdfNavigation(bool),
     /// `baseUrl` (web views): the URL the relative links of `html`
     /// resolve against.
     #[prop(js = "baseUrl", on = WEBVIEW)]

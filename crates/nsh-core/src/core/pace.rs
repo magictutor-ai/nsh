@@ -281,15 +281,31 @@ impl<M: TextEngine> Core<M> {
             }
             let (w, h) = (f.size.width.0, f.size.height.0);
             let (mut ox, mut oy) = (0.0, 0.0);
-            if let Some(list) = n.list.as_ref().filter(|l| !l.parent) {
-                // A list's cells are placed in its content.
+            if let Some(list) = &n.list {
+                // MagicTutor fork: 父视口虚拟列表已在本地坐标系中按祖先裁剪与变换解析出有效视口，排程挂载预算时直接采用该视口，避免无限画布变换下误判全部行可见；退场条件：上游 pace::sight 原生支持父视口列表变换裁剪后可移除。
+                if list.parent && list.viewport <= 0.0 {
+                    return f32::MAX;
+                }
+                let inset = if list.parent {
+                    let layout = self.rounded_layout(n.layout.expect("list layout"));
+                    if list.horizontal {
+                        layout.border.left + layout.padding.left
+                    } else {
+                        layout.border.top + layout.padding.top
+                    }
+                } else {
+                    0.0
+                };
+                let start = list.offset + inset;
                 let inf = f32::INFINITY;
                 let view = if list.horizontal {
-                    ox = list.offset;
-                    (list.offset, -inf, list.offset + w, inf)
+                    ox = if list.parent { 0.0 } else { list.offset };
+                    let extent = if list.parent { list.viewport } else { w };
+                    (start, -inf, start + extent, inf)
                 } else {
-                    oy = list.offset;
-                    (-inf, list.offset, inf, list.offset + h)
+                    oy = if list.parent { 0.0 } else { list.offset };
+                    let extent = if list.parent { list.viewport } else { h };
+                    (-inf, start, inf, start + extent)
                 };
                 far = far.max(gap(r, view));
             } else if n.kind == Kind::Scroll {

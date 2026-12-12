@@ -212,6 +212,9 @@ pub(crate) struct VirtualListEl {
     /// The rows' identities, for splices (rows keep their cells and sizes
     /// when rows are added or removed before them).
     pub(crate) keys: Option<ListKeys>,
+    // MagicTutor fork: 支持父视口列表关闭行裁剪（overflow_visible）与自定义预渲染距离（overscan_distance）；退场条件：上游 VirtualList 原生支持这两个选项后可移除。
+    pub(crate) clip_rows: bool,
+    pub(crate) overscan_distance: Option<f32>,
     /// Between rows (after each row but the last; before it, inverted).
     pub(crate) separator: Option<SeparatorFn>,
     /// Where the list scrolls before the first frame.
@@ -250,6 +253,8 @@ pub fn list<R: IntoElement>(
         count,
         row: Rc::new(move |at| row(at).into_element()),
         keys: None,
+        clip_rows: true,
+        overscan_distance: None,
         separator: None,
         initial_scroll: None,
         min_view_time: None,
@@ -286,6 +291,21 @@ impl List {
             .children
             .retain(|c| c.key.as_ref().is_none_or(|k| k.as_str() != key));
         self.0.children.push(extra_cell(slot, key, content));
+        self
+    }
+
+    // MagicTutor fork: 实际写入 clip_rows / overscan_distance，消除空壳 no-op，供阅读器侧边栏溢出控件与按需预加载使用；退场条件：上游 VirtualList 原生提供这两个配置项后可移除。
+    /// Allows row content, such as controls in a gutter, to paint
+    /// beyond a parent-viewport list. The outer scroll view still clips.
+    pub fn overflow_visible(mut self) -> Self {
+        self.list().clip_rows = false;
+        self
+    }
+
+    /// Paint rows this far beyond the viewport on each side. By default
+    /// the overscan is one viewport's length in each direction.
+    pub fn overscan_distance(mut self, distance: Points) -> Self {
+        self.list().overscan_distance = Some(distance.0.max(0.0));
         self
     }
 

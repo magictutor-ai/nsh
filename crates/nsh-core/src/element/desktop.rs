@@ -56,9 +56,9 @@ use crate::{
     Command, EventKind, EventPayload,
     desktop::{
         self, CloseReason, DesktopCommand, Display, DisplayId, LaunchAtLoginError, MenuAction,
-        MenuBarMode, MenuRole, Shortcut, TrayTitlePlacement, TrayTitleRun, WindowAttributes,
-        WindowCloseCause, WindowEvent, WindowFrame, WindowKind, WindowMode, WindowOptions,
-        WindowPlacement, WindowPosition, WindowRequest, WindowState,
+        MenuAnchor, MenuBarMode, MenuRole, Shortcut, TrayTitlePlacement, TrayTitleRun,
+        WindowAttributes, WindowCloseCause, WindowEvent, WindowFrame, WindowKind, WindowMode,
+        WindowOptions, WindowPlacement, WindowPosition, WindowRequest, WindowState,
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
@@ -77,6 +77,22 @@ pub fn title_bar() -> Edges<Points> {
         return Edges::default();
     }
     current_window().title_bar()
+}
+
+// MagicTutor fork: 暴露隐藏标题栏下原生交通灯控件的实际几何位置，避免工具栏硬编码高度偏移；退场条件：上游暴露原生窗口按钮几何 API 后可移除。
+/// The native window controls' bounds inside a hidden title bar, relative
+/// to the content view's top-left.
+pub fn title_bar_controls() -> crate::Bounds<Points> {
+    super::title_bar_controls()
+}
+
+// MagicTutor fork: 允许应用内分栏拖宽通知 macOS 宿主进入 live resize 节流模式；退场条件：上游提供应用内交互式 resize 标记 API 后可移除。
+/// Marks an in-app drag that resizes a pane as an interactive resize, or
+/// `false` when it ends. macOS defers the frames of off-screen views until
+/// the drag ends, as it does for a window's own live resize; other
+/// platforms have nothing to defer and ignore it.
+pub fn set_live_resize(on: bool) {
+    super::desktop_command(DesktopCommand::SetLiveResize(on));
 }
 
 /// When the menu bar shows on Windows and Linux where the window draws the
@@ -1730,7 +1746,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 /// (at once off desktops), so a button that opened it can look pressed
 /// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
-    popup(items, None)
+    popup(items, None, None)
 }
 
 /// As [`popup_menu`], with the menu's top left corner at `at` (the
@@ -1738,10 +1754,37 @@ pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
 /// [`on_context_menu`](super::Interactive::on_context_menu)'s
 /// `page_position`; TS: `Menu.popup(items, at)`).
 pub fn popup_menu_at(items: Vec<MenuItem>, at: Point<Points>) -> Answer<()> {
-    popup(items, Some(at))
+    popup(items, Some(at), None)
 }
 
-fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
+// MagicTutor fork: 在 macOS 上相对指定控件弹出原生菜单（贴合下方或上方），用于工具栏下拉菜单与上下文菜单；退场条件：上游提供控件锚定原生弹出菜单 API 后可移除。
+/// Shows a native menu at a rendered control. On macOS the menu follows
+/// the control's window and starts below it, or above if that fits better.
+pub fn popup_menu_below(items: Vec<MenuItem>, control: &ElementRef, gap: Points) -> Answer<()> {
+    if super::os() != Os::MacOs {
+        return popup_menu(items);
+    }
+    let Some(node) = control.node() else {
+        let (answer, slot) = Answer::new();
+        slot.borrow_mut().deliver(());
+        return answer;
+    };
+    popup(
+        items,
+        None,
+        Some(MenuAnchor {
+            node,
+            gap,
+            rtl: false,
+        }),
+    )
+}
+
+fn popup(
+    items: Vec<MenuItem>,
+    at: Option<Point<Points>>,
+    anchor: Option<MenuAnchor>,
+) -> Answer<()> {
     let (answer, slot) = Answer::new();
     if !desktop_os() {
         slot.borrow_mut().deliver(());
@@ -1792,6 +1835,7 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
     super::desktop_command(DesktopCommand::PopupMenu {
         items: items.into(),
         at,
+        anchor,
     });
     answer
 }

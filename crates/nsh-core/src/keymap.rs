@@ -729,6 +729,10 @@ pub enum When {
     NotEditing,
 }
 
+// MagicTutor fork: 公开 Overlay Escape 取消快捷键绑定 ID，供宿主与平台层识别并避免与业务键位冲突；退场条件：上游公开该常量后可移除。
+/// The engine's Escape binding for an overlay's cancel action or a shown hint.
+pub const OVERLAY_ESCAPE_BINDING: u32 = u32::MAX;
+
 /// What a binding takes from the control with the keyboard focus
 /// ([`KeyBinding::over_focused`]; TS: `keymap.bind`'s `overFocused`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

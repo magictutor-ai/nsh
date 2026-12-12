@@ -850,6 +850,13 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "(e: { uris: string[]; mimeTypes: string[]; links: string[] }) => void",
         "A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
     ),
+    // MagicTutor fork: 暴露文件拖拽移动坐标、FileDrop 视图局部坐标以及连续 PanMove/PinchMove 手势声明，供阅读器与画布交互使用；退场条件：上游 EVENTS 原生提供 FileDragMove、FileDrop.position 与连续 PanMove/PinchMove 后可移除。
+    (
+        EventKind::FileDragMove,
+        on::ALL,
+        "(e: { pagePosition: { x: number; y: number }; position: { x: number; y: number } }) => void",
+        "A local file drag moved within this desktop destination: where in the window and in the receiving view, with transforms undone.",
+    ),
     (
         EventKind::FileDragLeave,
         on::ALL,
@@ -859,14 +866,26 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::FileDrop,
         on::ALL,
-        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[]; links: string[] }) => void",
-        "Local file URLs or web links dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty. `links` holds the `http:` and `https:` links dropped (a link or an image dragged out of a web page), never in `uris`; an item also offered as a file arrives as that file only.",
+        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; position?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[]; links: string[] }) => void",
+        "Local file URLs or web links dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend), and `position`: in the receiving view with transforms undone, on backends that know them. On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty. `links` holds the `http:` and `https:` links dropped (a link or an image dragged out of a web page), never in `uris`; an item also offered as a file arrives as that file only.",
     ),
     (
         EventKind::Layout,
         on::ALL,
         "(e: { bounds: Bounds }) => void",
         "The frame changed: its bounds in the parent.",
+    ),
+    (
+        EventKind::PanMove,
+        on::ALL,
+        "(e: PanEvent) => void",
+        "Continuous logical-point translation from gesture start.",
+    ),
+    (
+        EventKind::PinchMove,
+        on::ALL,
+        "(e: { scale: number; velocity: number; pagePosition?: { x: number; y: number }; cancelled?: boolean }) => void",
+        "Continuous pinch with window-space anchor when supplied by the backend.",
     ),
     (EventKind::PanStart, on::ALL, "(e: PanEvent) => void", ""),
     (

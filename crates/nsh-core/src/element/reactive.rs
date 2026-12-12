@@ -1190,6 +1190,45 @@ pub fn provide_context<T: Clone + 'static>(value: T) {
     provide_context_any(TypeId::of::<T>(), Rc::new(value));
 }
 
+// MagicTutor fork: 在独立子 Owner 内提供局部上下文（with_context / with_context_with），避免污染父级作用域并支持嵌套组件继承；退场条件：上游提供官方局部上下文包装元素后可移除。
+/// Evaluates `build` once inside a child owner providing `value`.
+pub fn with_context<T: Clone + 'static, E: super::IntoElements>(
+    value: T,
+    build: impl Fn() -> E + 'static,
+) -> super::AnyElement {
+    super::flow::dynamic(move || {
+        untracked(|| {
+            provide_context(value.clone());
+            build().into_elements()
+        })
+    })
+}
+
+/// Like [`with_context`], but computes the provided value inside the child
+/// owner once mounted so `make` sees the enclosing owner's context.
+pub fn with_context_with<T: Clone + 'static, E: super::IntoElements>(
+    make: impl Fn() -> T + 'static,
+    build: impl Fn() -> E + 'static,
+) -> super::AnyElement {
+    super::flow::dynamic(move || {
+        untracked(|| {
+            provide_context(make());
+            build().into_elements()
+        })
+    })
+}
+
+/// Synchronously evaluates `f` inside a short-lived child owner providing
+/// `value`, then disposes that child owner before returning.
+pub fn run_with_context<T: Clone + 'static, R>(value: T, f: impl FnOnce() -> R) -> R {
+    let (owner, result) = create_root(move || {
+        provide_context(value);
+        f()
+    });
+    owner.dispose();
+    result
+}
+
 #[inline(never)]
 fn provide_context_any(ty: TypeId, value: Rc<dyn Any>) {
     let replaced = graph().provide((ty, value));
@@ -1574,6 +1613,7 @@ static_reactive!((u32, u32): (u32, u32));
 static_reactive!(String: String);
 static_reactive!(Vec<String>: Vec<String>);
 static_reactive!(std::time::Duration: std::time::Duration);
+static_reactive!(crate::LiveRegion: crate::LiveRegion);
 
 impl IntoReactive<String> for &str {
     fn into_reactive(self) -> Reactive<String> {

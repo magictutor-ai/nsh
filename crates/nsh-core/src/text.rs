@@ -371,6 +371,9 @@ pub struct TextSpan {
 /// spans and raw text nodes, flattened into one string with style runs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttributedText {
+    // MagicTutor fork: 透传输入诊断时间戳到文本挂载项，用于 macOS 端到端输入延迟追踪；退场条件：上游文本挂载项原生携带输入溯源印记后可移除。
+    /// Diagnostic provenance carried with the text into its mount item.
+    pub content_stamp: Option<crate::input_trace::ContentStamp>,
     /// The full string.
     pub text: String,
     /// Non-overlapping, sorted style runs covering `text`.
@@ -710,6 +713,9 @@ pub struct SpanTestId {
     pub start: u32,
     /// End offset (UTF-16 units, exclusive).
     pub end: u32,
+    // MagicTutor fork: 记录携带 testID 的嵌套 span 节点 ID，供无障碍与 CUA 精确映射嵌套文本身份；退场条件：上游 SpanTestId 原生携带节点 ID 后可移除。
+    /// The span node carrying this identity.
+    pub node: NodeId,
     /// Its `testID`.
     pub test_id: Arc<str>,
 }
@@ -1242,6 +1248,7 @@ impl AttributedText {
     pub(crate) fn same_but_colors(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
+            content_stamp: _,
             text,
             spans,
             paragraph_strut: _,
@@ -1318,10 +1325,20 @@ impl AttributedText {
     /// Whether the two texts have the same metadata: what
     /// [`Self::rendering_eq`] leaves out (test ids, copy texts, links'
     /// hrefs).
+    // MagicTutor fork: 按节点 ID 查询嵌套文本 span 的稳定 testID；退场条件：上游 AttributedText 原生提供按节点查询 span testID 后可移除。
+    /// A nested span's stable identity, when it received a test ID.
+    pub fn span_test_id(&self, node: NodeId) -> Option<&Arc<str>> {
+        self.test_ids
+            .iter()
+            .find(|span| span.node == node)
+            .map(|span| &span.test_id)
+    }
+
     pub(crate) fn metadata_eq(&self, other: &Self) -> bool {
         self.test_ids == other.test_ids
             && self.copy_texts == other.copy_texts
             && self.link_hrefs == other.link_hrefs
+            && self.content_stamp == other.content_stamp
     }
 
     /// Takes `other`'s metadata ([`Self::metadata_eq`]), keeping what is
@@ -1330,6 +1347,7 @@ impl AttributedText {
         self.test_ids = other.test_ids.clone();
         self.copy_texts = other.copy_texts.clone();
         self.link_hrefs = other.link_hrefs.clone();
+        self.content_stamp = other.content_stamp;
     }
 
     /// Equality of the content the platform draws, excluding metadata (test
@@ -1337,6 +1355,7 @@ impl AttributedText {
     pub(crate) fn rendering_eq(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
+            content_stamp: _,
             text,
             spans,
             paragraph_strut: _,
@@ -1719,6 +1738,16 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
     }
 }
 
+// MagicTutor fork: 暴露平台排版引擎产出的逐字符渲染包围盒，用于阅读器文本选区/高亮精确对齐与 CUA 排版校验；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+/// Rendered bounding box of a single character in a laid-out text subtree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextGlyphRect {
+    /// The character text.
+    pub text: String,
+    /// Exact rendered bounding box produced by the platform [`TextEngine`].
+    pub bounds: Bounds<Points>,
+}
+
 /// One line of laid-out text (`onTextLayout`), in the content box (y
 /// down, points).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1745,6 +1774,20 @@ pub struct TextLine {
     pub cap_height: Points,
     /// Height of lowercase letters.
     pub x_height: Points,
+    /// Shaped grapheme edges for lines with bidirectional runs.
+    pub visual_clusters: Option<Arc<[TextVisualCluster]>>,
+}
+
+// MagicTutor fork: 记录双向文本行内字素簇的视觉起止坐标，供光标与选区命中精确计算；退场条件：上游 TextLine 原生暴露双向字素簇视觉边界后可移除。
+/// Logical grapheme range with its leading and trailing visual coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextVisualCluster {
+    /// UTF-16 code unit range of the grapheme cluster.
+    pub range: Range<u32>,
+    /// Leading visual x-coordinate in points.
+    pub leading: Points,
+    /// Trailing visual x-coordinate in points.
+    pub trailing: Points,
 }
 
 /// Which side a caret offset is on where one offset is two places on

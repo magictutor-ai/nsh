@@ -28,9 +28,10 @@ enum Origin {
     Value,
     /// A signal, memo or binding of the parent's, read as it is.
     Bound,
-    /// An instance's: a signal of its own (which follows the binding a
-    /// parent passed, if one did).
+    /// An instance's: a signal of its own (from a static value).
     Held,
+    /// An instance's: a signal of its own following a parent's reactive binding.
+    HeldBound,
 }
 
 impl<T> Clone for Prop<T> {
@@ -170,6 +171,12 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         self.node.with_untracked::<T, R>("a prop", f)
     }
 
+    /// Whether this prop was passed a reactive binding (signal / memo / closure)
+    /// rather than a static or default value.
+    pub fn is_bound(&self) -> bool {
+        matches!(self.origin, Origin::Bound | Origin::HeldBound)
+    }
+
     /// The prop of an instance, made when its view is: a value it was given
     /// stays in the signal it was made with (the instance's props are made
     /// under an owner that lives as long as the instance); a parent's
@@ -178,7 +185,7 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
     #[doc(hidden)]
     pub fn __hold(&self) -> Self {
         match self.origin {
-            Origin::Held => *self,
+            Origin::Held | Origin::HeldBound => *self,
             Origin::Value => Self::of(self.node, Origin::Held),
             Origin::Bound => {
                 let binding = *self;
@@ -192,7 +199,7 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
                         node.set::<T>(binding.get());
                     }
                 });
-                Self::of(node, Origin::Held)
+                Self::of(node, Origin::HeldBound)
             }
         }
     }
@@ -204,7 +211,7 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
     #[doc(hidden)]
     pub fn __set(&mut self, value: Reactive<T>) -> bool {
         match (self.origin, value) {
-            (Origin::Value | Origin::Held, Reactive::Static(v)) => {
+            (Origin::Value | Origin::Held | Origin::HeldBound, Reactive::Static(v)) => {
                 // An equal value is no change: nothing is written (the
                 // prop's signal would compare it again and notify no one).
                 let changed = self.with_untracked(|old| *old != v);
@@ -213,7 +220,7 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
                 }
                 changed
             }
-            (Origin::Held, Reactive::Bound(_)) => {
+            (Origin::Held | Origin::HeldBound, Reactive::Bound(_)) => {
                 log::error!(
                     target: "js",
                     "a component's prop takes a binding only when its element is made"

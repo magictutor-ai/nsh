@@ -158,7 +158,9 @@ impl Candidate {
         let pans = values.pan_x.is_some()
             || values.pan_y.is_some()
             || events.contains(EventKind::PanStart)
-            || events.contains(EventKind::PanEnd);
+            || events.contains(EventKind::PanEnd)
+            // MagicTutor fork: 允许仅监听连续 PanMove 的视图参与拖动手势竞争（如画布/阅读器拖曳）；退场条件：上游支持连续 PanMove 手势事件后可移除。
+            || events.contains(EventKind::PanMove);
         pans.then(|| {
             let (x, y) = match (values.pan_x.is_some(), values.pan_y.is_some()) {
                 (false, false) => (true, true),
@@ -795,7 +797,9 @@ pub fn transforms(values: &GestureValues, events: EventMask) -> (bool, bool) {
     (
         values.pinch.is_some()
             || events.contains(EventKind::PinchStart)
-            || events.contains(EventKind::PinchEnd),
+            || events.contains(EventKind::PinchEnd)
+            // MagicTutor fork: 允许仅监听连续 PinchMove 的视图参与双指缩放手势识别（如阅读器缩放）；退场条件：上游支持连续 PinchMove 手势事件后可移除。
+            || events.contains(EventKind::PinchMove),
         values.rotation.is_some()
             || events.contains(EventKind::RotationStart)
             || events.contains(EventKind::RotationEnd),

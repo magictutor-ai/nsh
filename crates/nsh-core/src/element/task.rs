@@ -93,8 +93,27 @@ pub(crate) enum Action {
     /// its failure) resolves the slot.
     Fetch(
         Box<crate::platform::HttpRequest>,
+        Option<usize>,
         AnswerSlot<Result<super::services::HttpResponse, super::services::FetchFailure>>,
     ),
+    /// Intrinsic layout measurement at a fixed width.
+    MeasureLayout {
+        width: crate::geometry::Points,
+        owner: super::Owner,
+        build: Box<dyn FnOnce() -> super::AnyElement>,
+        answer: AnswerSlot<Option<Size<crate::geometry::Points>>>,
+    },
+    /// Multi-format clipboard read or write.
+    ClipboardItem(ClipboardItemRequest),
+    /// Writes a PDF of the current web document.
+    WebPrint(
+        NodeId,
+        std::path::PathBuf,
+        crate::webview::PrintOptions,
+        AnswerSlot<Result<u64, String>>,
+    ),
+    /// The web print reached its deadline.
+    WebPrintTimeout(u64),
     /// Reads the system clipboard; the answer resolves the slot.
     ReadClipboard(ClipboardRead),
     /// Runs a function on the platform's main thread, after the commit.
@@ -270,6 +289,11 @@ pub(crate) enum Action {
     /// layout of the commit the action goes out with; the position
     /// resolves the slot.
     MeasureScrollPosition(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>),
+    MeasureListRow(
+        NodeId,
+        u32,
+        AnswerSlot<Option<std::ops::Range<crate::geometry::Points>>>,
+    ),
     /// Evaluates a web view's script within a timeout, with its answer
     /// kept by the core.
     Evaluate(
@@ -288,6 +312,8 @@ pub(crate) enum Action {
     /// The text the node shows with the commit the action goes out with;
     /// the text resolves the slot.
     TextContent(NodeId, AnswerSlot<String>),
+    /// Rendered character bounding boxes inside the node's subtree (relative to its border box).
+    TextGlyphRects(NodeId, AnswerSlot<Vec<crate::TextGlyphRect>>),
     /// Presses what a pointer at the press's page position would inside
     /// the node, with the layout of the commit the action goes out with;
     /// whether a view took it resolves the slot.
@@ -372,6 +398,17 @@ impl FileAnswer {
             }),
         }
     }
+}
+
+pub(crate) enum ClipboardItemRequest {
+    Read(
+        Vec<String>,
+        AnswerSlot<Result<Option<crate::clipboard::ClipboardItem>, String>>,
+    ),
+    Write(
+        crate::clipboard::ClipboardItem,
+        AnswerSlot<Result<(), String>>,
+    ),
 }
 
 /// A clipboard read waiting for the platform's answer.

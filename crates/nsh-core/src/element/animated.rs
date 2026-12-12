@@ -281,6 +281,20 @@ impl AnimatedNode {
         self.node.with(|node| node.act(op(id)));
     }
 
+    // MagicTutor fork: 允许直接异步读取任意派生动画节点（如 clamp 后的平移节点）在 UI 线程的当前数值；退场条件：上游 AnimatedNode 原生支持 value() 后可移除。
+    /// Reads the current numeric result on the UI thread, including
+    /// derived nodes such as a clamped pan position.
+    pub fn value(&self) -> Answer<f32> {
+        let (answer, slot) = Answer::new();
+        if let Some(executor) = self.executor() {
+            executor.act(Action::ReadValue {
+                node: self.id(),
+                value: slot,
+            });
+        }
+        answer
+    }
+
     /// Where the node's operations go, while it is live.
     fn executor(&self) -> Option<Rc<Executor>> {
         self.node.with(|node| node.executor.upgrade()).flatten()
@@ -2373,5 +2387,34 @@ mod tests {
         assert!(ops(&executor).is_empty());
         drop(clone);
         assert_eq!(ops(&executor), vec![AnimationOp::Release { node: id }]);
+    }
+}
+
+// MagicTutor fork: 允许将只读原生动画图节点以脱离原 Owner 生命周期的共享句柄导出给 JS 侧；退场条件：上游提供原生 AnimatedNode 跨语言共享句柄后可移除。
+/// An owned, read-only native animation node exported to JS. It keeps the
+/// graph node alive without retaining the owner of its original handle.
+#[derive(Clone, Debug)]
+pub struct SharedAnimatedNode(LiveNode);
+
+impl AnimatedNode {
+    /// Keeps this node for a JS return value. Call while the native owner is
+    /// accessible; returns `None` after that owner has been disposed.
+    pub fn share(&self) -> Option<SharedAnimatedNode> {
+        self.live().map(SharedAnimatedNode)
+    }
+}
+
+impl super::Ret for SharedAnimatedNode {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "import(\"nsh/animated\").AnimatedNode".into()
+    }
+    fn into_js<'a>(
+        self,
+        host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Ok(super::JsOwned::new(
+            host,
+            host.native_animated_node(self.0.id(), Rc::new(self.0))?,
+        ))
     }
 }

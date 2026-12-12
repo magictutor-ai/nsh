@@ -37,6 +37,7 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+pub mod input_trace;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
@@ -135,11 +136,11 @@ pub use crate::{
         set_part_requester,
     },
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
-        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
-        Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
-        compose_color_matrices,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, CursorImage, Effects,
+        Filter, Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation,
+        Keyframes, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+        Outline, Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial,
+        blur_radius, compose_color_matrices,
     },
     geometry::{Bounds, Corners, Edges, Point, Points, Size},
     image::ImageData,
@@ -163,7 +164,7 @@ pub use crate::{
         ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
         StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
         TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
-        WheelDelta, WheelEvent, dialog_default_button,
+        WheelDelta, WheelEvent, WheelPhase, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -183,8 +184,9 @@ pub use crate::{
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, ResolvedTextStyle,
-        SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextLayout, TextLine,
-        TextLink, TextOptions, TextPosition, TextSpan, font_data, font_family, keep_font,
+        SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextGlyphRect,
+        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, TextVisualCluster,
+        font_data, font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,

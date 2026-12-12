@@ -70,14 +70,26 @@ impl Want {
         let points = declared
             .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0)
             .unwrap_or_else(|| natural.points(density));
-        let mut px = (wanted(points, self.size, self.mode) as f32 * self.scale).ceil() as u32;
         match natural {
-            Natural::Pixels(w, h) => bucket(w.max(h), px),
-            Natural::Vector(points) => {
+            Natural::Pixels(w, h) => {
+                let px = (wanted(points, self.size, self.mode) as f32 * self.scale).ceil() as u32;
+                bucket(w.max(h), px)
+            }
+            // MagicTutor fork: 矢量图标按精确设备像素而非 2 的幂次桶光栅化，避免 12pt/14pt 等细描边图标因重采样发虚；退场条件：上游矢量图标解码默认按精确设备像素光栅化后可移除。
+            Natural::Vector(intrinsic) => {
+                // Convert to device pixels before rounding: rounding points
+                // first would turn 12.25pt at 2x into 26px instead of 25px.
+                let pixels = |s: Size<Points>| {
+                    Size::new(
+                        Points(s.width.0 * self.scale),
+                        Points(s.height.0 * self.scale),
+                    )
+                };
+                let mut px = wanted(pixels(points), pixels(self.size), self.mode);
                 if px == 0 {
-                    px = (points.width.0.max(points.height.0) * self.scale).ceil() as u32;
+                    px = (intrinsic.width.0.max(intrinsic.height.0) * self.scale).ceil() as u32;
                 }
-                bucket(VECTOR_SIDE, px.max(1))
+                px.clamp(1, VECTOR_SIDE)
             }
         }
     }

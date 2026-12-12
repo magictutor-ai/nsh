@@ -535,11 +535,49 @@ impl<M: TextEngine> Core<M> {
         if new == node.states {
             return;
         }
+        let hover_entered = (node.states & state::HOVERED == 0) && (new & state::HOVERED != 0);
         let focus_changed = (new ^ node.states) & state::FOCUSED != 0;
         node.states = new;
         self.states_changed(key);
+        if hover_entered {
+            self.notify_hover_entered_descendants(key);
+        }
         if focus_changed {
             self.focus_reported(key, new & state::FOCUSED != 0);
+        }
+    }
+
+    // MagicTutor fork: 容器进入 hover 时向直接归属子树内带 PointerEvents::None 的装饰节点转发 MouseEnter，驱动 Kubai 矢量图标悬停动效；退场条件：上游提供父级 hover 向被动子图标传播机制后可移除。
+    /// 当某个交互容器进入 hover 态时，向其直接归属子树内设置了 `PointerEvents::None`
+    /// 且监听 `EventKind::MouseEnter` 的被动装饰节点（如动态矢量图标）转发一次进入信号；
+    /// 遇到嵌套的子交互容器时立即停止下钻，避免外层卡片误触发内部按钮图标。
+    pub(super) fn notify_hover_entered_descendants(&mut self, root_key: Key) {
+        use crate::{EventPayload, element::JsEvent, ops::EventKind, props::PointerEvents};
+        let mut stack: Vec<Key> = self.nodes[root_key as usize].children.clone();
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let pointer = match node.props.as_deref().map(|p| p.pointer_events) {
+                Some(PointerEvents::Auto) | None => node.class_pointer,
+                Some(set) => set,
+            };
+            let events = node.mounted_events();
+            if pointer == PointerEvents::None {
+                if events.contains(EventKind::MouseEnter) {
+                    let id = node.id;
+                    self.events.push(JsEvent::Event(
+                        id,
+                        EventKind::MouseEnter,
+                        EventPayload::Mouse(Default::default()),
+                    ));
+                }
+                stack.extend_from_slice(&self.nodes[k as usize].children);
+                continue;
+            }
+            let is_nested_hover_host =
+                (node.tracked & state::HOVERED != 0) || events.contains(EventKind::MouseEnter);
+            if !is_nested_hover_host {
+                stack.extend_from_slice(&node.children);
+            }
         }
     }
 

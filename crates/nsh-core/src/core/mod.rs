@@ -29,6 +29,7 @@ mod touch;
 mod views;
 mod watch;
 mod web_evaluation;
+mod web_print;
 
 /// The most network image checks [`Core`] remembers for its canvases; past
 /// it, it starts over.
@@ -834,6 +835,8 @@ struct Node {
     queued: bool,
     /// In `Core::pending_text`.
     text_queued: bool,
+    // MagicTutor fork: 保存文本节点的输入诊断印记，用于端到端输入到绘制延迟追踪；退场条件：上游支持文本输入溯源印记后可移除。
+    text_content_stamp: Option<crate::input_trace::ContentStamp>,
     /// A list cell whose subtree was laid out again this commit.
     relaid: bool,
     /// Where its layout root had the origin of the view around it (its
@@ -1145,6 +1148,8 @@ impl Node {
         if !self.pan_enabled {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
+            // MagicTutor fork: 禁用 pan 时一并屏蔽连续 PanMove 事件；退场条件：上游原生支持 PanMove 后可移除。
+            events.set(EventKind::PanMove, false);
         }
         if self
             .root
@@ -1194,7 +1199,8 @@ impl Node {
         style.windows_backdrop = self.rare().windows_backdrop;
         // A list in its parent's viewport is a plain view clipping its
         // cells (a scroll view clips its content).
-        if self.list.as_ref().is_some_and(|l| l.parent) {
+        // MagicTutor fork: 允许父视口虚拟列表通过 overflow_visible 关闭行裁剪，使侧边栏/槽区控件可绘制到列表边界之外；退场条件：上游 VirtualList 原生支持 overflow_visible 后可移除。
+        if self.list.as_ref().is_some_and(|l| l.parent && l.clip_rows) {
             style.overflow_hidden = true;
         }
         if self.spare || self.hidden_in_text {
@@ -1354,6 +1360,7 @@ impl Node {
             dirty: 0,
             queued: false,
             text_queued: false,
+            text_content_stamp: None,
             relaid: false,
             emitted: None,
             escapes: false,
@@ -1491,10 +1498,12 @@ struct Inherited {
 fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
     let t = style.transition?;
     use crate::effects::{Transition, TransitionProps};
-    t.properties.has(TransitionProps::COLORS).then_some(Transition {
-        properties: TransitionProps(TransitionProps::COLORS),
-        ..t
-    })
+    t.properties
+        .has(TransitionProps::COLORS)
+        .then_some(Transition {
+            properties: TransitionProps(TransitionProps::COLORS),
+            ..t
+        })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's
@@ -3922,6 +3931,16 @@ impl<M: TextEngine> Core<M> {
             }
             Op::Command { id, command } => {
                 self.key(id)?;
+                // MagicTutor fork: 组件封装节点作为其根视图的别名时，将键盘与无障碍焦点命令透传至实际原生视图，避免 ref 聚焦失效；退场条件：上游焦点命令原生解引用组件别名后可移除。
+                let id = if matches!(
+                    command,
+                    Command::Focus | Command::Blur | Command::AccessibilityFocus
+                ) {
+                    let root = self.base_of(id);
+                    self.native_id(root)
+                } else {
+                    id
+                };
                 self.commands.push((id, command));
                 Ok(())
             }
@@ -4525,6 +4544,8 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        // MagicTutor fork: 在 overlay/fixed 阶段前拦截含独立表面的非法离屏测量子树；退场条件：上游提供官方离屏布局测量能力后可移除。
+        self.reject_non_intrinsic_measurements();
         self.flush_detached_all();
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
@@ -4584,6 +4605,8 @@ impl<M: TextEngine> Core<M> {
             self.sync_relations();
         }
         self.flush_dirty();
+        // MagicTutor fork: 在脏节点与文本构建完成后立即执行离屏固有尺寸测量并销毁临时宿主，避免临时节点进入主布局与挂载批次；退场条件：上游提供官方离屏布局测量能力后可移除。
+        self.finish_layout_measurements();
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
@@ -4675,6 +4698,13 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
             answer.borrow_mut().deliver(self.list_scroll_position(id));
         }
+        // MagicTutor fork: 在本轮提交布局完成后回传虚拟列表行主轴范围测量结果；退场条件：上游提供官方行范围查询 API 后可移除。
+        for request in std::mem::take(&mut self.components.list_row_measurements) {
+            request
+                .answer
+                .borrow_mut()
+                .deliver(self.list_item_range(request.list, request.index));
+        }
         // And their transitions' time, with this commit's styles.
         for (id, answer) in std::mem::take(&mut self.components.transition_times) {
             answer.borrow_mut().deliver(self.transition_time(id));
@@ -4682,6 +4712,9 @@ impl<M: TextEngine> Core<M> {
         // And their texts, with this commit's.
         for (id, answer) in std::mem::take(&mut self.components.text_contents) {
             answer.borrow_mut().deliver(self.text_content(id));
+        }
+        for (id, answer) in std::mem::take(&mut self.components.text_glyph_rects) {
+            answer.borrow_mut().deliver(self.text_glyph_rects(id));
         }
         // Into the scroll commands of the scroll views around, in place,
         // with this commit's layout and the scrolls of the commands before.
@@ -4851,6 +4884,15 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                // MagicTutor fork: 在挂载前为 PopupMenu 控件锚点填充实际 RTL 书写方向；退场条件：上游 PopupMenu 原生支持控件锚点后可移除。
+                if let crate::desktop::DesktopCommand::PopupMenu {
+                    anchor: Some(anchor),
+                    ..
+                } = desktop.as_mut()
+                    && let Ok(key) = self.key(anchor.node)
+                {
+                    anchor.rtl = self.nodes[key as usize].rtl;
+                }
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }
@@ -4861,6 +4903,8 @@ impl<M: TextEngine> Core<M> {
                 Command::SetClipboard(_)
                 | Command::SetClipboardItem(_)
                 | Command::ReadClipboard { .. }
+                | Command::ReadClipboardItem { .. }
+                | Command::WriteClipboardItem { .. }
                 | Command::SetClipboardImage(_)
                 | Command::ReadClipboardImage { .. }
                 | Command::ReadClipboardFiles { .. }
@@ -4871,6 +4915,14 @@ impl<M: TextEngine> Core<M> {
                     | Command::ReadClipboardFiles { id: request } = &command
                     {
                         self.answer_clipboard(*request, components::ClipboardAnswer::default());
+                    }
+                    if let Command::ReadClipboardItem { id: request, .. }
+                    | Command::WriteClipboardItem { id: request, .. } = &command
+                    {
+                        self.answer_clipboard_item(
+                            *request,
+                            Err("clipboard capability is not granted".into()),
+                        );
                     }
                     if matches!(
                         command,
@@ -4886,6 +4938,8 @@ impl<M: TextEngine> Core<M> {
                 Command::SetClipboard(_)
                 | Command::SetClipboardItem(_)
                 | Command::ReadClipboard { .. }
+                | Command::ReadClipboardItem { .. }
+                | Command::WriteClipboardItem { .. }
                 | Command::SetClipboardImage(_)
                 | Command::ReadClipboardImage { .. }
                 | Command::ReadClipboardFiles { .. }
@@ -4900,6 +4954,17 @@ impl<M: TextEngine> Core<M> {
                         Command::SetClipboardItem(item) => {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
+                        }
+                        Command::ReadClipboardItem {
+                            id: request,
+                            formats,
+                        } => {
+                            let result = clipboard.read_item_formats(formats);
+                            self.answer_clipboard_item(*request, result);
+                        }
+                        Command::WriteClipboardItem { id: request, item } => {
+                            let result = clipboard.write_item_formats(item.clone()).map(|()| None);
+                            self.answer_clipboard_item(*request, result);
                         }
                         Command::SetClipboardImage(_) => clipboard.set_item(None),
                         Command::ReadClipboard {
@@ -4920,6 +4985,29 @@ impl<M: TextEngine> Core<M> {
                         }
                         _ => {}
                     }
+                    continue;
+                }
+                // MagicTutor fork: 在不支持多格式剪贴板的平台显式返回错误，避免静默挂起或降级为纯文本；退场条件：上游全平台支持多格式剪贴板读写后可移除。
+                Command::ReadClipboardItem { id: request, .. }
+                | Command::WriteClipboardItem { id: request, .. }
+                    if self.components.environment.os != crate::platform::Os::MacOs
+                        && !matches!(
+                            (&command, self.components.environment.os),
+                            (
+                                Command::WriteClipboardItem { .. },
+                                crate::platform::Os::Windows | crate::platform::Os::Linux
+                            )
+                        ) =>
+                {
+                    self.answer_clipboard(
+                        *request,
+                        components::ClipboardAnswer {
+                            item_result: Some(Err(
+                                "multi-format clipboard is unsupported on this platform".to_owned(),
+                            )),
+                            ..Default::default()
+                        },
+                    );
                     continue;
                 }
                 // A platform that cannot tell whether the system took a
@@ -8191,6 +8279,13 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            // MagicTutor fork: 记录文本节点的输入诊断印记并触发文本块重建，用于端到端输入延迟测量；退场条件：上游原生支持文本内容溯源印记后可移除。
+            Prop::TextContentStamp(value) => {
+                if node.kind == Kind::Text && node.text_content_stamp != value {
+                    node.text_content_stamp = value;
+                    rebuild_span = true;
+                }
+            }
             Prop::ClearsKeyboard(value) => {
                 if node.rare().clears_keyboard != value {
                     // The `env()` terms in its subtree may come to
@@ -8492,6 +8587,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
+                    // MagicTutor fork: 将 HoldPosition 属性同步到 OverlayConfig；退场条件：上游 OverlayProp 原生支持 HoldPosition 后可移除。
+                    OverlayProp::HoldPosition(v) => c.hold_position = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
                     | OverlayProp::Closing(_)
@@ -9865,6 +9962,8 @@ impl<M: TextEngine> Core<M> {
             run.block = NO_KEY;
         }
         self.cancel_web_evaluations(id);
+        // MagicTutor fork: 节点卸载时取消未完成的 WebView PDF 打印/导出会话并清理临时文件；退场条件：上游 WebView 原生集成 PDF 导出生命周期管理后可移除。
+        self.cancel_web_prints(id);
         self.webview_released(id);
         if key == self.root {
             return Ok(());
@@ -12113,6 +12212,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = AttributedText {
             paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
+            content_stamp: node.text_content_stamp,
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
             locale: Some(self.components.shaping_locale),
@@ -12343,6 +12443,7 @@ impl<M: TextEngine> Core<M> {
                         out.test_ids.push(crate::text::SpanTestId {
                             start,
                             end: out.len_utf16(),
+                            node: child.id,
                             test_id,
                         });
                     }
@@ -14910,6 +15011,13 @@ impl<M: TextEngine> Core<M> {
             if outer_to.is_some() {
                 self.ask_outer(o.view, outer_to, 0.0);
             }
+            // MagicTutor fork: 非裁剪父视口列表的行单元格为独立布局根，行定位后需向上刷新命中溢出范围，确保槽区/外伸控件可交互；退场条件：上游父视口列表原生支持 overflow_visible 命中溢出传播后可移除。
+            if self.nodes[key as usize].open_parent_list() {
+                let mut ancestor = key;
+                while ancestor != NO_KEY && self.update_overflow(ancestor) {
+                    ancestor = self.nodes[ancestor as usize].parent;
+                }
+            }
             self.sync_spacer(key, false);
             return;
         }
@@ -16360,6 +16468,9 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::Zoomable(v)) => p.zoomable = v,
         (NativeProps::WebView(p), P::UrlSchemes(v)) => p.url_schemes = v,
         (NativeProps::WebView(p), P::DeferDownloads(v)) => p.defer_downloads = v,
+        // MagicTutor fork: 将 WebView 的 PDF 导航拦截与页面背景绘制属性写入 WebProps；退场条件：上游原生支持这两个 WebView 属性后可移除。
+        (NativeProps::WebView(p), P::CapturePdfNavigation(v)) => p.capture_pdf_navigation = v,
+        (NativeProps::WebView(p), P::PageBackground(v)) => p.page_background = v,
         (NativeProps::Video(p), P::Source(v)) => {
             p.source = match v {
                 crate::WebSource::Uri(uri) => Some(uri),
@@ -16430,7 +16541,10 @@ fn directed_align(align: TextAlign, rtl: bool) -> TextAlign {
 /// The gestures and touches a view handles besides presses: one with a
 /// handler of them is something the user moves (a draggable ball), which a
 /// terminal keeps (`terminal_layout::Role::interactive`).
-const HANDLED: [EventKind; 7] = [
+// MagicTutor fork: 将连续 PanMove/PinchMove 纳入已处理手势集合，确保仅监听连续事件的视图被识别为可交互；退场条件：上游 HANDLED 原生包含 PanMove/PinchMove 后可移除。
+const HANDLED: [EventKind; 9] = [
+    EventKind::PanMove,
+    EventKind::PinchMove,
     EventKind::PanStart,
     EventKind::PanEnd,
     EventKind::PinchStart,
@@ -16448,13 +16562,15 @@ const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-const DISABLED_OFF: [EventKind; 8] = [
+// MagicTutor fork: disabled 视图同步屏蔽 FileDragMove，与 FileDragEnter/Leave/Drop 行为一致；退场条件：上游 DISABLED_OFF 原生包含 FileDragMove 后可移除。
+const DISABLED_OFF: [EventKind; 9] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
     EventKind::PressUp,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
+    EventKind::FileDragMove,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
 ];

@@ -1043,12 +1043,53 @@ fn lerp_masks(a: &[Gradient], b: &[Gradient], t: f32) -> Option<Vec<Gradient>> {
     a.iter().zip(b).map(|(a, b)| a.lerp(b, t)).collect()
 }
 
+// MagicTutor fork: 0 宽度边框/轮廓过渡按透明色处理，避免从默认黑色闪出黑边；并在颜色-only 过渡消失或双透明色时跳过空转；退场条件：上游过渡系统原生按 0 宽度透明处理边框/轮廓后可移除。
+/// Visible color of a stroke (`outline` or border side): an absent stroke
+/// (`width == 0`) draws nothing and behaves as transparent during color
+/// transitions so appearing/disappearing strokes fade cleanly instead of
+/// flashing through the unrendered [`Color::BLACK`] default.
+fn stroke_color(width: Points, color: Color) -> Color {
+    if width > Points::ZERO {
+        color
+    } else {
+        Color::TRANSPARENT
+    }
+}
+
+fn color_differs(a: Color, b: Color) -> bool {
+    !(a.to_f64().3 <= 0.0 && b.to_f64().3 <= 0.0) && a != b
+}
+
+fn borders_color_differs(a: &ViewStyle, b: &ViewStyle, animates_shape: bool) -> bool {
+    let (wa, wb) = (a.borders.widths.to_array(), b.borders.widths.to_array());
+    (0..4).any(|i| {
+        if !animates_shape && wb[i] <= Points::ZERO {
+            return false;
+        }
+        color_differs(
+            stroke_color(wa[i], a.borders.colors[i]),
+            stroke_color(wb[i], b.borders.colors[i]),
+        )
+    })
+}
+
+fn outline_color_differs(a: &ViewStyle, b: &ViewStyle, animates_shape: bool) -> bool {
+    if !animates_shape && b.outline.width <= Points::ZERO {
+        return false;
+    }
+    color_differs(
+        stroke_color(a.outline.width, a.outline.color),
+        stroke_color(b.outline.width, b.outline.color),
+    )
+}
+
 /// Whether the selected property groups have an interpolable change.
 fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
+    let animates_shape = props.has(TransitionProps::SHAPE);
     (props.has(TransitionProps::COLORS)
         && (a.background_color != b.background_color
-            || a.borders.colors != b.borders.colors
-            || a.outline.color != b.outline.color
+            || borders_color_differs(a, b, animates_shape)
+            || outline_color_differs(a, b, animates_shape)
             || a.tint_color != b.tint_color))
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
@@ -1064,7 +1105,7 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
             let (ma, mb) = (mask_images(a), mask_images(b));
             ma != mb && lerp_masks(ma, mb, 0.0).is_some()
         })
-        || (props.has(TransitionProps::SHAPE)
+        || (animates_shape
             && (a.border_radius != b.border_radius
                 || a.corner_radius != b.corner_radius
                 || a.borders.widths != b.borders.widths
@@ -1082,9 +1123,19 @@ fn lerp_style(
 ) {
     if props.has(TransitionProps::COLORS) {
         out.background_color = lerp_color(from.background_color, to.background_color, t);
-        out.borders.colors =
-            std::array::from_fn(|i| lerp_color(from.borders.colors[i], to.borders.colors[i], t));
-        out.outline.color = lerp_color(from.outline.color, to.outline.color, t);
+        let (wa, wb) = (from.borders.widths.to_array(), to.borders.widths.to_array());
+        out.borders.colors = std::array::from_fn(|i| {
+            lerp_color(
+                stroke_color(wa[i], from.borders.colors[i]),
+                stroke_color(wb[i], to.borders.colors[i]),
+                t,
+            )
+        });
+        out.outline.color = lerp_color(
+            stroke_color(from.outline.width, from.outline.color),
+            stroke_color(to.outline.width, to.outline.color),
+            t,
+        );
         if let (Some(a), Some(b)) = (from.tint_color, to.tint_color) {
             out.tint_color = Some(lerp_color(a, b, t));
         }

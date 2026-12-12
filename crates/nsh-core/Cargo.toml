@@ -13,6 +13,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tempfile = "3"
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
 rustc-hash.workspace = true

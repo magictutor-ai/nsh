@@ -679,6 +679,23 @@ impl ElementRef {
         answer
     }
 
+    /// Prints the current document as a paginated PDF on macOS.
+    pub fn print_to_pdf(
+        &self,
+        staging: std::path::PathBuf,
+        options: crate::webview::PrintOptions,
+    ) -> Answer<Result<u64, String>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::WebPrint(node, staging, options, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Err("ERR_WEBVIEW_ABORTED".into()));
+        }
+        answer
+    }
+
     /// Sends `data` to a web view's page (a `message` event on `window`).
     pub fn post_message(&self, data: impl Into<String>) {
         self.send(Command::PostMessage(data.into()));
@@ -832,6 +849,35 @@ impl ElementRef {
             .is_none()
         {
             slot.borrow_mut().deliver(String::new());
+        }
+        answer
+    }
+
+    /// The item's main-axis range in list content coordinates after the
+    /// next layout, using the list's current estimate for unmeasured rows.
+    pub fn measure_list_row(&self, index: u32) -> Answer<Option<std::ops::Range<Points>>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::MeasureListRow(node, index, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(None);
+        }
+        answer
+    }
+
+    /// Rendered bounding boxes of every character in laid-out `Text` leaves
+    /// under this element, relative to this element's border box (y down),
+    /// queried directly from the platform [`crate::TextEngine`].
+    pub fn text_glyph_rects(&self) -> Answer<Vec<crate::TextGlyphRect>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::TextGlyphRects(node, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Vec::new());
         }
         answer
     }

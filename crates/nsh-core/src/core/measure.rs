@@ -3,7 +3,7 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use super::{Core, Key, Kind, NO_KEY, list::ListState};
+use super::{Core, Key, Kind, NO_KEY, Node, list::ListState};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
@@ -11,7 +11,23 @@ use crate::{
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     props::EdgeInsets,
     text::TextEngine,
+    transform::Matrix,
 };
+
+// MagicTutor fork: 区分开启 overflow_visible 的父视口列表，使其行单元格外伸控件在命中测试与溢出计算中不被裁剪；退场条件：上游 VirtualList 原生支持 overflow_visible 后可移除。
+impl Node {
+    pub(super) fn open_parent_list(&self) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.parent && !list.clip_rows)
+    }
+
+    pub(super) fn clips_children(&self) -> bool {
+        self.view_style.overflow_hidden
+            || matches!(self.kind, Kind::Scroll | Kind::Stack)
+            || (self.kind == Kind::List && !self.open_parent_list())
+    }
+}
 
 /// The offset that places the range `start..start + len` of a scroll
 /// view's content in its `viewport` as `align` says, from `offset`.
@@ -164,8 +180,7 @@ impl<M: TextEngine> Core<M> {
         }
         let size = node.frame.size;
         let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
-        let clips = node.view_style.overflow_hidden
-            || matches!(node.kind, Kind::Scroll | Kind::List | Kind::Stack);
+        let clips = node.clips_children();
         if !inside && (clips || pointer == PointerEvents::BoxOnly) {
             return None;
         }
@@ -333,8 +348,12 @@ impl<M: TextEngine> Core<M> {
                 else {
                     continue;
                 };
-                self.nodes[key as usize].passed_hover = true;
+                let was_hovered =
+                    std::mem::replace(&mut self.nodes[key as usize].passed_hover, true);
                 self.states_changed(key);
+                if !was_hovered {
+                    self.notify_hover_entered_descendants(key);
+                }
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseEnter)
@@ -379,6 +398,66 @@ impl<M: TextEngine> Core<M> {
             stack.extend(node.children.iter().rev().copied());
         }
         text
+    }
+
+    pub(super) fn text_glyph_rects(&self, id: NodeId) -> Vec<crate::TextGlyphRect> {
+        let mut out = Vec::new();
+        let Ok(root_key) = self.key(id) else {
+            return out;
+        };
+        let mut buf = Vec::new();
+        let mut stack = vec![(root_key, 0.0_f32, 0.0_f32)];
+        while let Some((k, ox, oy)) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+                continue;
+            }
+            let (nx, ny) = if k == root_key {
+                (0.0, 0.0)
+            } else if valid(&node.frame) {
+                (ox + node.frame.origin.x.0, oy + node.frame.origin.y.0)
+            } else {
+                (ox, oy)
+            };
+            if let Some(layout_id) = node.layout
+                && let Some(super::LeafContext::Text(cx)) = self.layout.get_node_context(layout_id)
+                && let Some(laid) = &cx.laid_out
+            {
+                let base_x = nx + laid.content.origin.x.0;
+                let base_y = ny + laid.content.origin.y.0;
+                let mut utf16 = 0u32;
+                for ch in laid.text.text.chars() {
+                    let len16 = ch.len_utf16() as u32;
+                    let next_utf16 = utf16 + len16;
+                    if ch != '\u{FFFC}' && ch != '\n' && ch != '\r' {
+                        buf.clear();
+                        self.text_engine
+                            .range_rects(&laid.layout, utf16..next_utf16, &mut buf);
+                        if let Some(rect) = buf.first()
+                            && rect.size.width.0 > 0.0
+                            && rect.size.height.0 > 0.0
+                        {
+                            out.push(crate::TextGlyphRect {
+                                text: ch.to_string(),
+                                bounds: Bounds::new(
+                                    Point::new(
+                                        Points(base_x + rect.origin.x.0),
+                                        Points(base_y + rect.origin.y.0),
+                                    ),
+                                    rect.size,
+                                ),
+                            });
+                        }
+                    }
+                    utf16 = next_utf16;
+                }
+                continue;
+            }
+            for &child in node.children.iter().rev() {
+                stack.push((child, nx, ny));
+            }
+        }
+        out
     }
 
     /// The content offset `scroll` shows with this commit: the platform's
@@ -732,6 +811,128 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    // MagicTutor fork: 计算节点经所有祖先 transform 与滚动缩放后的视觉包围盒，供 Overlay 锚定缩放画布内的元素；退场条件：上游 Overlay 定位原生基于变换后视觉边界后可移除。
+    /// The axis-aligned box `id` draws in the root view, after the
+    /// transforms (and scroll zoom) of every view around it. Overlay
+    /// anchors use this visual box: a menu anchored inside a scaled board
+    /// belongs beside what the user sees, rather than at the unscaled
+    /// layout coordinate `measure` reports to `ref.measure()`.
+    pub(super) fn visual_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        if !node.created || node.layout.is_none() || !valid(&node.frame) {
+            return None;
+        }
+        if key != self.root && !self.in_tree(key) {
+            return None;
+        }
+
+        let mut points = [
+            [0.0_f64, 0.0, 0.0],
+            [f64::from(node.frame.size.width.0), 0.0, 0.0],
+            [
+                f64::from(node.frame.size.width.0),
+                f64::from(node.frame.size.height.0),
+                0.0,
+            ],
+            [0.0, f64::from(node.frame.size.height.0), 0.0],
+        ];
+        let mut k = key;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            // Modals (and the views UIKit places) are root views of their
+            // own: positions are in them.
+            if matches!(
+                n.kind,
+                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
+            ) {
+                break;
+            }
+            let style = self.mounted_view_style(k);
+            if !style.transform.ops().is_empty() {
+                let (offset, _) = style.transform_origin.offset(n.frame.size);
+                let origin = point(
+                    n.frame.size.width / 2.0 + offset.x,
+                    n.frame.size.height / 2.0 + offset.y,
+                );
+                let matrix = transform_about_origin(
+                    &style.transform.matrix(|i| {
+                        n.rare()
+                            .animated
+                            .iter()
+                            .find(|(p, _)| {
+                                *p == crate::animation::AnimationProp::Transform(i as u8)
+                            })
+                            .and_then(|&(_, id)| self.reach.value(id))
+                    }),
+                    origin,
+                );
+                for p in &mut points {
+                    *p = project_point(&matrix, *p);
+                }
+            }
+            if n.layout.is_some() && valid(&n.frame) {
+                for p in &mut points {
+                    p[0] += f64::from(n.frame.origin.x.0);
+                    p[1] += f64::from(n.frame.origin.y.0);
+                }
+            }
+            // An overlay is placed in its root view.
+            if n.is_overlay() {
+                break;
+            }
+            let parent = n.parent;
+            if parent == NO_KEY {
+                break;
+            }
+            // In a scroll view's content: where the content is now.
+            if let Some(scroll) = self.nodes[parent as usize].scroll.as_deref() {
+                for p in &mut points {
+                    p[0] = p[0] * f64::from(scroll.zoom) - f64::from(scroll.offset.0);
+                    p[1] = p[1] * f64::from(scroll.zoom) - f64::from(scroll.offset.1);
+                }
+            }
+            k = parent;
+        }
+        let finite = points
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+        if !finite {
+            return None;
+        }
+        let x0 = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let y0 = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let x1 = points
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let y1 = points
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some(rect(
+            x0 as f32,
+            y0 as f32,
+            (x1 - x0) as f32,
+            (y1 - y0) as f32,
+        ))
+    }
+
+    // MagicTutor fork: 查询虚拟列表指定项的主轴内容范围，供 ElementRef::measure_list_row 回传；退场条件：上游提供官方行范围查询 API 后可移除。
+    pub(super) fn list_item_range(
+        &self,
+        id: NodeId,
+        index: u32,
+    ) -> Option<std::ops::Range<Points>> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        if !node.created || !self.in_tree(key) {
+            return None;
+        }
+        let range = node.list.as_ref()?.item_range(index)?;
+        Some(Points(range.start)..Points(range.end))
+    }
+
     /// Answers JS's `ref.measureScrollPosition()` call `call`.
     pub(super) fn answer_scroll_position(&mut self, id: NodeId, call: u32) {
         let value = self
@@ -751,8 +952,8 @@ impl<M: TextEngine> Core<M> {
         if !node.created || key == self.root {
             return false;
         }
-        let clips = node.view_style.overflow_hidden
-            || matches!(node.kind, Kind::Scroll | Kind::List | Kind::Stack);
+        let open_list = node.open_parent_list();
+        let clips = node.clips_children();
         let extent = if clips || !valid(&node.frame) || node.children.is_empty() {
             None
         } else {
@@ -760,7 +961,12 @@ impl<M: TextEngine> Core<M> {
             let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, w, h);
             for &child in &node.children {
                 let c = &self.nodes[child as usize];
-                if c.is_layout_root() || c.layout.is_none() || !c.created || !valid(&c.frame) {
+                let list_cell = open_list && c.kind == Kind::Cell && !c.spare;
+                if (c.is_layout_root() && !list_cell)
+                    || c.layout.is_none()
+                    || !c.created
+                    || !valid(&c.frame)
+                {
                     continue;
                 }
                 let f = c.frame;
@@ -818,6 +1024,34 @@ impl<M: TextEngine> Core<M> {
         moved.clear();
         self.slop_moved = moved;
     }
+}
+
+// MagicTutor fork: visual_bounds 使用的矩阵变换辅助函数；退场条件：上游提供公共变换投影工具后可移除。
+/// A row-vector matrix around `origin` in the target view's local space.
+fn transform_about_origin(transform: &Matrix, origin: Point<Points>) -> Matrix {
+    let translation = |x: f64, y: f64| {
+        let mut m = Matrix::IDENTITY;
+        m.0[12] = x;
+        m.0[13] = y;
+        m
+    };
+    translation(-f64::from(origin.x.0), -f64::from(origin.y.0))
+        .mul(transform)
+        .mul(&translation(f64::from(origin.x.0), f64::from(origin.y.0)))
+}
+
+/// Projects the point `p` with a row-vector homogeneous matrix.
+fn project_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
+    let [x, y, z] = p;
+    let w = x * m.0[3] + y * m.0[7] + z * m.0[11] + m.0[15];
+    if w.abs() < 1e-12 {
+        return [f64::NAN; 3];
+    }
+    [
+        (x * m.0[0] + y * m.0[4] + z * m.0[8] + m.0[12]) / w,
+        (x * m.0[1] + y * m.0[5] + z * m.0[9] + m.0[13]) / w,
+        (x * m.0[2] + y * m.0[6] + z * m.0[10] + m.0[14]) / w,
+    ]
 }
 
 #[cfg(test)]

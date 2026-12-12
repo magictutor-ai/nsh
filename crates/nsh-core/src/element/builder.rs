@@ -859,6 +859,7 @@ impl ElNode {
 }
 
 /// Any element, its type erased.
+#[derive(Clone)]
 pub struct AnyElement(pub(crate) ElNode);
 
 /// What can be a child: elements, and strings (as texts).
@@ -1697,8 +1698,9 @@ pub trait Accessible: Element {
     /// [`Interactive::disabled`]).
     fn accessibility_state(mut self, state: impl IntoReactive<AccessibilityState>) -> Self {
         self.node().bind_attr(state, |a, state| {
+            // MagicTutor fork: 合并显式传入的 disabled 无障碍状态与交互 disabled 状态，防止业务显式设置 aria-disabled 时被覆盖清除；退场条件：上游 accessibility_state 原生合并 state.disabled 后可移除。
             a.state = AccessibilityState {
-                disabled: a.state.disabled,
+                disabled: a.state.disabled || state.disabled,
                 ..state
             };
         });
@@ -1982,6 +1984,17 @@ pub trait Interactive: Element {
         )
     }
 
+    /// A local file drag moved within this desktop drop destination.
+    fn on_file_drag_move<M>(
+        self,
+        listener: impl IntoListener<events::FileDragMoveEvent, M>,
+    ) -> Self {
+        self.on(
+            EventKind::FileDragMove,
+            events::typed(listener.into_listener(), events::file_drag_move),
+        )
+    }
+
     /// A local file drag left this desktop drop destination.
     fn on_file_drag_leave<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.on(
@@ -2256,6 +2269,90 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Declares this element's [`super::InteractionOrder`] for ancestor
+    /// touch arbitration. Ancestor claims with a lower order are skipped
+    /// automatically when a touch hits inside this subtree.
+    fn interaction_order(mut self, order: super::InteractionOrder) -> Self {
+        super::responder::of(self.node()).order = Some(order);
+        self
+    }
+
+    /// Captures touches during `Start` at [`super::InteractionOrder::ELEVATED`]
+    /// before descendants run their own claims (automatically yielding to
+    /// higher-order descendants such as [`super::InteractionOrder::OVERLAY`]).
+    fn capture_touches_on_start<F>(self, should_capture: F) -> Self
+    where
+        F: Fn(&super::ClaimRequest) -> bool + 'static,
+    {
+        self.claim_touches(
+            super::TouchClaim::on_start()
+                .capture()
+                .order(super::InteractionOrder::ELEVATED)
+                .ask(move |req: &super::ClaimRequest| {
+                    if should_capture(req) {
+                        req.claim();
+                    }
+                }),
+        )
+    }
+
+    /// Claims touches on `Start` and locks them with `keep_touches(true)`.
+    fn claim_leaf_touches<F>(self, should_claim: F) -> Self
+    where
+        F: Fn(&super::ClaimRequest) -> bool + 'static,
+    {
+        self.claim_touches(
+            super::TouchClaim::on_start().ask(move |req: &super::ClaimRequest| {
+                if should_claim(req) {
+                    req.claim();
+                }
+            }),
+        )
+        .keep_touches(true)
+    }
+
+    /// Unconditionally claims touches on `Start` with `keep_touches(true)`.
+    fn claim_leaf_touches_always(self) -> Self {
+        self.claim_touches(super::TouchClaim::on_start())
+            .keep_touches(true)
+    }
+
+    /// Routes touches during `Move` at [`super::InteractionOrder::DEFAULT`]
+    /// when neither a capture nor a leaf claimed them.
+    fn route_touches_on_move<F>(self, should_claim: F) -> Self
+    where
+        F: Fn(&super::ClaimRequest) -> bool + 'static,
+    {
+        self.claim_touches(
+            super::TouchClaim::on_move().ask(move |req: &super::ClaimRequest| {
+                if should_claim(req) {
+                    req.claim();
+                }
+            }),
+        )
+    }
+
+    /// Delegated `Move` router for controllers that call `req.claim()` directly.
+    fn route_touches_on_move_with<F>(self, ask: F) -> Self
+    where
+        F: Fn(&super::ClaimRequest) + 'static,
+    {
+        self.claim_touches(super::TouchClaim::on_move().ask(ask))
+    }
+
+    /// Capturing `Move` router at [`super::InteractionOrder::ELEVATED`].
+    fn capture_touches_on_move<F>(self, ask: F) -> Self
+    where
+        F: Fn(&super::ClaimRequest) + 'static,
+    {
+        self.claim_touches(
+            super::TouchClaim::on_move()
+                .capture()
+                .order(super::InteractionOrder::ELEVATED)
+                .ask(ask),
+        )
+    }
+
     /// It became the responder (TS: `onResponderGrant`).
     fn on_responder_grant<M>(
         mut self,
@@ -2398,6 +2495,14 @@ pub trait Interactive: Element {
         )
     }
 
+    /// A continuous pan sample, in window logical points from gesture start.
+    fn on_pan_move<M>(self, listener: impl IntoListener<PanEvent, M>) -> Self {
+        self.on(
+            EventKind::PanMove,
+            events::typed(listener.into_listener(), events::pan),
+        )
+    }
+
     /// The drag ended, with its velocity.
     fn on_pan_end<M>(self, listener: impl IntoListener<PanEvent, M>) -> Self {
         self.on(
@@ -2410,6 +2515,14 @@ pub trait Interactive: Element {
     fn on_pinch_start<M>(self, listener: impl IntoListener<GestureEvent, M>) -> Self {
         self.on(
             EventKind::PinchStart,
+            events::typed(listener.into_listener(), events::pinch),
+        )
+    }
+
+    /// A continuous pinch sample, including its window anchor when available.
+    fn on_pinch_move<M>(self, listener: impl IntoListener<GestureEvent, M>) -> Self {
+        self.on(
+            EventKind::PinchMove,
             events::typed(listener.into_listener(), events::pinch),
         )
     }
@@ -2566,6 +2679,15 @@ pub trait Interactive: Element {
     /// The id UI tests find it by.
     fn test_id(mut self, id: &str) -> Self {
         super::host::set(self.node(), Prop::TestId(Some(id.into())));
+        self
+    }
+
+    /// The id of a view whose content can change without remounting it, such
+    /// as a numbered button reused by a pagination. `None` clears the id.
+    fn test_id_with(mut self, id: impl IntoReactive<Option<SharedString>>) -> Self {
+        super::host::bind_prop(self.node(), id, |id| {
+            Prop::TestId(id.as_ref().map(SharedString::to_arc))
+        });
         self
     }
 
@@ -3023,6 +3145,11 @@ fn span(mut el: ElNode) -> ElNode {
 }
 
 impl Text {
+    /// Associates this text's content with an opt-in presentation trace.
+    pub fn content_stamp(mut self, stamp: crate::input_trace::ContentStamp) -> Self {
+        super::host::set(&mut self.0, Prop::TextContentStamp(Some(stamp)));
+        self
+    }
     /// Its final layout, each time it is laid out anew: the platform text
     /// engine's own hit testing, caret and range boxes
     /// ([`crate::TextGeometry`]), where `onTextLayout`'s lines only allow

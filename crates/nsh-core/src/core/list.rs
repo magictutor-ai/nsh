@@ -808,6 +808,9 @@ pub(super) struct ListState {
     columns_anchor: Option<u32>,
     /// `viewport="parent"`: virtualized against the view around it.
     pub(super) parent: bool,
+    // MagicTutor fork: 支持父视口列表关闭行裁剪与自定义预渲染距离（overscan_distance）；退场条件：上游 ListState 原生支持这两个属性后可移除。
+    pub(super) clip_rows: bool,
+    overscan_distance: Option<f32>,
     /// The parent mode's view, once found.
     pub(super) outer: Option<Outer>,
     /// Parent mode: where the list's content starts in its view's content
@@ -880,6 +883,8 @@ impl ListState {
             key_ends: Vec::new(),
             columns_anchor: None,
             parent: false,
+            clip_rows: true,
+            overscan_distance: None,
             outer: None,
             outer_start: f32::NAN,
             limits: (0.0, 0.0),
@@ -1885,6 +1890,17 @@ impl ListState {
         self.blocks().body + self.row_prefix(self.row_of(i)) as f32
     }
 
+    // MagicTutor fork: 基于当前行高估算返回指定项在内容坐标系中的主轴范围，供 ElementRef::measure_list_row 使用；退场条件：上游 ListState 原生提供行范围查询后可移除。
+    /// Main-axis content range of an item, using current row estimates.
+    pub(super) fn item_range(&self, i: u32) -> Option<std::ops::Range<f32>> {
+        if i >= self.count {
+            return None;
+        }
+        let size = self.row_size(self.row_of(i));
+        let start = self.to_content(self.item_at(i), size);
+        Some(start..start + size)
+    }
+
     /// Size and position of each cell across the main axis: `(offset,
     /// size)` of column `col`. On a terminal's grid of `cell` points
     /// across, every column is as many whole Cells (the share rounded
@@ -2391,7 +2407,7 @@ impl ListState {
             return false;
         };
         !self.sizes.items.contains_key(&last)
-            && self.item_at(last) < self.natural_offset() + self.viewport * (1.0 + OVERSCAN)
+            && self.item_at(last) < self.natural_offset() + self.viewport + self.overscan()
     }
 
     /// The platform is about to scroll to `offset` (a command): the window
@@ -2530,10 +2546,31 @@ impl ListState {
         Some((first, last))
     }
 
+    // MagicTutor fork: 允许控制父视口列表行裁剪与自定义预渲染距离；退场条件：上游 ListState 原生支持这两个配置后可移除。
+    pub(super) fn set_clip_rows(&mut self, clip: bool) -> bool {
+        if self.clip_rows == clip {
+            return false;
+        }
+        self.clip_rows = clip;
+        self.dirty = true;
+        true
+    }
+
+    pub(super) fn set_overscan_distance(&mut self, distance: Option<f32>) {
+        if self.overscan_distance != distance {
+            self.overscan_distance = distance;
+            self.dirty = true;
+        }
+    }
+
+    fn overscan(&self) -> f32 {
+        self.overscan_distance.unwrap_or(self.viewport * OVERSCAN)
+    }
+
     /// The span of content (main axis, content coordinates) whose items
     /// are rendered: the viewport and the overscan around it.
     pub(super) fn render_window(&self) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         (
             self.offset - overscan,
             self.offset + self.viewport + overscan,
@@ -2548,7 +2585,7 @@ impl ListState {
     /// an end binds cells made in the idle frames before it rather than
     /// making new ones as it goes.
     fn item_window(&self, at: f32) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         let (start, end) = (at - overscan, at + self.viewport + overscan);
         // In a page, the window is where the page's viewport meets the
         // list: what lies outside the list is the page's, not empty.
@@ -2790,7 +2827,7 @@ impl ListState {
     fn urgent_span(&self, at: f32) -> (f32, f32) {
         let step = self.lead.abs();
         let ahead = if step <= self.viewport {
-            (URGENT_STEPS * step).min(self.viewport * OVERSCAN)
+            (URGENT_STEPS * step).min(self.overscan())
         } else {
             0.0
         };
