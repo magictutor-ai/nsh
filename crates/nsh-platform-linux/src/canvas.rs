@@ -1662,6 +1662,13 @@ impl Replay<'_> {
                 source.map(|s| [s.origin.x.0, s.origin.y.0, s.size.width.0, s.size.height.0]),
                 dest,
             ),
+            CanvasOp::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => self.draw_rgba(*width, *height, pixels, dest),
+            CanvasOp::DrawShadow { .. } | CanvasOp::DrawGpuSurface { .. } => {}
         }
     }
 
@@ -2174,6 +2181,69 @@ impl Replay<'_> {
                     let _ = c.paint();
                 }
             });
+            r.cr.set_operator(operator(r.state.composite));
+            if place(r.cr) {
+                let _ = r.cr.paint_with_alpha(r.state.alpha);
+            }
+        });
+    }
+
+    fn draw_rgba(&mut self, width: u32, height: u32, pixels: &[u8], dest: &[Num; 4]) {
+        if self.state.singular {
+            return;
+        }
+        let (w, h) = (width as usize, height as usize);
+        let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if w == 0 || h == 0 || pixels.len() < expected {
+            return;
+        }
+        let [dx, dy, dw, dh] = dest.map(|v| self.n(v));
+        if !dw.is_finite() || !dh.is_finite() || dw == 0.0 || dh == 0.0 {
+            return;
+        }
+        let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32) else {
+            return;
+        };
+        let stride = surface.stride() as usize;
+        if let Ok(mut data) = surface.data() {
+            for row in 0..h {
+                let src_row = &pixels[row * w * 4..(row + 1) * w * 4];
+                let dst_row = &mut data[row * stride..row * stride + w * 4];
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    // Premultiplied RGBA8 -> Cairo native-endian ARGB32 (BGRA on little-endian).
+                    #[cfg(target_endian = "little")]
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                    #[cfg(target_endian = "big")]
+                    {
+                        dst[0] = src[3];
+                        dst[1] = src[0];
+                        dst[2] = src[1];
+                        dst[3] = src[2];
+                    }
+                }
+            }
+        }
+        surface.mark_dirty();
+        let (sw, sh) = (width as f64, height as f64);
+        let place = |c: &cairo::Context| {
+            c.rectangle(dx, dy, dw, dh);
+            c.clip();
+            c.translate(dx, dy);
+            c.scale(dw / sw, dh / sh);
+            if c.set_source_surface(&surface, 0.0, 0.0).is_err() {
+                return false;
+            }
+            c.source().set_extend(cairo::Extend::Pad);
+            true
+        };
+        self.aside(|r| {
             r.cr.set_operator(operator(r.state.composite));
             if place(r.cr) {
                 let _ = r.cr.paint_with_alpha(r.state.alpha);

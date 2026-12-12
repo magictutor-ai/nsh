@@ -563,7 +563,7 @@ impl Mounter {
                 ) =>
                 {
                     match &**desktop {
-                        nsh_core::desktop::DesktopCommand::PopupMenu { items, at } => {
+                        nsh_core::desktop::DesktopCommand::PopupMenu { items, at, .. } => {
                             self.menus.popup(items, *at);
                         }
                         nsh_core::desktop::DesktopCommand::ClosePopupMenu => {

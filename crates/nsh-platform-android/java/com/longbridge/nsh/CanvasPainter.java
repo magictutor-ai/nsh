@@ -18,6 +18,7 @@ import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 
@@ -57,6 +58,8 @@ final class CanvasPainter {
 
     /** Composite operations or clearRect: the drawing gets a layer of its own. */
     private boolean needsLayer;
+    /** Reusable bitmap for synchronous premultiplied RGBA8 blits (opcode 44). */
+    private Bitmap rgbaBitmap;
     /** The drawing sets a shadow (see {@link CanvasBox}). */
     boolean hasShadow;
     boolean isEmpty() {
@@ -118,6 +121,7 @@ final class CanvasPainter {
                 case 43: i += 1; return true;
                 case 40: case 41: i += 4; return true;
                 case 42: i += 1 + 1 + 4 + 1 + 4; return true;
+                case 44: i += 1 + 1 + 1 + 4; return true;
                 default: return false;
             }
         }
@@ -326,6 +330,14 @@ final class CanvasPainter {
                 float density = flt();
                 float dx = num(), dy = num(), dw = num(), dh = num();
                 image(canvas, uri, hasSource, sx, sy, sw, sh, density, dx, dy, dw, dh);
+                return true;
+            }
+            case 44: {
+                int w = code[i++];
+                int h = code[i++];
+                byte[] rgba = (byte[]) objects[code[i++]];
+                float dx = num(), dy = num(), dw = num(), dh = num();
+                drawRgba(canvas, w, h, rgba, dx, dy, dw, dh);
                 return true;
             }
             default: return false;
@@ -759,6 +771,25 @@ final class CanvasPainter {
             d.setBounds(Math.round(dest.left), Math.round(dest.top), Math.round(dest.right), Math.round(dest.bottom));
             d.draw(canvas);
         }
+        canvas.restore();
+    }
+
+    /** Synchronous premultiplied RGBA8 blit (opcode 44) reusing a cached hardware-uploadable Bitmap. */
+    private void drawRgba(Canvas canvas, int w, int h, byte[] rgba, float dx, float dy, float dw, float dh) {
+        if (w <= 0 || h <= 0 || rgba == null || rgba.length < w * h * 4) return;
+        if (!Float.isFinite(dw) || !Float.isFinite(dh) || dw <= 0 || dh <= 0) return;
+        if (rgbaBitmap == null || rgbaBitmap.getWidth() != w || rgbaBitmap.getHeight() != h) {
+            rgbaBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            rgbaBitmap.setPremultiplied(true);
+        }
+        rgbaBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, w * h * 4));
+        paint.reset();
+        paint.setFilterBitmap(true);
+        paint.setAlpha(Math.round(s.alpha * 255));
+        compositing();
+        canvas.save();
+        canvas.concat(s.ctm);
+        canvas.drawBitmap(rgbaBitmap, null, new RectF(dx, dy, dx + dw, dy + dh), paint);
         canvas.restore();
     }
 

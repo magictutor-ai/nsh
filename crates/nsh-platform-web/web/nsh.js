@@ -6730,6 +6730,35 @@ class Player {
             Number.isFinite(dw) ? dw : sw / density,
             Number.isFinite(dh) ? dh : sh / density,
           );
+        } else if (name === "drawGpuSurface") {
+          const surface = globalThis.__nshGpuSurfaces?.get(args[0]);
+          if (!surface) continue;
+          const [dx, dy, dw, dh] = args.slice(1).map(v);
+          if (Number.isFinite(dw) && Number.isFinite(dh) && dw > 0 && dh > 0) {
+            cx.drawImage(surface, dx, dy, dw, dh);
+          }
+        } else if (name === "drawRgba") {
+          const [w, h, b64] = args;
+          const [dx, dy, dw, dh] = args.slice(3).map(v);
+          if (!(w > 0 && h > 0 && Number.isFinite(dw) && Number.isFinite(dh) && dw > 0 && dh > 0)) continue;
+          const bin = atob(b64);
+          const bytes = new Uint8ClampedArray(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          // Unpremultiply for Canvas 2D ImageData (which expects straight alpha).
+          for (let i = 0; i + 3 < bytes.length; i += 4) {
+            const a = bytes[i + 3];
+            if (a > 0 && a < 255) {
+              const inv = 255 / a;
+              bytes[i] = Math.min(255, Math.round(bytes[i] * inv));
+              bytes[i + 1] = Math.min(255, Math.round(bytes[i + 1] * inv));
+              bytes[i + 2] = Math.min(255, Math.round(bytes[i + 2] * inv));
+            }
+          }
+          const tmp = this._rgbaScratch ?? (this._rgbaScratch = document.createElement("canvas"));
+          if (tmp.width !== w) tmp.width = w;
+          if (tmp.height !== h) tmp.height = h;
+          tmp.getContext("2d").putImageData(new ImageData(bytes, w, h), 0, 0);
+          cx.drawImage(tmp, dx, dy, dw, dh);
         } else if (name === "fillText" || name === "strokeText") {
           cx[name](args[0], ...args.slice(1).map(v));
         } else if (name === "setLineDash") {

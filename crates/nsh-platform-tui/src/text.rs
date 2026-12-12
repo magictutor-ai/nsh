@@ -590,6 +590,7 @@ impl TextEngine for CellTextEngine {
                 descender: self.cells.height() * descent as f32,
                 cap_height: self.cells.height(),
                 x_height: self.cells.height(),
+                visual_clusters: None,
             });
             let glyph_start = selection_glyphs.len();
             let mut column = indent;

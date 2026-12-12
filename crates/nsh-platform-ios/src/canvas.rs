@@ -61,6 +61,8 @@ pub(crate) struct CanvasViewIvars {
     pending: RefCell<Vec<(u16, AnimationValue)>>,
     /// The slots that changed (scratch space too).
     changed: RefCell<Vec<u16>>,
+    /// Zero-copy Apple `IOSurface` sublayer (behind the 2D vector content).
+    iosurface_layer: RefCell<Option<Retained<objc2_quartz_core::CALayer>>>,
 }
 
 define_class!(
@@ -140,6 +142,46 @@ impl CanvasView {
             .images
             .borrow_mut()
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        // Zero-copy Apple IOSurface GPU direct display (bypasses CoreGraphics CGImage / CPU readback).
+        let gpu_surface = drawing.ops.iter().find_map(|op| match op {
+            CanvasOp::DrawGpuSurface { id, dest } => Some((*id, *dest)),
+            _ => None,
+        });
+        if let Some((surface_id, dest)) = gpu_surface {
+            let values = self.ivars().values.borrow();
+            let [dx, dy, dw, dh] = dest.map(|v| match v {
+                Num::Const(n) => f64::from(n),
+                Num::Slot(s) => f64::from(slot_number(&values, s)),
+            });
+            drop(values);
+            let mut slot = self.ivars().iosurface_layer.borrow_mut();
+            let layer = slot.get_or_insert_with(|| {
+                let l = objc2_quartz_core::CALayer::new();
+                l.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityResize });
+                l.setZPosition(-1.0);
+                self.layer().addSublayer(&l);
+                l
+            });
+            let contents = objc2_io_surface::IOSurfaceRef::lookup(surface_id).and_then(|surf| {
+                let ptr = (&*surf as *const objc2_io_surface::IOSurfaceRef)
+                    as *mut objc2::runtime::AnyObject;
+                // SAFETY: IOSurfaceRef is toll-free bridged to ObjC IOSurface, valid as CALayer.contents.
+                unsafe { Retained::retain(ptr) }
+            });
+            crate::decor::quiet(|| {
+                if layer.superlayer().is_none() {
+                    self.layer().addSublayer(layer);
+                }
+                layer.setHidden(false);
+                layer.setFrame(CGRect::new(CGPoint::new(dx, dy), CGSize::new(dw, dh)));
+                unsafe { layer.setContents(contents.as_deref()) };
+            });
+        } else if let Some(layer) = self.ivars().iosurface_layer.borrow().as_ref() {
+            crate::decor::quiet(|| {
+                layer.setHidden(true);
+                unsafe { layer.setContents(None) };
+            });
+        }
         *self.ivars().colors.borrow_mut() = DrawingColors::new(&drawing.ops);
         *self.ivars().drawing.borrow_mut() = Some(drawing);
         self.setNeedsDisplay();
@@ -472,6 +514,13 @@ impl<'a> Replay<'a> {
                 source.map(|b| [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.0)),
                 dest,
             ),
+            CanvasOp::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => self.draw_rgba(*width, *height, pixels, dest),
+            CanvasOp::DrawShadow { .. } | CanvasOp::DrawGpuSurface { .. } => {}
         }
     }
 
@@ -1046,6 +1095,67 @@ impl<'a> Replay<'a> {
             c,
             CGRect::new(CGPoint::ZERO, CGSize::new(dw, dh)),
             Some(drawn),
+        );
+        CGContext::restore_g_state(c);
+    }
+
+    fn draw_rgba(&self, width: u32, height: u32, pixels: &[u8], dest: &[Num; 4]) {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
+            CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+            kCGColorSpaceSRGB,
+        };
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+            return;
+        }
+        let [dx, dy, dw, dh] = dest.map(|v| self.n(v));
+        if !dw.is_finite() || !dh.is_finite() || dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) else {
+            return;
+        };
+        let image = unsafe {
+            let Some(ctx) = CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            ) else {
+                return;
+            };
+            let data = CGBitmapContextGetData(Some(&ctx)).cast::<u8>();
+            if data.is_null() {
+                return;
+            }
+            let stride = CGBitmapContextGetBytesPerRow(Some(&ctx));
+            let row_bytes = w * 4;
+            let dst = std::slice::from_raw_parts_mut(data, stride * h);
+            for row in 0..h {
+                let src_start = row * row_bytes;
+                let dst_start = row * stride;
+                dst[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
+            }
+            CGBitmapContextCreateImage(Some(&ctx))
+        };
+        let Some(image) = image else {
+            return;
+        };
+        let c = self.cx();
+        CGContext::save_g_state(c);
+        self.compositing();
+        CGContext::concat_ctm(c, self.state.ctm.cg());
+        CGContext::translate_ctm(c, dx, dy + dh);
+        CGContext::scale_ctm(c, 1.0, -1.0);
+        CGContext::draw_image(
+            c,
+            CGRect::new(CGPoint::ZERO, CGSize::new(dw, dh)),
+            Some(&image),
         );
         CGContext::restore_g_state(c);
     }

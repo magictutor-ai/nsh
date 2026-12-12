@@ -759,7 +759,9 @@ impl DamageIndex {
                     supported &= !has_slot([*x, *y]);
                     entry(mask, &mut entries);
                 }
-                CanvasOp::DrawImage { dest, .. } => {
+                CanvasOp::DrawImage { dest, .. }
+                | CanvasOp::DrawRgba { dest, .. }
+                | CanvasOp::DrawGpuSurface { dest, .. } => {
                     let mut mask = SlotMask::default();
                     mask.or_nums(*dest);
                     mask.or(&deps.ctm);
@@ -767,6 +769,7 @@ impl DamageIndex {
                     supported &= !has_slot(*dest);
                     entry(mask, &mut entries);
                 }
+                CanvasOp::DrawShadow { .. } => {}
             }
         }
         let mut candidates = SlotMask::default();
@@ -1422,6 +1425,13 @@ impl<'a> Replay<'a> {
                     source.map(|s| [s.origin.x.0, s.origin.y.0, s.size.width.0, s.size.height.0]);
                 self.image(&image.uri, image.density(), source, dest)?
             }
+            CanvasOp::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => self.draw_rgba(*width, *height, pixels, dest)?,
+            CanvasOp::DrawShadow { .. } | CanvasOp::DrawGpuSurface { .. } => {}
         }
         Ok(())
     }
@@ -2424,6 +2434,75 @@ impl<'a> Replay<'a> {
                     alpha,
                     D2D1_INTERPOLATION_MODE_LINEAR,
                     Some(&src),
+                    None,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn draw_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        dest: &[Num; 4],
+    ) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::{
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+            },
+            Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        if self.state.singular || self.paints_nothing(None) {
+            return Ok(());
+        }
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return Ok(());
+        };
+        if width == 0 || height == 0 || pixels.len() < expected {
+            return Ok(());
+        }
+        let [dx, dy, dw, dh] = dest.map(|v| self.n(v));
+        if !dw.is_finite() || !dh.is_finite() || dw == 0.0 || dh == 0.0 {
+            return Ok(());
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: `pixels` holds at least `width * height * 4` premultiplied RGBA8 bytes.
+        let bitmap = unsafe {
+            self.pool.dcs[0].CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pixels.as_ptr().cast()),
+                width * 4,
+                &props,
+            )?
+        };
+        let dst = normalized(dx, dy, dw, dh);
+        let (alpha, composite) = (self.state.alpha as f32, self.state.composite);
+        self.emit(true, composite, alpha, &|r, alpha| {
+            let dc = r.dc();
+            // SAFETY: COM calls on the recording context, inside its draw.
+            unsafe {
+                dc.SetTransform(&r.state.transform.d2d());
+                dc.DrawBitmap(
+                    &bitmap,
+                    Some(&dst),
+                    alpha,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
                     None,
                 );
             }

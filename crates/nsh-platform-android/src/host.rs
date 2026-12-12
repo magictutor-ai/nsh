@@ -487,6 +487,10 @@ impl MountSink for Sink {
                         let array = env.byte_array_from_slice(bytes.bytes())?;
                         env.set_object_array_element(&objects, i as i32, array)?;
                     }
+                    Obj::RawBytes(bytes) => {
+                        let array = env.byte_array_from_slice(&bytes)?;
+                        env.set_object_array_element(&objects, i as i32, array)?;
+                    }
                     Obj::Layout(layout) => {
                         env.set_object_array_element(&objects, i as i32, layout.as_obj())?;
                     }

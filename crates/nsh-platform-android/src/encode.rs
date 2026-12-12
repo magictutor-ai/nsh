@@ -79,6 +79,8 @@ pub(crate) enum Obj {
     Str(String),
     /// A sound's bytes (`Audio.java`), a `byte[]` on the Java side.
     Bytes(nsh_core::image::ImageData),
+    /// Raw premultiplied RGBA8 pixel bytes (`CanvasPainter.java`), a `byte[]` on the Java side.
+    RawBytes(std::sync::Arc<[u8]>),
     Layout(GlobalRef),
 }
 
@@ -2080,6 +2082,21 @@ fn canvas(e: &mut Encoded, d: &nsh_core::canvas::Drawing) {
                 e.float(image.density());
                 e.nums(dest);
             }
+            Op::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => {
+                e.int(44);
+                e.int(*width as i32);
+                e.int(*height as i32);
+                let index = e.objects.len() as i32;
+                e.objects.push(Obj::RawBytes(pixels.clone()));
+                e.int(index);
+                e.nums(dest);
+            }
+            Op::DrawShadow { .. } | Op::DrawGpuSurface { .. } => {}
         }
     }
     let words = ((e.bytes.len() - at - 4) / 4) as i32;
