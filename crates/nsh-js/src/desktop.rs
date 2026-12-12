@@ -617,7 +617,18 @@ unsafe fn popup_menu(
         Os::Windows => crate::window::focused_node(cx).unwrap_or(ROOT_ID),
         _ => ROOT_ID,
     };
-    match listen(cx).and_then(|()| send_to(cx, target, DesktopCommand::PopupMenu { items, at })) {
+    // MagicTutor fork: 适配 nsh-core DesktopCommand::PopupMenu 新增的 anchor 字段（JS 侧暂不传锚点视图）；退场条件：上游 PopupMenu 原生支持 anchor 后可移除。
+    match listen(cx).and_then(|()| {
+        send_to(
+            cx,
+            target,
+            DesktopCommand::PopupMenu {
+                items,
+                at,
+                anchor: None,
+            },
+        )
+    }) {
         Ok(()) => promise,
         Err(e) => {
             free(cx, promise);

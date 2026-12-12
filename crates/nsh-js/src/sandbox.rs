@@ -376,11 +376,15 @@ const HARDEN: &str = r#"
     "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf",
     "propertyIsEnumerable", "toJSON",
   ];
+  // MagicTutor fork: 为 tame 过的内建原型成员伪装只读数据描述符，避免第三方库通过 Object.getOwnPropertyDescriptor 误判 accessor；退场条件：上游沙箱硬化兼容数据描述符探测后可移除。
+  const tamedDescriptors = new WeakMap();
   const tame = (proto) => {
+    const map = new Map();
     for (const name of tamed) {
       const d = Object.getOwnPropertyDescriptor(proto, name);
       if (!d || !("value" in d) || !d.writable) continue;
       const value = d.value;
+      map.set(name, { value, writable: false, enumerable: d.enumerable, configurable: false });
       Object.defineProperty(proto, name, {
         get() { return value; },
         set(v) {
@@ -391,7 +395,24 @@ const HARDEN: &str = r#"
         configurable: false,
       });
     }
+    if (map.size > 0) tamedDescriptors.set(proto, map);
   };
+  const origGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  Object.defineProperty(Object, "getOwnPropertyDescriptor", {
+    value: function getOwnPropertyDescriptor(target, key) {
+      const map = target && (typeof target === "object" || typeof target === "function")
+        ? tamedDescriptors.get(target)
+        : undefined;
+      if (map && typeof key === "string") {
+        const fake = map.get(key);
+        if (fake) return { ...fake };
+      }
+      return origGetOwnPropertyDescriptor.call(this, target, key);
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   // Not Error.prototype: `this.name = "MyError"` in a subclass constructor
   // assigns a property it has.
   for (const proto of [

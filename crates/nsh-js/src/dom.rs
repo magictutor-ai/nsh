@@ -622,7 +622,8 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
     (
         "animateLayout",
         1,
-        decl!("(transition?: LayoutAnimationAnimation): void"),
+        // MagicTutor fork: 允许 ref.animateLayout 既接收单阶段动画也接收完整 LayoutAnimationConfig（含 update/create/delete）；退场条件：上游 animateLayout 接受完整 LayoutAnimationConfig 后可移除。
+        decl!("(transition?: LayoutAnimationAnimation | LayoutAnimationConfig): void"),
         decl!(
             "Animates the frames this view's change moves in this turn, with `transition` (a phase of `LayoutAnimation.configureNext`: `type`, `duration`, `delay`, `springDamping`, a physical spring's `stiffness` / `damping` / `mass`, `bezier`; easing in and out over 300 ms without one): its own frame and its subtree's, its siblings' and its ancestors' siblings' that it pushes, and the content of those that it resizes. The rest of the turn (a list that updates, live data) changes at once, as it would without it, and a view that gains or loses children does not carry the change into them. Insertions and removals are not animated. A `LayoutAnimation.configureNext` in the same turn animates every frame instead. E.g. a header that collapses over a list that keeps updating."
         ),
@@ -787,16 +788,34 @@ unsafe extern "C" fn node_method(
                 qjs::JS_SetPropertyStr(cx, o, c"animated".as_ptr(), field(a0, c"animated"));
                 ("scrollTo", o)
             }
-            // The phase `update` of a layout animation sent to this node.
+            // MagicTutor fork: 当参数包含 update/create/delete 时按完整 LayoutAnimationConfig 透传，否则兼容旧版单阶段 update 包装；退场条件：上游 animateLayout 原生支持完整配置后可移除。
+            // The phase `update` of a layout animation sent to this node, or a
+            // full `LayoutAnimationConfig` when `update` / `create` / `delete` is given.
             "animateLayout" => {
-                let o = qjs::JS_NewObject(cx);
-                let update = if qjs::JS_IsObject(a0) {
-                    qjs::JS_DupValue(cx, a0)
+                let mut is_config = false;
+                if qjs::JS_IsObject(a0) {
+                    for key in [c"update", c"create", c"delete"] {
+                        let prop = qjs::JS_GetPropertyStr(cx, a0, key.as_ptr());
+                        let defined = !qjs::JS_IsUndefined(prop);
+                        qjs::JS_FreeValue(cx, prop);
+                        if defined {
+                            is_config = true;
+                            break;
+                        }
+                    }
+                }
+                if is_config {
+                    ("layoutAnimation", qjs::JS_DupValue(cx, a0))
                 } else {
-                    qjs::JS_NewObject(cx)
-                };
-                qjs::JS_SetPropertyStr(cx, o, c"update".as_ptr(), update);
-                ("layoutAnimation", o)
+                    let o = qjs::JS_NewObject(cx);
+                    let update = if qjs::JS_IsObject(a0) {
+                        qjs::JS_DupValue(cx, a0)
+                    } else {
+                        qjs::JS_NewObject(cx)
+                    };
+                    qjs::JS_SetPropertyStr(cx, o, c"update".as_ptr(), update);
+                    ("layoutAnimation", o)
+                }
             }
             "scrollToEnd" if qjs::JS_IsUndefined(a0) => ("scrollToEnd", qjs::JS_NewObject(cx)),
             other => (

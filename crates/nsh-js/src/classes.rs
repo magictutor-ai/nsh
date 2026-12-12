@@ -804,6 +804,18 @@ impl<'a> CallHost<'a> {
 }
 
 impl JsHost for CallHost<'_> {
+    // MagicTutor fork: 将原生只读动画节点包装为 JS AnimatedNode 供派生与样式绑定复用；退场条件：上游 JsHost 原生实现 native_animated_node 后可移除。
+    fn native_animated_node(
+        &self,
+        id: nsh_core::animation::NodeId,
+        keep_alive: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        self.checked(V::checked(
+            self.cx,
+            crate::animated::from_native(self.cx, id, keep_alive),
+        ))
+    }
+
     fn kind(&self, v: JsRaw) -> JsKind {
         let v = from_raw(v);
         // SAFETY: inline tag checks of a live value.
@@ -1621,6 +1633,10 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
 pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
+    // MagicTutor fork: 支持在分发前取消已失效的宿主回调（698cdb82c），避免卸载后仍执行过时 JS 回调；退场条件：上游 JsCall 支持取消并在 run_call 前置检查后可移除。
+    if !call.should_run() {
+        return;
+    }
     let callback = call.callback().clone();
     let function = (callback.as_ref() as &dyn Any)
         .downcast_ref::<JsCallback>()

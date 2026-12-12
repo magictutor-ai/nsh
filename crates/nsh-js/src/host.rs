@@ -213,6 +213,23 @@ impl Host {
             crate::standard::install(&cx)?;
             // Before hardening freezes the globals.
             crate::clock::install(&cx)?;
+            // MagicTutor fork: 将 QuickJS 多行 `[native code]` 输出归一化为与 V8/Node 一致的单行格式，确保依赖内建构造函数检查的库正常运行；退场条件：上游 QuickJS 或 nsh-js 归一化 Function.prototype.toString 后可移除。
+            // QuickJS emits multiline `() {\n    [native code]\n}` for native functions;
+            // normalize to V8/Node single-line `() { [native code] }` before hardening freezes
+            // `Function.prototype`, so libraries checking intrinsic constructors (e.g. DSH) work.
+            cx.eval::<(), _>(
+                r#"(function () {
+                    const orig = Function.prototype.toString;
+                    if (orig.call(Object) !== "function Object() { [native code] }") {
+                        Function.prototype.toString = function toString() {
+                            const out = orig.call(this);
+                            return out.includes("[native code]") && out.includes("\n")
+                                ? out.replace(/\{\s*\[native code\]\s*\}/, "{ [native code] }")
+                                : out;
+                        };
+                    }
+                })();"#,
+            )?;
             if options.harden {
                 sandbox::harden(&cx)?;
             }
@@ -1442,6 +1459,14 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         | EventPayload::Map(_)
         | EventPayload::Window(_)
         | EventPayload::Json(_) => {}
+        // MagicTutor fork: 透传文件拖拽移动事件中的页面坐标与视图局部坐标；退场条件：上游 payload_object 原生处理 FileDragMove 后可移除。
+        EventPayload::FileDragMove {
+            page_position,
+            position,
+        } => {
+            obj.set("pagePosition", point_object(cx, *page_position)?)?;
+            obj.set("position", point_object(cx, *position)?)?;
+        }
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1523,8 +1548,17 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
             obj.set("links", rquickjs::Array::new(cx.clone())?)?;
-            if let EventPayload::FileDropAt { page_position, .. } = payload {
+            // MagicTutor fork: 透传 FileDropAt 的视图局部坐标 position，供画布/列表定位投放位置；退场条件：上游 FileDropAt 原生携带局部坐标后可移除。
+            if let EventPayload::FileDropAt {
+                page_position,
+                position,
+                ..
+            } = payload
+            {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
+                if let Some(position) = position {
+                    obj.set("position", point_object(cx, *position)?)?;
+                }
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.

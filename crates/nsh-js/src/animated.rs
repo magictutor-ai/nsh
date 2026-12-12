@@ -417,6 +417,33 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
     }
 }
 
+// MagicTutor fork: 将借用的原生动画图节点包装为只读 AnimatedNode，复用原生 id 而不触发 CreateValue 或 VM 侧 Release；退场条件：上游提供原生只读 AnimatedNode 桥接后可移除。
+/// Wraps a borrowed native graph node as a read-only AnimatedNode. It uses
+/// the native id directly and the normal JS derivation/style/Canvas paths.
+/// No CreateValue or VM-owned Release is emitted for this node.
+pub(crate) fn from_native(cx: *mut JsContext, id: u32, keep_alive: Rc<dyn Any>) -> JsValue {
+    let c = classes(cx);
+    let proto = animations(cx).protos.get()[0];
+    let data = Box::into_raw(Box::new(NodeData {
+        id,
+        inputs: Vec::new(),
+        derived: None,
+        settable: false,
+        rust_node: Some(keep_alive),
+    }));
+    // SAFETY: the node class owns its boxed data and the returned reference.
+    unsafe {
+        let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
+        if qjs::JS_IsException(obj) {
+            drop(Box::from_raw(data));
+            return obj;
+        }
+        qjs::JS_SetOpaque(obj, data as *mut c_void);
+        qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
+        obj
+    }
+}
+
 /// The id of settable `AnimatedValue` object `v`, if it is one (derived
 /// `AnimatedNode`s return `None`).
 pub(crate) fn value_id(cx: *mut JsContext, v: JsValue) -> Option<u32> {
