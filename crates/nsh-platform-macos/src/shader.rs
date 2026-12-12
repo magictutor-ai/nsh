@@ -497,7 +497,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
 /// Hides the children the frames show instead of, in `window`, for an
 /// in-process picture of it ([`crate::synth::shot`]: `cacheDisplayInRect:`
 /// draws masked layers whole); the views to show again after.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用截屏时隐藏遮罩层逻辑；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn hide_masked(
     window: &objc2_app_kit::NSWindow,
 ) -> Vec<Retained<objc2_app_kit::NSView>> {

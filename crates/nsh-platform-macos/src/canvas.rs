@@ -59,8 +59,10 @@ use objc2_core_graphics::{
 };
 use rustc_hash::FxHashMap;
 
+mod ext;
 mod lines;
-mod offscreen;
+// MagicTutor fork: 暴露 offscreen 子模块以便 lib.rs 导出同步离屏渲染接口 render_drawing_png；退场条件：上游公开离屏渲染接口后可移除。
+pub(crate) mod offscreen;
 pub(crate) mod tiles;
 
 pub(crate) use offscreen::render as render_offscreen;
@@ -132,6 +134,9 @@ pub(crate) struct CanvasState {
     margin: Cell<f64>,
     /// A long panned drawing, shown as tiles instead ([`tiles`]).
     tiled: Option<Box<tiles::TiledCanvas>>,
+    // MagicTutor fork: 为 CanvasOp::DrawGpuSurface 挂载零拷贝 IOSurface CALayer，用于 PDF 瓦片 GPU 直接合成；退场条件：上游 Canvas 原生支持零拷贝 GPU Surface 绘制后可移除。
+    /// Zero-copy Apple IOSurface layer for `CanvasOp::DrawGpuSurface`.
+    iosurface_layer: Option<objc2::rc::Retained<objc2_quartz_core::CALayer>>,
 }
 
 /// How far a panned canvas ([`pan_zoom`]) draws past each side of its view,
@@ -230,6 +235,47 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         let Some(c) = state.canvas.as_mut() else {
             return;
         };
+        // Zero-copy Apple IOSurface GPU direct display (bypasses CoreGraphics CGImage / CPU readback).
+        let iosurface_op = drawing.ops.iter().find_map(|op| match op {
+            CanvasOp::DrawGpuSurface { id, dest } => Some((*id, *dest)),
+            _ => None,
+        });
+        if let Some((surface_id, dest)) = iosurface_op {
+            let [dx, dy, dw, dh] = dest.map(|v| match v {
+                Num::Const(n) => f64::from(n),
+                Num::Slot(s) => f64::from(slot_number(&c.args, s)),
+            });
+            let layer = c.iosurface_layer.get_or_insert_with(|| {
+                let l = objc2_quartz_core::CALayer::new();
+                l.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityResize });
+                l.setZPosition(crate::decor::BEHIND + 0.75);
+                if let Some(parent) = view.ns().layer() {
+                    parent.addSublayer(&l);
+                }
+                l
+            });
+            let contents = objc2_io_surface::IOSurfaceRef::lookup(surface_id).and_then(|surf| {
+                let ptr = (&*surf as *const objc2_io_surface::IOSurfaceRef)
+                    as *mut objc2::runtime::AnyObject;
+                // SAFETY: IOSurfaceRef is toll-free bridged to ObjC IOSurface, valid as CALayer.contents.
+                unsafe { objc2::rc::Retained::retain(ptr) }
+            });
+            crate::surface::quiet(|| {
+                if layer.superlayer().is_none()
+                    && let Some(parent) = view.ns().layer()
+                {
+                    parent.addSublayer(layer);
+                }
+                layer.setHidden(false);
+                layer.setFrame(CGRect::new(CGPoint::new(dx, dy), CGSize::new(dw, dh)));
+                unsafe { layer.setContents(contents.as_deref()) };
+            });
+        } else if let Some(layer) = c.iosurface_layer.as_ref() {
+            crate::surface::quiet(|| {
+                layer.setHidden(true);
+                unsafe { layer.setContents(None) };
+            });
+        }
         c.set_drawing(drawing)
     };
     // An SVG is rasterized for the screen it shows on.
@@ -347,7 +393,10 @@ fn layer_split(ops: &[CanvasOp], split: usize) -> Option<usize> {
             CanvasOp::ClearRect(_)
             | CanvasOp::FillText { .. }
             | CanvasOp::StrokeText { .. }
-            | CanvasOp::DrawImage { .. } => true,
+            | CanvasOp::DrawImage { .. }
+            | CanvasOp::DrawShadow { .. }
+            | CanvasOp::DrawRgba { .. }
+            | CanvasOp::DrawGpuSurface { .. } => true,
             CanvasOp::Composite(c) => *c != Composite::SourceOver,
             CanvasOp::Fill(Some(path), _)
             | CanvasOp::Stroke(Some(path))
@@ -736,7 +785,10 @@ impl CanvasState {
     /// Whether Core Animation draws it on its threads
     /// (`drawsAsynchronously`): when it paints often and keeps no layer.
     pub(crate) fn draws_asynchronously(&self) -> bool {
-        self.cadence.frequent.get() && !self.keeps_prefix()
+        // MagicTutor fork: 当 Drawing 声明 synchronous=true（如手写实时墨迹/PDF 同步层）时强制同帧同步绘制，避免异步画布落后一帧；退场条件：上游 Canvas 支持每画布同步绘制开关后可移除。
+        !self.drawing.as_ref().is_some_and(|d| d.synchronous)
+            && self.cadence.frequent.get()
+            && !self.keeps_prefix()
     }
 
     /// Replays `self` into an unshifted bitmap of `size` points (`offscreen`).
@@ -1235,6 +1287,28 @@ impl<'a> Replay<'a> {
                 source.map(|b| [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.0)),
                 dest,
             ),
+            // MagicTutor fork: 支持 CanvasOp::{DrawShadow, DrawRgba, DrawGpuSurface} 原语，用于原生画布卡片阴影、离屏位图与零拷贝 GPU 瓦片渲染；退场条件：上游 CanvasOp 原生提供对应原语后可移除。
+            CanvasOp::DrawShadow {
+                rect,
+                radius,
+                color,
+                blur,
+                offset,
+            } => self.draw_shadow(
+                rect.map(|v| self.n(v)),
+                self.n(*radius),
+                *color,
+                blur.0,
+                offset.x.0,
+                offset.y.0,
+            ),
+            CanvasOp::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => self.draw_rgba(*width, *height, pixels, dest),
+            CanvasOp::DrawGpuSurface { .. } => {}
         }
     }
 

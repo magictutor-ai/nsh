@@ -35,7 +35,7 @@ use objc2::{
 use objc2_app_kit::{
     NSColor, NSResponder, NSUserInterfaceItemIdentification as _, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowOrderingMode,
+    NSWindow, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
@@ -235,7 +235,13 @@ impl PlainBlur {
 
     fn strip(&self) {
         if let Some(layer) = self.layer() {
-            strip_material(&layer, self.ivars().get());
+            // MagicTutor fork: 负半径表示整窗 Blurred 背景模式，走 strip_window_material 仅保留纯高斯模糊；退场条件：上游提供无着色整窗模糊背景 API 后可移除。
+            let radius = self.ivars().get();
+            if radius < 0.0 {
+                strip_window_material(&layer);
+            } else {
+                strip_material(&layer, radius);
+            }
         }
     }
 }
@@ -303,6 +309,53 @@ define_class!(
         }
     }
 );
+
+// MagicTutor fork: 剥离 Selection 材质的填充色、桌面变色层与饱和度滤镜，仅保留纯高斯模糊用于 WindowBackground::Blurred；退场条件：上游原生支持无着色整窗模糊背景后可移除。
+fn strip_window_material(layer: &CALayer) {
+    layer.setBackgroundColor(None);
+    let class_name: Option<Retained<NSString>> = unsafe { msg_send![layer, className] };
+    if class_name
+        .as_deref()
+        .is_some_and(|name| name == ns_string!("CAChameleonLayer"))
+    {
+        layer.setHidden(true);
+        return;
+    }
+    if let Some(filters) = layer.filters() {
+        let kept: Vec<Retained<AnyObject>> = filters
+            .iter()
+            .filter(|filter| {
+                let description: Option<Retained<NSString>> =
+                    unsafe { msg_send![&**filter, description] };
+                !description.is_some_and(|description| description.to_string().contains("Saturat"))
+            })
+            .collect();
+        unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&kept))) };
+    }
+    if let Some(sublayers) = unsafe { layer.sublayers() } {
+        for sublayer in sublayers.iter() {
+            strip_window_material(&sublayer);
+        }
+    }
+}
+
+// MagicTutor fork: 在主窗口 contentView 下方安装整窗模糊背景视图；退场条件：上游原生支持 WindowBackground::Blurred 后可移除。
+pub(crate) fn install_window_backdrop(window: &NSWindow) {
+    let Some(content) = window.contentView() else {
+        log::warn!("macos: a window backdrop needs a content view");
+        return;
+    };
+    let mtm = MainThreadMarker::from(window);
+    let view = PlainBlur::new(content.bounds(), -1.0, mtm);
+    view.setMaterial(NSVisualEffectMaterial::Selection);
+    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    view.setState(NSVisualEffectState::Active);
+    view.setAutoresizingMask(
+        objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+            | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+}
 
 impl GlassBackdrop {
     fn new(

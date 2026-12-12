@@ -40,13 +40,24 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_app_kit::{
-    NSApplication, NSScreen, NSWindow, NSWindowDidBecomeKeyNotification,
-    NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeScreenNotification,
-    NSWindowDidDeminiaturizeNotification, NSWindowDidEndLiveResizeNotification,
-    NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-    NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
-    NSWindowDidResignKeyNotification, NSWindowDidResizeNotification,
-    NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+    NSApplication,
+    NSScreen,
+    NSWindow,
+    NSWindowDidBecomeKeyNotification,
+    // MagicTutor fork: 监听显示器缩放变化通知以同步 pixel_ratio；退场条件：上游 window_state 监听 backing properties 变更后可移除。
+    NSWindowDidChangeBackingPropertiesNotification,
+    NSWindowDidChangeOcclusionStateNotification,
+    NSWindowDidChangeScreenNotification,
+    NSWindowDidDeminiaturizeNotification,
+    NSWindowDidEndLiveResizeNotification,
+    NSWindowDidEnterFullScreenNotification,
+    NSWindowDidExitFullScreenNotification,
+    NSWindowDidMiniaturizeNotification,
+    NSWindowDidMoveNotification,
+    NSWindowDidResignKeyNotification,
+    NSWindowDidResizeNotification,
+    NSWindowWillEnterFullScreenNotification,
+    NSWindowWillExitFullScreenNotification,
 };
 use objc2_core_graphics::{
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayUnitNumber, CGDisplayVendorNumber,
@@ -440,6 +451,8 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
                 NSWindowDidEndLiveResizeNotification,
                 NSWindowDidMiniaturizeNotification,
                 NSWindowDidDeminiaturizeNotification,
+                // MagicTutor fork: 监听显示器缩放变化通知；退场条件：上游监听 NSWindowDidChangeBackingPropertiesNotification 后可移除。
+                NSWindowDidChangeBackingPropertiesNotification,
                 NSWindowDidChangeScreenNotification,
                 NSWindowDidBecomeKeyNotification,
                 NSWindowDidResignKeyNotification,
@@ -595,10 +608,12 @@ pub(crate) fn changed(surface: &Surface) {
     let state = read(surface);
     crate::window::main_changed(surface, state.as_ref());
     let mut env = surface.environment.get();
-    if env.window_state != state {
-        env.window_state = state;
-        surface.set_environment(env);
+    // MagicTutor fork: 窗口稳定到目标显示器或缩放比例变化后同步更新 environment.pixel_ratio；退场条件：上游在 window_state::changed 同步更新 pixel_ratio 后可移除。
+    if let Some(state) = &state {
+        env.pixel_ratio = state.scale_factor;
     }
+    env.window_state = state;
+    surface.set_environment(env);
 }
 
 /// The state of the surface's main window, `None` without one.

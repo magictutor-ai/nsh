@@ -156,11 +156,13 @@ impl DropUrls {
         )
     }
 
-    fn drop_payload(self, at: Point<Points>) -> EventPayload {
+    // MagicTutor fork: 在 FileDropAt 中同时填充目标节点本地坐标 position，供画布/阅读器按落点插入文件；退场条件：上游 FileDropAt 原生携带目标本地坐标后可移除。
+    fn drop_payload(self, at: Point<Points>, local: Point<Points>) -> EventPayload {
         if self.links.is_empty() {
             EventPayload::FileDropAt {
                 uris: self.uris,
                 page_position: at,
+                position: Some(local),
             }
         } else {
             EventPayload::FileContents(self.contents(Vec::new(), Vec::new(), Some(at)))
@@ -214,14 +216,20 @@ fn operation(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
     drop_operation(sender.draggingSourceOperationMask())
 }
 
+// MagicTutor fork: 提取拖拽坐标并拆分 move_at，在拖拽经过目标节点时实时派发 FileDragMove；退场条件：上游支持 FileDragMove 实时位置事件后可移除。
+fn drag_location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
+    let point = input::event_root(surface)
+        .ns()
+        .convertPoint_fromView(sender.draggingLocation(), None);
+    (point.x as f32, point.y as f32)
+}
+
 fn target(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<NshView> {
     if operation(sender).is_empty() {
         return None;
     }
-    let point = input::event_root(surface)
-        .ns()
-        .convertPoint_fromView(sender.draggingLocation(), None);
-    input::file_drop_target(surface, point.x as f32, point.y as f32)
+    let (x, y) = drag_location(surface, sender);
+    input::file_drop_target(surface, x, y)
 }
 
 fn set_target(surface: &Surface, target: Option<NshView>) {
@@ -272,18 +280,53 @@ pub(crate) fn update(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
+    // MagicTutor fork: 拖拽移动期间通过 move_at 派发 FileDragMove 实时坐标；退场条件：上游在 draggingUpdated 中派发 FileDragMove 后可移除。
+    let op = operation(sender);
+    if op.is_empty() {
+        set_target(surface, None);
+        return NSDragOperation::None;
+    }
+    let (x, y) = drag_location(surface, sender);
+    if move_at(surface, x, y) {
+        op
+    } else {
+        NSDragOperation::None
+    }
+}
+
+// MagicTutor fork: 根据窗口根坐标更新文件拖拽命中目标，并向监听 FileDragMove 的节点发送页面坐标与本地坐标；退场条件：上游原生派发 FileDragMove 后可移除。
+fn move_at(surface: &Surface, x: f32, y: f32) -> bool {
     let next = if offered(surface) {
-        target(surface, sender)
+        input::file_drop_target(surface, x, y)
     } else {
         None
     };
-    let operation = if next.is_some() {
-        operation(sender)
-    } else {
-        NSDragOperation::None
-    };
-    set_target(surface, next);
-    operation
+    set_target(surface, next.clone());
+    let Some(next) = next else { return false };
+    if next.state().events.contains(EventKind::FileDragMove) {
+        let (local_x, local_y) = input::local(surface, &next, x, y);
+        surface.event(
+            next.id(),
+            EventKind::FileDragMove,
+            EventPayload::FileDragMove {
+                page_position: point(Points(x), Points(y)),
+                position: point(Points(local_x), Points(local_y)),
+            },
+        );
+    }
+    true
+}
+
+// MagicTutor fork: native-test 模式模拟文件拖拽悬停移动以验证拖拽落点反馈；退场条件：上游测试代理支持文件拖拽移动回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn move_uris(surface: &Surface, x: f32, y: f32, uris: Vec<String>) {
+    if let Ok(urls) = split_test_urls(uris) {
+        *surface.file_drop.metadata.borrow_mut() = DragMetadata {
+            urls,
+            mime_types: Vec::new(),
+        };
+    }
+    move_at(surface, x, y);
 }
 
 pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
@@ -994,8 +1037,13 @@ fn drop_urls(surface: &Surface, destination: NshView, at: Point<Points>, urls: D
         mime_types: Vec::new(),
     };
     let id = destination.id();
+    let (local_x, local_y) = input::local(surface, &destination, at.x.0, at.y.0);
     set_target(surface, Some(destination));
-    surface.event(id, EventKind::FileDrop, urls.drop_payload(at));
+    surface.event(
+        id,
+        EventKind::FileDrop,
+        urls.drop_payload(at, point(Points(local_x), Points(local_y))),
+    );
     clear(surface);
 }
 
@@ -1010,13 +1058,13 @@ impl Drop for Board {
     }
 }
 
-#[cfg(any(feature = "dev", test))]
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 fn split_test_urls(uris: Vec<String>) -> Result<DropUrls, String> {
     let (uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
     Ok(DropUrls { uris, links })
 }
 
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn drop_test_urls(
     surface: &Surface,
     at: Point<Points>,

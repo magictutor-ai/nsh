@@ -613,6 +613,13 @@ fn follow() {
     let at = NSEvent::mouseLocation();
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     for popup in open {
+        // MagicTutor fork: 后台测试窗口的弹层不跟随宿主机物理鼠标切换 ignoresMouseEvents，防止宿主机移动鼠标导致测试弹层穿透或抢走真实鼠标；退场条件：上游在后台测试模式下隔离弹层物理鼠标跟随。
+        if crate::window::is_background_test_window(&popup.owner) {
+            if !popup.panel.ignoresMouseEvents() {
+                popup.panel.setIgnoresMouseEvents(true);
+            }
+            continue;
+        }
         let takes = takes_pointer(&popup, at);
         if popup.panel.ignoresMouseEvents() == takes {
             popup.panel.setIgnoresMouseEvents(!takes);
@@ -638,7 +645,8 @@ fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
 /// overlays where it takes the pointer (the newest on top), else
 /// `window`. The test agent posts its pointer as the system would deliver
 /// it.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用弹窗坐标解析；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn window_at(window: &NSWindow, at: NSPoint) -> (Retained<NSWindow>, NSPoint) {
     let screen = window.convertPointToScreen(at);
     OPEN.with_borrow(|o| {
@@ -682,8 +690,13 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
 }
 
 fn press_beyond_all() {
-    let mut told: Vec<(u64, NodeId)> =
-        OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());
+    // MagicTutor fork: 后台测试窗口隔离外部 App 的全局点击，避免宿主机其他窗口点击误关测试中的 Popover；退场条件：上游在后台测试模式下禁用全局外部点击关闭后可移除。
+    let mut told: Vec<(u64, NodeId)> = OPEN.with_borrow(|o| {
+        o.iter()
+            .filter(|p| !crate::window::is_background_test_window(&p.owner))
+            .map(|p| (p.surface, p.root_id))
+            .collect()
+    });
     told.sort_unstable();
     told.dedup();
     for (surface, root) in told {

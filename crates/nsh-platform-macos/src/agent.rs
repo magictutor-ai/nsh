@@ -20,7 +20,7 @@ use nsh_core::{
     desktop::WindowState,
     geometry::{Bounds, Point, Points, Size, point},
 };
-use nsh_testing::agent::{Key, Native};
+use nsh_testing::agent::{Key, Native, Scene};
 use objc2::{
     MainThreadMarker,
     rc::Retained,
@@ -29,7 +29,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSView, NSWindow,
+    NSPasteboardTypeString, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -67,6 +67,10 @@ pub(crate) struct MacNative {
     last_click: Mutex<Option<Click>>,
     /// The window pointer input goes to, by its root node.
     target: Mutex<NodeId>,
+    // MagicTutor fork: 记录 drag_and_hold 期间的 click count，供 move_held 与 drop_at 复用。
+    held_clicks: Mutex<Option<isize>>,
+    // MagicTutor fork: 记录 hold_keys 期间的修饰键状态，供指针与按键事件复用。
+    modifiers: Mutex<NSEventModifierFlags>,
 }
 
 impl MacNative {
@@ -75,7 +79,39 @@ impl MacNative {
             key,
             last_click: Mutex::new(None),
             target: Mutex::new(ROOT_ID),
+            held_clicks: Mutex::new(None),
+            modifiers: Mutex::new(NSEventModifierFlags::empty()),
         }
+    }
+
+    fn modifier_flags(&self) -> NSEventModifierFlags {
+        *self.modifiers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // MagicTutor fork: 维护 hold_keys 修饰键集合（退场条件：上游 nsh-platform-macos 支持 hold_keys 后可移除）。
+    fn change_modifiers(&self, keys: &str, down: bool) -> Result<(), String> {
+        use nsh_core::{keymap::Keystroke, platform::Os};
+        let stroke =
+            Keystroke::parse(&format!("{keys}+a"), Os::MacOs).map_err(|e| e.to_string())?;
+        let m = stroke.modifiers;
+        let mut flags = NSEventModifierFlags::empty();
+        for (on, name) in [
+            (m.cmd, "cmd"),
+            (m.ctrl, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+        ] {
+            if on {
+                flags |= synth::modifier(name).expect("a named modifier");
+            }
+        }
+        let mut held = self.modifiers.lock().unwrap_or_else(|e| e.into_inner());
+        if down {
+            *held |= flags;
+        } else {
+            *held &= !flags;
+        }
+        Ok(())
     }
 
     fn target(&self) -> NodeId {
@@ -214,9 +250,19 @@ thread_local! {
 /// `WebViewRef.sendInput` hands a page its clicks (`native::web_input`),
 /// and the web view takes the keyboard focus, as a click gives it.
 fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
+    mouse_with_flags(window, kind, x, y, clicks, NSEventModifierFlags::empty());
+}
+
+fn mouse_with_flags(
+    window: &NSWindow,
+    kind: NSEventType,
+    x: f64,
+    y: f64,
+    clicks: isize,
+    flags: NSEventModifierFlags,
+) {
     let mtm = MainThreadMarker::from(window);
-    let Some(event) = synth::mouse_event(window, kind, x, y, clicks, NSEventModifierFlags::empty())
-    else {
+    let Some(event) = synth::mouse_event(window, kind, x, y, clicks, flags) else {
         return;
     };
     let web = if kind == NSEventType::LeftMouseDown {
@@ -231,8 +277,8 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
         WEB_PRESS.with_borrow(Clone::clone)
     };
     let Some(web) = web else {
-        // Through the event queue, as real clicks come (`synth::mouse_with`).
-        NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+        // MagicTutor fork: 统一走 synth::post_mouse，确保后台窗口和 PopupPanel 内的编辑器能通过 deliver_background_mouse 正确聚焦；退场条件：上游支持后台测试窗口直派鼠标事件后可评估移除。
+        crate::synth::post_mouse(window, &event);
         return;
     };
     match kind {
@@ -384,6 +430,130 @@ impl Native for MacNative {
         .flatten()
     }
 
+    // MagicTutor fork: 实现批量边界采样、画布路径观察、私有剪贴板读取、滚动余量查询、悬停光标查询与捏合手势回放；退场条件：上游 MacNative 原生实现上述观察与手势回放接口后可移除。
+    fn bounds_batch(&self, ids: &[NodeId]) -> Option<Vec<Option<Bounds<Points>>>> {
+        let ids = ids.to_vec();
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            ids.into_iter()
+                .map(|id| {
+                    let view = mounter.views.get(&id)?;
+                    mapped(view, view.ns().bounds())
+                })
+                .collect()
+        })
+    }
+
+    fn canvas_paths(&self, id: NodeId) -> Option<serde_json::Value> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            let view = mounter.views.get(&id)?;
+            let bounds = mapped(view, view.ns().bounds())?;
+            if let Some(paths) = view
+                .state()
+                .canvas
+                .as_ref()
+                .and_then(|c| c.test_paths(bounds))
+            {
+                return Some(paths);
+            }
+            // MagicTutor fork: 同步支持 gpu_view() 渲染层的测试路径查询。
+            let paths = crate::gpu_view::inspect_paths(surface, id)?;
+            Some(serde_json::json!({
+                "bounds": [
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                    bounds.size.width.0,
+                    bounds.size.height.0,
+                ],
+                "has_transforms": false,
+                "paths": paths,
+            }))
+        })
+        .flatten()
+    }
+
+    fn clipboard(&self, scene: &dyn Scene) -> Result<Option<String>, String> {
+        if let Some(board) = self
+            .on_main(|surface, _| {
+                crate::system::test_pasteboard(surface).map(|board| {
+                    // SAFETY: immutable AppKit pasteboard type constant.
+                    board
+                        .stringForType(unsafe { NSPasteboardTypeString })
+                        .map(|s| s.to_string())
+                })
+            })
+            .flatten()
+        {
+            return Ok(board);
+        }
+        scene.clipboard()
+    }
+
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            let view = mounter.views.get(&id)?;
+            let (start, end) = crate::scroll::scroll_room(view, horizontal)?;
+            Some((Points(start), Points(end)))
+        })
+        .flatten()
+    }
+
+    fn pinch(&self, at: Point<Points>, scales: &[f32], cancelled: bool) -> Result<(), String> {
+        use objc2_app_kit::NSEventPhase;
+        let (x, y) = (at.x.0, at.y.0);
+        let scales = scales.to_vec();
+        self.on_target(move |surface, _| {
+            crate::input::replay_pinch(surface, x, y, 1.0, NSEventPhase::Began);
+            let mut last = 1.0_f32;
+            for scale in scales {
+                last = scale;
+                crate::input::replay_pinch(surface, x, y, scale, NSEventPhase::Changed);
+            }
+            let end_phase = if cancelled {
+                NSEventPhase::Cancelled
+            } else {
+                NSEventPhase::Ended
+            };
+            crate::input::replay_pinch(surface, x, y, last, end_phase);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn hover_cursor(&self) -> Option<&'static str> {
+        self.on_main(|surface, _| {
+            #[cfg(feature = "native-test")]
+            crate::input::report_test_cursor(surface);
+            crate::input::applied_cursor(surface).map(|c| match c {
+                nsh_core::Cursor::Auto => "auto",
+                nsh_core::Cursor::Default => "default",
+                nsh_core::Cursor::Pointer => "pointer",
+                nsh_core::Cursor::Text => "text",
+                nsh_core::Cursor::Crosshair => "crosshair",
+                nsh_core::Cursor::Image(_) => "image",
+                nsh_core::Cursor::Move => "move",
+                nsh_core::Cursor::Grab => "grab",
+                nsh_core::Cursor::Grabbing => "grabbing",
+                nsh_core::Cursor::NotAllowed => "not-allowed",
+                nsh_core::Cursor::Wait => "wait",
+                nsh_core::Cursor::Progress => "progress",
+                nsh_core::Cursor::Help => "help",
+                nsh_core::Cursor::None => "none",
+                nsh_core::Cursor::ColResize => "col-resize",
+                nsh_core::Cursor::RowResize => "row-resize",
+                nsh_core::Cursor::EwResize => "ew-resize",
+                nsh_core::Cursor::NsResize => "ns-resize",
+                nsh_core::Cursor::NeswResize => "nesw-resize",
+                nsh_core::Cursor::NwseResize => "nwse-resize",
+                nsh_core::Cursor::ZoomIn => "zoom-in",
+                nsh_core::Cursor::ZoomOut => "zoom-out",
+                _ => "default",
+            })
+        })
+        .flatten()
+    }
+
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
@@ -414,27 +584,31 @@ impl Native for MacNative {
     fn press(&self, at: Point<Points>) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-        self.on_target(|_, window| {
+        let flags = self.modifier_flags();
+        self.on_target(move |_, window| {
             let clicks = self.click_count(window, x, y);
             // A real pointer arrives before it presses (hover state).
             synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
-            mouse(window, NSEventType::LeftMouseUp, x, y, clicks);
+            mouse_with_flags(window, NSEventType::LeftMouseDown, x, y, clicks, flags);
+            mouse_with_flags(window, NSEventType::LeftMouseUp, x, y, clicks, flags);
         });
     }
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-        let clicks = self.on_target(|_, window| {
+        let flags = self.modifier_flags();
+        let clicks = self.on_target(move |_, window| {
             let clicks = self.click_count(window, x, y);
             synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+            mouse_with_flags(window, NSEventType::LeftMouseDown, x, y, clicks, flags);
             clicks
         });
         std::thread::sleep(hold);
         let clicks = clicks.unwrap_or(1);
-        self.on_target(|_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(move |_, window| {
+            mouse_with_flags(window, NSEventType::LeftMouseUp, x, y, clicks, flags)
+        });
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -445,10 +619,21 @@ impl Native for MacNative {
         // On a schedule, so the main thread's hops do not slow them down.
         let frames = ((dx.abs().max(dy.abs()) / GESTURE_STEP).ceil() as u32).max(1);
         let frame = self.frame();
+        let flags = self.modifier_flags();
         let mut next = Instant::now();
         let mut gesture = |dx: i32, dy: i32, phase: i64| {
             self.on_target(move |_, window| {
-                synth::wheel_with(window, x, y, dx, dy, Some(phase), 0, synth::timestamp());
+                synth::wheel_with(
+                    window,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    Some(phase),
+                    0,
+                    synth::timestamp(),
+                    flags,
+                );
             });
             next += frame;
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -473,11 +658,12 @@ impl Native for MacNative {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
         self.activate();
         let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let flags = self.modifier_flags();
         let clicks = self
             .on_target(move |_, window| {
                 let clicks = self.click_count(window, x, y);
                 synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+                mouse_with_flags(window, NSEventType::LeftMouseDown, x, y, clicks, flags);
                 clicks
             })
             .unwrap_or(1);
@@ -487,13 +673,85 @@ impl Native for MacNative {
             std::thread::sleep(nsh_testing::agent::FRAME);
             let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
             self.on_target(move |_, window| {
-                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
+                mouse_with_flags(window, NSEventType::LeftMouseDragged, x, y, clicks, flags);
             });
             last = at;
         }
         let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
-        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(move |_, window| {
+            mouse_with_flags(window, NSEventType::LeftMouseUp, x, y, clicks, flags)
+        });
         Ok(())
+    }
+
+    // MagicTutor fork: 在 macOS 原生测试代理上支持 drag_and_hold / move_held / drop_at，用于验证按住拖拽期间的实时渲染（退场条件：上游 nsh-platform-macos 原生实现后可移除）。
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        self.activate();
+        let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let flags = self.modifier_flags();
+        let clicks = self
+            .on_target(move |_, window| {
+                let clicks = self.click_count(window, x, y);
+                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+                mouse_with_flags(window, NSEventType::LeftMouseDown, x, y, clicks, flags);
+                clicks
+            })
+            .unwrap_or(1);
+        *self.held_clicks.lock().unwrap_or_else(|e| e.into_inner()) = Some(clicks);
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(nsh_testing::agent::FRAME);
+            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+            self.on_target(move |_, window| {
+                mouse_with_flags(window, NSEventType::LeftMouseDragged, x, y, clicks, flags);
+            });
+        }
+        Ok(())
+    }
+
+    fn move_held(&self, from: Point<Points>, to: Point<Points>) -> Result<(), String> {
+        let clicks = self
+            .held_clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(1);
+        let flags = self.modifier_flags();
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(nsh_testing::agent::FRAME);
+            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+            self.on_target(move |_, window| {
+                mouse_with_flags(window, NSEventType::LeftMouseDragged, x, y, clicks, flags);
+            });
+        }
+        Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let clicks = self
+            .held_clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or(1);
+        let flags = self.modifier_flags();
+        let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        self.on_target(move |_, window| {
+            mouse_with_flags(window, NSEventType::LeftMouseUp, x, y, clicks, flags)
+        });
+        Ok(())
+    }
+
+    // MagicTutor fork: 在 macOS 原生测试代理上支持 hold_keys（退场条件：上游 nsh-platform-macos 支持 hold_keys 后可移除）。
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        self.on_main(|_, _| ())
+            .ok_or_else(|| "the window is gone".to_owned())?;
+        self.change_modifiers(keys, down)
     }
 
     fn type_text(&self, text: &str) {
@@ -613,13 +871,37 @@ impl Native for MacNative {
         }
     }
 
+    // MagicTutor fork: 在 macOS 原生测试代理上支持 move_file_drag / leave_file_drag（退场条件：上游支持后可移除）。
+    fn move_file_drag(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
+        let target = self.target();
+        self.on_target(move |surface, _| {
+            let root = (target != ROOT_ID)
+                .then(|| crate::window::root_view(surface, target))
+                .flatten();
+            crate::input::enter(surface, root);
+            crate::file_drop::move_uris(surface, at.x.0, at.y.0, uris);
+            crate::input::enter(surface, None);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn leave_file_drag(&self) -> Result<(), String> {
+        self.on_target(move |surface, _| crate::file_drop::clear(surface))
+            .ok_or_else(|| "the window is gone".to_owned())
+    }
+
     fn press_keys(&self, keys: &str) -> Result<(), String> {
         use nsh_core::keymap::{Key, Keystroke};
         let stroke =
             Keystroke::parse(keys, nsh_core::platform::Os::MacOs).map_err(|e| e.to_string())?;
         // As `synth::key` names keys: modifiers, then the key.
         let mut name = String::new();
-        let m = stroke.modifiers;
+        let mut m = stroke.modifiers;
+        let held = self.modifier_flags();
+        m.cmd |= held.contains(NSEventModifierFlags::Command);
+        m.ctrl |= held.contains(NSEventModifierFlags::Control);
+        m.alt |= held.contains(NSEventModifierFlags::Option);
+        m.shift |= held.contains(NSEventModifierFlags::Shift);
         for (on, prefix) in [
             (m.cmd, "cmd+"),
             (m.ctrl, "ctrl+"),

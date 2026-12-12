@@ -35,11 +35,19 @@ thread_local! {
     /// ([`placed`]).
     static AGENT: std::cell::RefCell<std::collections::VecDeque<(NSEventType, i64, NSPoint)>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    // MagicTutor fork: 后台测试窗口按住拖动时保持响应者直至松手，模拟 AppKit 前台鼠标跟踪；退场条件：上游支持后台原生回放鼠标事件分发后可移除。
+    static BACKGROUND_PRESS: std::cell::RefCell<Option<(isize, Retained<NSView>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether `event` is one of the agent's mouse events.
 pub(crate) fn from_agent(event: &NSEvent) -> bool {
     made_at(event).is_some()
+}
+
+// MagicTutor fork: 常驻原生测试 Worker 在切换用例前清理后台按压捕获状态；退场条件：上游支持 Worker 模式后可移除。
+pub(crate) fn clear_background_press() {
+    BACKGROUND_PRESS.set(None);
 }
 
 /// The window point the agent made `event` at, when it is one of its
@@ -133,12 +141,150 @@ pub(crate) fn mouse_with(
     mods: NSEventModifierFlags,
 ) {
     if let Some(event) = mouse_event(window, kind, x, y, clicks, mods) {
-        // Through the event queue, as real clicks come: the event becomes
-        // `NSApp.currentEvent` while it is handled (responders look at it).
-        // The run loop handles it before the next step's timer.
-        objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::from(window))
-            .postEvent_atStart(&event, false);
+        post_mouse(window, &event);
     }
+}
+
+// MagicTutor fork: 后台原生回放窗口跳过 AppKit 抢焦点首击拦截，直接向目标 NshView 派发合成鼠标事件；退场条件：上游支持后台测试窗口直派鼠标事件后可移除。
+pub(crate) fn post_mouse(window: &NSWindow, event: &NSEvent) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::from(window));
+    if crate::window::is_background_test_window(window)
+        && crate::view::scripted(event, || deliver_background_mouse(window, event))
+    {
+        return;
+    }
+    // Through the event queue, as real clicks come: the event becomes
+    // `NSApp.currentEvent` while it is handled (responders look at it).
+    // The run loop handles it before the next step's timer.
+    app.postEvent_atStart(event, false);
+}
+
+fn deliver_background_mouse(window: &NSWindow, event: &NSEvent) -> bool {
+    let app = NSApplication::sharedApplication(MainThreadMarker::from(window));
+    let event_window = app.windowWithWindowNumber(event.windowNumber());
+    let target = event_window.as_deref().unwrap_or(window);
+    let kind = event.r#type();
+    let window_number = target.windowNumber();
+    if matches!(
+        kind,
+        NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp
+    ) {
+        let responder = BACKGROUND_PRESS.with_borrow_mut(|press| {
+            let (captured_window, responder) = press.as_ref()?;
+            if *captured_window != window_number {
+                return None;
+            }
+            if kind == NSEventType::LeftMouseUp {
+                return press.take().map(|(_, responder)| responder);
+            }
+            Some(responder.clone())
+        });
+        if let Some(responder) = responder {
+            if kind == NSEventType::LeftMouseUp {
+                responder.mouseUp(event);
+            } else {
+                responder.mouseDragged(event);
+            }
+            return true;
+        }
+    } else if kind == NSEventType::LeftMouseDown {
+        BACKGROUND_PRESS.set(None);
+    }
+    let Some(view) = view_at(target, event) else {
+        return false;
+    };
+    let is_popup_host = view.downcast_ref::<crate::popup::PopupHost>().is_some();
+    let is_nsh_view = crate::view::NshView::from_ns(&view).is_some();
+    if !is_nsh_view && !is_popup_host {
+        if kind == NSEventType::LeftMouseDown && focus_background_editor(target, &view) {
+            return true;
+        }
+        return false;
+    }
+    match kind {
+        NSEventType::MouseMoved => view.mouseMoved(event),
+        NSEventType::LeftMouseDown => {
+            BACKGROUND_PRESS.set(Some((window_number, view.clone())));
+            view.mouseDown(event);
+        }
+        NSEventType::LeftMouseDragged => view.mouseDragged(event),
+        NSEventType::LeftMouseUp => view.mouseUp(event),
+        NSEventType::RightMouseDown => view.rightMouseDown(event),
+        NSEventType::RightMouseUp => view.rightMouseUp(event),
+        _ => return false,
+    }
+    true
+}
+
+fn is_editable_editor(view: &NSView) -> bool {
+    use objc2_app_kit::{NSTextField, NSTextView};
+    view.downcast_ref::<NSTextField>()
+        .is_some_and(|field| field.isEnabled() && field.isEditable())
+        || view
+            .downcast_ref::<NSTextView>()
+            .is_some_and(NSTextView::isEditable)
+}
+
+fn find_editor_in_subtree(view: &NSView, depth: usize) -> Option<Retained<NSView>> {
+    if is_editable_editor(view) {
+        return Some(view.retain());
+    }
+    if depth == 0 {
+        return None;
+    }
+    for sub in view.subviews().iter() {
+        if let Some(found) = find_editor_in_subtree(&sub, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_background_editor(view: &NSView) -> Option<Retained<NSView>> {
+    if let Some(found) = find_editor_in_subtree(view, 3) {
+        return Some(found);
+    }
+    let parent = crate::view::superview(view)?;
+    if crate::view::NshView::from_ns(&parent).is_some() {
+        return None;
+    }
+    find_editor_in_subtree(&parent, 3)
+}
+
+fn is_editor_already_focused(window: &NSWindow, editor: &NSView) -> bool {
+    use objc2_app_kit::NSTextField;
+    let focus_win = crate::popup::focus_window(window);
+    if editor.window().as_deref() != Some(&*focus_win) {
+        return false;
+    }
+    if let Some(field) = editor.downcast_ref::<NSTextField>() {
+        return field.currentEditor().is_some();
+    }
+    focus_win
+        .firstResponder()
+        .and_then(|r| r.downcast::<NSView>().ok())
+        .is_some_and(|v| std::ptr::eq(&*v, editor))
+}
+
+fn focus_background_editor(window: &NSWindow, view: &NSView) -> bool {
+    let Some(editor) = find_background_editor(view) else {
+        return false;
+    };
+    let already = is_editor_already_focused(window, &editor);
+    // MagicTutor fork: 后台弹窗内的输入框聚焦时同步更新 popup.focused，避免后续键盘输入落回主窗口；退场条件：上游支持后台测试窗口直派鼠标事件后可移除。
+    let ok = crate::popup::make_first_responder(window, Some(&editor));
+    ok && !already
+}
+
+fn view_at(window: &NSWindow, event: &NSEvent) -> Option<Retained<NSView>> {
+    let content = window.contentView()?;
+    let local = content.convertPoint_fromView(event.locationInWindow(), None);
+    // SAFETY: hitTest: expects a point in content's superview coordinates.
+    let outer = unsafe { content.superview() };
+    let point = outer.map_or(local, |o| {
+        o.convertPoint_fromView(event.locationInWindow(), None)
+    });
+    content.hitTest(point)
 }
 
 /// Seconds since the system started, as event timestamps are.
@@ -160,8 +306,9 @@ pub(crate) fn wheel_with(
     phase: Option<i64>,
     momentum: i64,
     at: f64,
+    flags: NSEventModifierFlags,
 ) {
-    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGScrollEventUnit};
     // Content follows the fingers (or the wheel), so a positive `dy`
     // (content up) is a negative delta.
     let unit = match phase {
@@ -197,9 +344,20 @@ pub(crate) fn wheel_with(
     }
     // Nanoseconds, as `NSEvent.timestamp` reads it.
     CGEvent::set_timestamp(Some(&event), (at * 1e9) as u64);
+    if !flags.is_empty() {
+        CGEvent::set_flags(Some(&event), CGEventFlags(flags.0 as u64));
+    }
     let Some(ns) = NSEvent::eventWithCGEvent(&event) else {
         return;
     };
+    if crate::window::is_background_test_window(window) {
+        crate::view::scripted(&ns, || {
+            if let Some(view) = view_at(window, &ns) {
+                view.scrollWheel(&ns);
+            }
+        });
+        return;
+    }
     if momentum == 0 {
         crate::view::scripted(&ns, || window.sendEvent(&ns));
         return;
@@ -330,6 +488,14 @@ pub(crate) fn key_event(
         );
         let Some(event) = event else { continue };
         let app = NSApplication::sharedApplication(MainThreadMarker::from(window));
+        if crate::system::shown_dialog_window(surface).as_deref() == Some(window) {
+            if window.isKeyWindow() {
+                app.sendEvent(&event);
+            } else if kind != NSEventType::KeyDown || !window.performKeyEquivalent(&event) {
+                window.sendEvent(&event);
+            }
+            continue;
+        }
         // Key equivalents (menus) and key monitors (`nsh/keymap` and the
         // raw keys of focused views, `nsh/keyboard`) are the
         // application's, which hands the key to its key window.

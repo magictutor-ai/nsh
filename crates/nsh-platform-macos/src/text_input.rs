@@ -77,9 +77,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibilityConfirmAction, NSApplication, NSBorderType, NSCell, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSAccessibility, NSAccessibilityConfirmAction, NSApplication, NSBorderType, NSCell, NSColor,
+    NSControl, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags, NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState,
     NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyle,
     NSParagraphStyleAttributeName, NSPasteboard, NSResponder, NSScrollElasticity, NSScrollView,
@@ -386,6 +386,8 @@ pub(crate) struct InputState {
     config: RefCell<InputConfig>,
     /// A configuration was applied (auto focus happens on the first).
     configured: Cell<bool>,
+    // MagicTutor fork: 追踪 TextInput 无障碍禁用态，用于同步禁用编辑/选区/焦点；退场条件：上游 InputState 原生响应 props.accessibility.state.disabled 后可移除。
+    disabled: Cell<bool>,
     /// Content box; the whole view until the core sends one.
     content: Cell<Option<Bounds<Points>>>,
     /// Where the pad is hosted while the transforms above the input cannot
@@ -467,6 +469,13 @@ impl Ctx {
         let view: Retained<NSView> = self.view.load()?;
         let view = NshView::from_ns(&view)?;
         Some((self.surface.upgrade()?, view, self.input.upgrade()?))
+    }
+
+    // MagicTutor fork: 将节点 test_id 暴露为原生文本控件的 accessibilityIdentifier，保证 CU 可操作性契约稳定寻址；退场条件：上游在 NSTextField/NSTextView 原生暴露 test_id 后可移除。
+    fn accessibility_identifier(&self) -> Option<Retained<NSString>> {
+        let (_, view, _) = self.get()?;
+        let state = view.state();
+        state.props().test_id.as_deref().map(NSString::from_str)
     }
 
     /// The input, if the user (not this module) changes its text.
@@ -794,6 +803,10 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
+        // MagicTutor fork: pad 重挂或样式重建期间抑制 AppKit 瞬态 end-editing Blur，避免 blur-to-commit 监听器误卸载输入框；退场条件：上游在 restyling 期间抑制瞬态 focus_changed 后可移除。
+        if input.restyling.get() {
+            return;
+        }
         let mut pending = None;
         if focused {
             let editor = input.style_editor();
@@ -1395,9 +1408,28 @@ macro_rules! define_field {
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
                     match self.editor_field() {
                         Some(field) => field.label.map(|l| NSString::from_str(&l)),
-                        // SAFETY: NSTextField's own label.
-                        None => unsafe { msg_send![super(self), accessibilityLabel] },
+                        // MagicTutor fork: 无 editor_field 时回退读取节点 accessibility.label；退场条件：上游统一在所有输入态返回 accessibility.label 后可移除。
+                        None => self
+                            .ivars()
+                            .get()
+                            .and_then(Ctx::get)
+                            .and_then(|(_, view, _)| {
+                                view.state()
+                                    .props()
+                                    .accessibility
+                                    .label
+                                    .as_deref()
+                                    .map(NSString::from_str)
+                            })
+                            // SAFETY: NSTextField's own label.
+                            .or_else(|| unsafe { msg_send![super(self), accessibilityLabel] }),
                     }
+                }
+
+                // MagicTutor fork: AppKit 直接暴露 NSTextField 而非外层 NshView，需透传 test_id 作为 accessibilityIdentifier；退场条件：上游暴露输入框 identifier 后可移除。
+                #[unsafe(method_id(accessibilityIdentifier))]
+                fn accessibility_identifier(&self) -> Option<Retained<NSString>> {
+                    self.ivars().get().and_then(Ctx::accessibility_identifier)
                 }
 
                 #[unsafe(method(isAccessibilityExpanded))]
@@ -1981,14 +2013,32 @@ define_text_view!(
             unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
         }
 
+        // MagicTutor fork: 多行 TextArea 同步暴露 accessibilityIdentifier 与 accessibilityLabel 回退；退场条件：上游暴露 TextArea identifier 后可移除。
+        #[unsafe(method_id(accessibilityIdentifier))]
+        fn accessibility_identifier(&self) -> Option<Retained<NSString>> {
+            self.ivars().get().and_then(Ctx::accessibility_identifier)
+        }
+
         // The input's name and state are its text view's
         // ([`crate::access::editor_field`]).
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
             match self.editor_field() {
                 Some(field) => field.label.map(|l| NSString::from_str(&l)),
-                // SAFETY: NSTextView's own label.
-                None => unsafe { msg_send![super(self), accessibilityLabel] },
+                None => self
+                    .ivars()
+                    .get()
+                    .and_then(Ctx::get)
+                    .and_then(|(_, view, _)| {
+                        view.state()
+                            .props()
+                            .accessibility
+                            .label
+                            .as_deref()
+                            .map(NSString::from_str)
+                    })
+                    // SAFETY: NSTextView's own label.
+                    .or_else(|| unsafe { msg_send![super(self), accessibilityLabel] }),
             }
         }
 
@@ -2089,7 +2139,8 @@ fn copies_selection_around(text_view: &NSTextView, surface: Option<Rc<Surface>>)
 /// its own (the machine's clipboard stays as it was), pasted into the
 /// focused input as the user's paste is: reported, then its text read
 /// from that pasteboard as `pasteBehavior` says.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用输入框粘贴回放钩子；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn test_paste(
     window: &objc2_app_kit::NSWindow,
     content: &nsh_core::PasteEvent,
@@ -2132,7 +2183,7 @@ pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) {
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
     with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view.id()))
         .ok()
@@ -2143,7 +2194,7 @@ pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core:
 /// the focused input as one does, marked text at the caret in place of
 /// what it composed; an empty `text` ends the composition with nothing
 /// committed.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn test_compose(window: &objc2_app_kit::NSWindow, text: &str) -> Result<(), String> {
     with_focused(window, |text_view, _| {
         let marked = NSString::from_str(text);
@@ -2166,7 +2217,7 @@ pub(crate) fn test_compose(window: &objc2_app_kit::NSWindow, text: &str) -> Resu
 }
 
 /// [`test_paste`]'s paste into `text_view`, the editor of `cx`.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 fn paste_from(
     text_view: &NSTextView,
     cx: &Ctx,
@@ -3310,6 +3361,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             placeholder,
             config: RefCell::new(InputConfig::default()),
             configured: Cell::new(false),
+            disabled: Cell::new(view.state().props().accessibility.state.disabled),
             content: Cell::new(None),
             lift: RefCell::new(None),
             clips: RefCell::new(Vec::new()),
@@ -4390,6 +4442,49 @@ pub(crate) fn resized(view: &NshView) {
 /// camera, an animation, a layout) without the input's own frame changing,
 /// and the pad is hosted above them ([`lifted`]). Walks only the branches
 /// that hold inputs.
+// MagicTutor fork: 供 Surface::tick 在纯 Canvas 批次快速判断是否有待清理的已遗忘输入宿主，避免无谓遍历视图树；退场条件：上游优化 text_input::sync 空转检查后可移除。
+pub(crate) fn has_forgotten() -> bool {
+    FORGOTTEN.with(|q| !q.borrow().is_empty())
+}
+
+// MagicTutor fork: 同步 TextInput 无障碍禁用态到底层 AppKit NSTextField/NSTextView，防止禁用态仍可编辑或保持焦点；退场条件：上游原生响应 props.accessibility.state.disabled 后可移除。
+pub(crate) fn props_changed(view: &NshView) {
+    let (input, disabled) = {
+        let state = view.state();
+        (
+            state.input.clone(),
+            state.props().accessibility.state.disabled,
+        )
+    };
+    let Some(input) = input else {
+        return;
+    };
+    if input.disabled.replace(disabled) == disabled {
+        return;
+    }
+    if disabled {
+        input.cx.unfocus();
+    }
+    input_interaction(&input, &input.editor.borrow());
+}
+
+fn input_interaction(input: &InputState, editor: &Editor) {
+    let enabled = !input.disabled.get();
+    let editable = enabled && input.config.borrow().editable;
+    match editor {
+        Editor::Line { field, .. } => {
+            field.setEnabled(enabled);
+            field.setEditable(editable);
+            field.setSelectable(enabled);
+        }
+        Editor::Area { view, .. } => {
+            view.setEditable(editable);
+            view.setSelectable(enabled);
+            view.setAccessibilityEnabled(enabled);
+        }
+    }
+}
+
 pub(crate) fn sync(surface: &Rc<Surface>) {
     let forgotten = FORGOTTEN.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if !forgotten.is_empty() {
@@ -5013,10 +5108,12 @@ fn place_pad(
     }
     // Another host: move it, and put the field editor back if the move
     // took the focus off the window.
+    // MagicTutor fork: 重挂 pad 跨宿主期间置 restyling=true 抑制 AppKit 瞬态 Blur，重挂完成后再恢复焦点并校验真实焦点态；退场条件：上游 place_pad 抑制瞬态 Blur 后可移除。
     let (focused, selection) = {
         let editor = input.editor.borrow();
         (editor.focused(), editor.selection())
     };
+    let was_restyling = input.restyling.replace(true);
     if let Some(old) = input.lift.borrow_mut().take()
         && let Some(old) = old.host.load().and_then(|v| NshView::from_ns(&v))
     {
@@ -5040,13 +5137,18 @@ fn place_pad(
             editor.select(start, end);
         }
     }
+    input.restyling.set(was_restyling);
+    if !was_restyling && input.focused.get() != editor.focused() {
+        input.cx.focus_changed(editor.focused());
+    }
 }
 
 /// How far a borderless field's cell insets its text horizontally.
 const FIELD_PADDING: f32 = 2.0;
 
+// MagicTutor fork: native-test 模式复用 current_text 观察输入框当前文本；退场条件：上游解耦 dev 与本地回放后可移除。
 /// The text input `view` holds now (`None`: it is no input).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn current_text(view: &NshView) -> Option<String> {
     let input = view.state().input.clone()?;
     let text = input.editor.borrow().text();
@@ -5136,6 +5238,10 @@ pub(crate) fn accessibility_element(view: &NshView) -> Retained<NSView> {
 pub(crate) fn focus(view: &NshView) {
     let input = view.state().input.clone();
     if let Some(input) = input {
+        // MagicTutor fork: 禁用态输入框拒绝编程式聚焦；退场条件：上游 InputState 原生检查禁用态后可移除。
+        if input.disabled.get() {
+            return;
+        }
         input.focus_editor(false);
     }
 }

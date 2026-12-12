@@ -28,6 +28,8 @@ dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "r
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
 shader = ["nsh-engine/shader"]
+# MagicTutor fork: 原生 macOS 端到端长按/手势回放测试驱动开关；退场条件：上游支持无 dev server 的本地原生回放计划后可移除。
+native-test = ["dep:nsh-dev", "dep:nsh-testing"]
 # The large parts of `nsh/base`: see `docs/dev/features.md`. An app that imports
 # one its runtime was built without fails at the import, naming it.
 # `Editor` and `DiffView`, with ropey and imara-diff.
@@ -70,10 +72,13 @@ nsh-engine.workspace = true
 nsh-platform-apple.workspace = true
 nsh-base.workspace = true
 block2.workspace = true
+# MagicTutor fork: 文本排版视觉字素簇拆分（visual_clusters）；退场条件：上游文本引擎内置 RTL/字素簇映射后可移除。
+unicode-segmentation.workspace = true
 crossbeam-channel.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSGestureRecognizer", "NSPanel", "NSScroller", "NSSpellChecker"] }
+# MagicTutor fork: 追加 NSHapticFeedback（触控板震动反馈）与 NSPrintInfo/NSPrintOperation（WebView 打印导出 PDF）；退场条件：上游 macOS 后端原生支持 Haptic 与 WebView PrintToPdf 后可移除。
+objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSGestureRecognizer", "NSHapticFeedback", "NSPanel", "NSPrintInfo", "NSPrintOperation", "NSScroller", "NSSpellChecker"] }
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true

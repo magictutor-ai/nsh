@@ -183,7 +183,16 @@ fn hosting(view: &NSView) -> Retained<NSView> {
 pub(crate) fn frame_of(view: &NSView, rect: NSRect) -> Option<NSRect> {
     match leaf_layer(view) {
         Some(layer) => frame_in(view, &layer, rect),
-        None => frame_in(view, &*view.layer()?, rect),
+        None => {
+            // MagicTutor fork: 非 leaf 的 NshView 通过 f64 精度的 input::rect_in_window 投影到窗口坐标，避免小数平移下无障碍/CUA 命中框尺寸漂移；退场条件：上游 frame_of 保持全程 f64 投影后可移除。
+            if let Some(nsh) = NshView::from_ns(view)
+                && let Some(window) = view.window()
+                && let Some(in_window) = crate::input::rect_in_window(&nsh, rect)
+            {
+                return Some(window.convertRectToScreen(in_window));
+            }
+            frame_in(view, &*view.layer()?, rect)
+        }
     }
 }
 
@@ -256,6 +265,15 @@ pub(crate) fn reached(s: &ViewState) -> Reached {
     } else {
         Reached::All
     }
+}
+
+// MagicTutor fork: 在离场页面做原生幕后合成期间隐藏其无障碍暴露，避免旧页面控件被 VoiceOver 或 CUA 误命中；退场条件：上游支持原生幕后合成离场时自动退休无障碍节点后可移除。
+/// Keeps an unmounted screen available to the compositor without exposing
+/// its old controls through AppKit during the leaving animation.
+pub(crate) fn retire(view: &NshView) {
+    view.state_mut().access_mut().ax.hidden = true;
+    view.ns().setAccessibilityElement(false);
+    view.ns().setAccessibilityHidden(true);
 }
 
 /// The controls among `children` (AppKit's of a view that folds its
@@ -1650,7 +1668,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Row => Ax::Row,
         // AppKit has no separate column-header role: a header is a cell
         // referenced by the table's and column's header attributes.
-        Role::Cell | Role::ColumnHeader => Ax::Cell,
+        Role::Cell | Role::ColumnHeader | Role::RowHeader => Ax::Cell,
         Role::RowGroup | Role::Group => Ax::Group,
         Role::Region => Ax::Region,
         Role::Navigation => Ax::Navigation,

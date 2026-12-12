@@ -105,6 +105,15 @@ pub(crate) fn fonts_registered() -> u32 {
     FONTS_REGISTERED.load(Ordering::Relaxed)
 }
 
+// MagicTutor fork: 线程局部 CTFont 缓存入口，避免 Canvas 重复绘制文本时反复构造 CTFontDescriptor；退场条件：上游统一暴露线程级字体缓存后可移除。
+thread_local! {
+    static THREAD_FONT_CACHE: FontCache = FontCache::default();
+}
+
+pub(crate) fn cached_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+    THREAD_FONT_CACHE.with(|cache| cache.get(style))
+}
+
 pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
     let size = style.font_size.0 as CGFloat;
     let (font, fallbacks) = style
@@ -426,6 +435,8 @@ pub(crate) struct LaidLine {
     pub(crate) break_len: CFIndex,
     /// End of the source a truncated line can display, including its suffix.
     hit_end: CFIndex,
+    // MagicTutor fork: 含 RTL 字形文本行的视觉字素簇映射，在 lay_out 阶段按需计算（纯 LTR 文本为 None）；退场条件：上游 CoreTextEngine 原生填充 visual_clusters 后可移除。
+    visual_clusters: Option<std::sync::Arc<[nsh_core::TextVisualCluster]>>,
 }
 
 /// A text's final layout, made when first read: drawing it, or anything
@@ -1510,6 +1521,8 @@ impl TextEngine for CoreTextEngine {
                     descender: Points(descent as f32),
                     cap_height: Points(cap as f32),
                     x_height: Points(x_height as f32),
+                    // MagicTutor fork: 为含 RTL 字形的文本行返回视觉字素簇映射，支撑双语/阿语/希伯来语阅读选区与光标定位；退场条件：上游 CoreTextEngine 原生填充 visual_clusters 后可移除。
+                    visual_clusters: l.visual_clusters.clone(),
                 }
             })
             .collect()
@@ -1722,6 +1735,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                     range,
                     break_len: break_len(attributed, range),
                     hit_end: range.location + range.length,
+                    visual_clusters: None,
                 }
             })
             .collect::<Vec<_>>()
@@ -1791,12 +1805,21 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     } else {
         attachment_points(&lines, &prepared.attachments, height)
     };
-    LaidLines {
+    let mut laid = LaidLines {
         strikethrough: has_strikethrough(prepared),
         lines,
         height,
         attachments,
+    };
+    let clusters: Vec<_> = laid
+        .lines
+        .iter()
+        .map(|l| visual_clusters(&laid, attributed, l))
+        .collect();
+    for (line, clusters) in laid.lines.iter_mut().zip(clusters) {
+        line.visual_clusters = clusters;
     }
+    laid
 }
 
 /// Warms up font and CoreText caches (process-wide) on a background thread
@@ -1843,6 +1866,8 @@ pub(crate) struct DrawnText {
     /// Its picture painted off the main thread, until it is first drawn
     /// ([`show_raster`]).
     raster: std::cell::Cell<Option<raster::Raster>>,
+    // MagicTutor fork: 记录触发本段文本更新的挂载批次版本，供外部视觉探针匹配端到端上屏延迟；退场条件：上游提供文本绘制探针后可移除。
+    pub(crate) presentation_version: std::cell::Cell<Option<u32>>,
 }
 
 /// A text view got new text or a new layout, and the picture of it the
@@ -1854,6 +1879,7 @@ pub(crate) fn set(
     layout: &TextLayout,
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
+    presentation_version: Option<u32>,
 ) {
     let old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
@@ -1887,6 +1913,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
+        presentation_version: std::cell::Cell::new(presentation_version),
     }));
     if was != text.is_selectable() {
         // The I-beam.
@@ -2128,10 +2155,13 @@ pub(crate) fn drop_raster(view: &crate::view::NshView) {
 /// the context is y down). `layer` is that layer's size, which says whether
 /// the picture holds all of the text; the context's clip does not, as a
 /// redraw of a few recolored lines ([`damage`]) clips to them.
-pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) {
-    let Some(drawn) = &state.text else { return };
+// MagicTutor fork: 返回是否实际完成了文本绘制，供视图层在绘制完成后更新批次可视化探针；退场条件：上游提供文本绘制回调/探针后可移除。
+pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) -> bool {
+    let Some(drawn) = &state.text else {
+        return false;
+    };
     let Some(text) = drawn.layout.downcast::<CoreTextLayout>() else {
-        return;
+        return false;
     };
     drawn.cut.set(cut(drawn.content, layer));
     let range = drawn.selection.as_ref().and_then(|s| s.range.get());
@@ -2148,6 +2178,7 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         range.or(drawn.area_range.get()),
         color,
     );
+    true
 }
 
 /// The width of the layer a text whose view is `width` wide draws in: a
@@ -2372,7 +2403,7 @@ struct LineBox<'a> {
 }
 
 impl<'a> LineBox<'a> {
-    fn of(layout: &CoreTextLayout, l: &'a LaidLine) -> Self {
+    fn of(layout: &LaidLines, l: &'a LaidLine) -> Self {
         let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
         // SAFETY: valid out pointers.
         let width = unsafe {
@@ -2559,6 +2590,64 @@ impl<'a> LineBox<'a> {
 /// The lines of `layout` in its content box.
 fn line_boxes(layout: &CoreTextLayout) -> impl Iterator<Item = LineBox<'_>> {
     layout.lines.iter().map(|l| LineBox::of(layout, l))
+}
+
+// MagicTutor fork: 针对含 RTL CTRun 的文本行按 Unicode 扩展字素簇构建视觉顺序到逻辑偏移的映射；退场条件：上游 CoreTextEngine 原生计算 visual_clusters 后可移除。
+fn visual_clusters(
+    layout: &LaidLines,
+    attributed: &CFAttributedString,
+    line: &LaidLine,
+) -> Option<std::sync::Arc<[nsh_core::TextVisualCluster]>> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    // SAFETY: each entry in a CTLine's glyph run array is a live CTRun.
+    let directions: Vec<_> = unsafe {
+        let runs = line.line.glyph_runs();
+        (0..runs.count())
+            .map(|i| {
+                let run = &*runs.value_at_index(i).cast::<CTRun>();
+                (
+                    run.string_range(),
+                    run.status().contains(CTRunStatus::RightToLeft),
+                )
+            })
+            .collect()
+    };
+    if !directions.iter().any(|(_, rtl)| *rtl) {
+        return None;
+    }
+    let line = LineBox::of(layout, line);
+    let string = attributed.string()?;
+    // SAFETY: the visible line range is clamped to the attributed string.
+    let mut at = line.start.min(string.length());
+    let end = line.content_end.min(string.length());
+    let units: Vec<_> = (at..end)
+        .map(|index| unsafe { string.character_at_index(index) })
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let mut spans = Vec::new();
+    let mut clusters = Vec::new();
+    for grapheme in text.graphemes(true) {
+        let next = at + grapheme.encode_utf16().count() as CFIndex;
+        line.spans(at, next, &mut spans);
+        if let (Some(first), Some(last)) = (spans.first(), spans.last()) {
+            let rtl = directions.iter().any(|(range, rtl)| {
+                *rtl && at >= range.location && at < range.location + range.length
+            });
+            let (leading, trailing) = if rtl {
+                (last.1, first.0)
+            } else {
+                (first.0, last.1)
+            };
+            clusters.push(nsh_core::TextVisualCluster {
+                range: to_offset(at)..to_offset(next),
+                leading: Points(leading as f32),
+                trailing: Points(trailing as f32),
+            });
+        }
+        at = next;
+    }
+    (!clusters.is_empty()).then(|| clusters.into())
 }
 
 /// How many UTF-16 units of a hard line break (`\n`, `\r\n`, ...) end the

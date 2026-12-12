@@ -100,6 +100,8 @@ pub(crate) struct WindowIvars {
     /// presses the title bar would only take to make the window key go to
     /// the content ([`NshWindow`]).
     background: Cell<bool>,
+    // MagicTutor fork: 标记后台原生端到端回放窗口，使其始终保持在普通窗口后方并穿透物理鼠标，不打断用户当前工作；退场条件：上游支持无侵入后台端到端回放窗口后可移除。
+    background_test: Cell<bool>,
     /// The view a left press of the title bar went to in place of the
     /// title bar's own: its drags and its release follow it there.
     passed: RefCell<Option<Retained<NSView>>>,
@@ -112,6 +114,7 @@ impl WindowIvars {
             main: Cell::new(main),
             keep_size: Cell::new(keep_size),
             background: Cell::new(background),
+            background_test: Cell::new(false),
             passed: RefCell::new(None),
         }
     }
@@ -166,8 +169,11 @@ define_class!(
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
-            #[cfg(feature = "dev")]
-            if let Some(placed) = crate::synth::placed(event) {
+            // MagicTutor fork: native-test 后台测试窗口复用合成事件坐标改写；退场条件：上游解耦 dev 与本地回放后可移除。
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            if (cfg!(feature = "dev") || self.ivars().background_test.get())
+                && let Some(placed) = crate::synth::placed(event)
+            {
                 return self.sendEvent(&placed);
             }
             if !self.ivars().background.get() || !self.pass_title_bar_press(event) {
@@ -268,8 +274,10 @@ define_class!(
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
             // The test agent's events where it made them, as in NshWindow.
-            #[cfg(feature = "dev")]
-            if let Some(placed) = crate::synth::placed(event) {
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            if (cfg!(feature = "dev") || self.ivars().background_test.get())
+                && let Some(placed) = crate::synth::placed(event)
+            {
                 return self.sendEvent(&placed);
             }
             crate::navigation::with_key_event(event, || {
@@ -526,7 +534,7 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
 
 /// The state of window `id` (the main window's for the root) as it is now;
 /// `None` when no such window is open.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn state(surface: &Surface, id: NodeId) -> Option<WindowState> {
     if id == ROOT_ID {
         return crate::window_state::read(surface);
@@ -747,8 +755,12 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
 /// The surface's window that has the keyboard: its key window, else (an
 /// app in the background has none) the frontmost of its windows on the
 /// screen, else the main window.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
+    // MagicTutor fork: 优先返回当前正在展示的原生对话框窗口，确保后台测试按键（如 Return/Escape）准确送达弹框；退场条件：上游 key_window 包含原生对话框窗口后可移除。
+    if let Some(alert) = crate::system::shown_dialog_window(surface) {
+        return Some(alert);
+    }
     let main = surface.root.ns().window();
     let own: Vec<Retained<NSWindow>> = surface
         .windows
@@ -772,7 +784,7 @@ pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
 /// The test agent's press on window `id`'s close button (`nsh test`): the
 /// button's own click, so it goes where a user's press goes (the window's
 /// close policy, the reason `closeButton`).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn press_close_button(surface: &Surface, id: NodeId) -> Result<(), String> {
     let window = window_of(surface, id).ok_or("no such window is open")?;
     let button = window
@@ -988,7 +1000,10 @@ fn apply(
     let mut behavior = false;
     if let Some(level) = a.level {
         held.level.set(level);
-        window.setLevel(ns_level(level));
+        // MagicTutor fork: 后台测试窗口保持在普通窗口下方，不被应用的 level 属性抬到前景；退场条件：上游支持后台测试窗口层级隔离后可移除。
+        if !is_background_test_window(window) {
+            window.setLevel(ns_level(level));
+        }
         behavior = true;
     }
     if let Some(taskbar) = a.taskbar {
@@ -1415,6 +1430,14 @@ fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
+    // MagicTutor fork: 后台测试窗口不激活应用、不抢占前台焦点，仅原地展示并通知内部 became_key；退场条件：上游支持无侵入后台测试窗口后可移除。
+    if is_background_test_window(window) {
+        window.orderFrontRegardless();
+        if key {
+            became_key(surface, window);
+        }
+        return;
+    }
     let app = NSApplication::sharedApplication(surface.mtm);
     let minimized = window.isMiniaturized();
     let can_become_key = window.canBecomeKeyWindow();
@@ -1440,6 +1463,30 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.orderFrontRegardless();
     }
     crate::box_none::shown(window);
+}
+
+// MagicTutor fork: 后台原生端到端回放窗口标记与查询接口（置于普通窗口下方并忽略物理鼠标事件）；退场条件：上游内置后台回放窗口支持后可移除。
+fn background_test_flag(window: &NSWindow) -> Option<&Cell<bool>> {
+    window
+        .downcast_ref::<NshWindow>()
+        .map(|window| &window.ivars().background_test)
+        .or_else(|| {
+            window
+                .downcast_ref::<NshPanel>()
+                .map(|panel| &panel.ivars().background_test)
+        })
+}
+
+pub(crate) fn is_background_test_window(window: &NSWindow) -> bool {
+    background_test_flag(window).is_some_and(Cell::get)
+}
+
+pub(crate) fn mark_background_test_window(window: &NSWindow) {
+    if let Some(flag) = background_test_flag(window) {
+        flag.set(true);
+        window.setIgnoresMouseEvents(true);
+        window.setLevel(NSNormalWindowLevel - 1);
+    }
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -1547,6 +1594,16 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     });
     let content = options.default_size.map_or(DEFAULT_SIZE, ns_size);
     let window = make_window(mtm, kind, style, content, a.focusable.unwrap_or(true));
+    // MagicTutor fork: 主窗口处于后台测试模式时，新打开的子窗口自动继承后台测试窗口属性；退场条件：上游内置后台回放窗口支持后可移除。
+    if surface
+        .root
+        .ns()
+        .window()
+        .as_deref()
+        .is_some_and(is_background_test_window)
+    {
+        mark_background_test_window(&window);
+    }
     if let Some(panel) = window.downcast_ref::<NSPanel>() {
         // A panel stays when the app is not in front: a test's app never
         // is, and an inspector next to another app's window is common.
@@ -1832,7 +1889,8 @@ fn first_frame(surface: &Surface, id: NodeId) {
 /// first frame ([`batch_applied`], [`laid_out`], or [`FIRST_FRAME_MS`] after it opened):
 /// AppKit gives it no mouse events until it shows, so the test agent waits
 /// for it (`nsh_testing::agent::Native::opening`).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用窗口打开等待检查；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn opening(surface: &Surface) -> bool {
     surface.windows.try_borrow().is_ok_and(|windows| {
         windows
@@ -2177,7 +2235,7 @@ fn close_reason(asked: Asked) -> CloseReason {
     }
 }
 
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 thread_local! {
     /// The test agent is clicking a close button ([`press_close_button`]),
     /// with no event of the user's to tell it by.
@@ -2186,7 +2244,7 @@ thread_local! {
 
 /// How the event being handled asked to close `window`.
 fn asked(mtm: MainThreadMarker, window: &NSWindow) -> Asked {
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     if CLOSE_BUTTON_PRESS.get() {
         return Asked::MouseInWindow;
     }

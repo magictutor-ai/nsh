@@ -574,6 +574,8 @@ struct LeafChildren {
 /// Ivars of [`ViewObj`].
 pub(crate) struct Ivars {
     state: RefCell<ViewState>,
+    // MagicTutor fork: 记录逻辑树顺序，独立于原生绘制叠放顺序，供无障碍表格维持行序；退场条件：上游视图树原生维护逻辑顺序后可移除。
+    tree_order: Cell<usize>,
     /// Holds the children (scroll views; views that clip their children
     /// and cast a shadow).
     container: RefCell<Option<Retained<Container>>>,
@@ -761,7 +763,10 @@ define_class!(
             if part == crate::canvas::LayerPart::Suffix {
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
-                crate::text::draw(cx, &state, layer.bounds().size);
+                // MagicTutor fork: 文本绘制完成后记录视觉探针批次号；退场条件：上游提供文本绘制探针后可移除。
+                if crate::text::draw(cx, &state, layer.bounds().size) {
+                    NshView(view.clone()).record_text_paint();
+                }
                 if state.text.is_none() && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
                     CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
                 }
@@ -1026,7 +1031,16 @@ define_class!(
             // while a field edits: `input::down` decides where the press
             // leaves the focus (a selection keeps it in the field).
             let view = NshView(self.retain());
-            (view.id() == ROOT_ID || crate::input::is_key_stop(&view))
+            // MagicTutor fork: 点击当前已聚焦键盘控件时拒绝 root 视图抢走 firstResponder，保持焦点状态稳定；退场条件：上游 root 视图点击不再抢夺已聚焦控件焦点后可移除。
+            let steals_focus = view.id() == ROOT_ID
+                && objc2_app_kit::NSApplication::sharedApplication(self.mtm())
+                    .currentEvent()
+                    .is_some_and(|event| {
+                        event.r#type() == NSEventType::LeftMouseDown
+                            && crate::input::presses_focused_control(&view, &event)
+                    });
+            !steals_focus
+                && (view.id() == ROOT_ID || crate::input::is_key_stop(&view))
                 && self.keyboard_surface().is_some_and(|s| {
                     !(crate::text_input::editing(&s) && clicking(self.mtm()))
                 })
@@ -1374,14 +1388,21 @@ define_class!(
 
         // `AXIncrement` / `AXDecrement`: the actions of an adjustable
         // element (`accessibilityActions`), when it declares them.
+        // MagicTutor fork: 优先走 input::accessibility_step 校验 Modal 焦点作用域与可见性并派发步进动作；退场条件：上游 perform_named 内置焦点作用域校验后可移除。
         #[unsafe(method(accessibilityPerformIncrement))]
         fn accessibility_perform_increment(&self) -> bool {
-            crate::access::perform_named(&NshView(self.retain()), "increment")
+            let view = NshView(self.retain());
+            self.keyboard_surface()
+                .is_some_and(|surface| crate::input::accessibility_step(&surface, &view, "increment"))
+                || crate::access::perform_named(&view, "increment")
         }
 
         #[unsafe(method(accessibilityPerformDecrement))]
         fn accessibility_perform_decrement(&self) -> bool {
-            crate::access::perform_named(&NshView(self.retain()), "decrement")
+            let view = NshView(self.retain());
+            self.keyboard_surface()
+                .is_some_and(|surface| crate::input::accessibility_step(&surface, &view, "decrement"))
+                || crate::access::perform_named(&view, "decrement")
         }
 
         // Actions AppKit dispatches by name, including the legacy
@@ -1431,9 +1452,15 @@ define_class!(
                         )
                     })
             } else if selector == sel!(accessibilityPerformIncrement) {
-                crate::access::offers(&NshView(self.retain()), "increment")
+                let view = NshView(self.retain());
+                self.keyboard_surface().is_some_and(|surface| {
+                    crate::input::takes_accessibility_step(&surface, &view, "increment")
+                }) || crate::access::offers(&view, "increment")
             } else if selector == sel!(accessibilityPerformDecrement) {
-                crate::access::offers(&NshView(self.retain()), "decrement")
+                let view = NshView(self.retain());
+                self.keyboard_surface().is_some_and(|surface| {
+                    crate::input::takes_accessibility_step(&surface, &view, "decrement")
+                }) || crate::access::offers(&view, "decrement")
             } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
                 allowed
             } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
@@ -1747,6 +1774,13 @@ define_class!(
                 .map(|headers| crate::access::table::array(&headers))
         }
 
+        // MagicTutor fork: 暴露表格行头无障碍元素列表；退场条件：上游无障碍表格实现 accessibilityRowHeaderUIElements 后可移除。
+        #[unsafe(method_id(accessibilityRowHeaderUIElements))]
+        fn accessibility_row_headers(&self) -> Option<Retained<NSArray>> {
+            crate::access::table::row_headers(&NshView(self.retain()))
+                .map(|headers| crate::access::table::array(&headers))
+        }
+
         #[unsafe(method(viewDidMoveToSuperview))]
         fn view_did_move_to_superview(&self) {
             crate::sight::moved();
@@ -1823,8 +1857,11 @@ define_class!(
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
-            NshView(self.retain()).rescale();
-            for leaf in NshView(self.retain()).leaf_children() {
+            let view = NshView(self.retain());
+            view.rescale();
+            // MagicTutor fork: 显示器缩放系数变化时重新对齐 TextInput 原生文本框像素边界；退场条件：上游在 backing properties 变更时同步重排输入框后可移除。
+            crate::text_input::resized(&view);
+            for leaf in view.leaf_children() {
                 leaf.rescale();
             }
             if let Some(surface) = self.surface() {
@@ -1990,7 +2027,8 @@ impl ViewObj {
         // one: the user's (and the enters and exits AppKit derives from
         // where it really is) would change what a test hovers with where it
         // happens to rest, and a locked screen sends none.
-        #[cfg(feature = "dev")]
+        // MagicTutor fork: native-test 模式复用测试鼠标隔离逻辑，防止物理鼠标干扰回放；退场条件：上游解耦 dev 与本地回放后可移除。
+        #[cfg(any(feature = "dev", feature = "native-test"))]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
             if surface.is_some_and(|s| s.testing())
@@ -2550,7 +2588,8 @@ pub(crate) fn scripted_type() -> Option<NSEventType> {
 
 /// Runs `f` (which hands `event` to a window) with `event` as the one
 /// AppKit handles, for the root's `hitTest:`.
-#[cfg(any(feature = "dev", test))]
+// MagicTutor fork: native-test 模式复用 scripted 事件上下文供合成点击命中测试；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 pub(crate) fn scripted<R>(event: &NSEvent, f: impl FnOnce() -> R) -> R {
     let old = SCRIPTED.replace(Some(event.retain()));
     let r = f();
@@ -2702,6 +2741,7 @@ impl NshView {
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
+            tree_order: Cell::new(usize::MAX),
             container: RefCell::new(None),
             glass_content: RefCell::new(None),
             root: RefCell::new(None),
@@ -2750,6 +2790,47 @@ impl NshView {
             .borrow_mut()
             .get_or_insert_with(Box::default)
             .surface = surface;
+    }
+
+    // MagicTutor fork: 读写节点逻辑树顺序，供无障碍表格按逻辑顺序排列行列；退场条件：上游视图树原生暴露逻辑顺序后可移除。
+    pub(crate) fn set_tree_order(&self, order: usize) {
+        self.ivars().tree_order.set(order);
+    }
+
+    pub(crate) fn tree_order(&self) -> usize {
+        self.ivars().tree_order.get()
+    }
+
+    // MagicTutor fork: 检查文本内容框是否完整可见，并在文本光栅/绘制完成后更新批次可视化探针；退场条件：上游提供文本绘制探针后可移除。
+    pub(crate) fn presentation_text_visible(&self) -> bool {
+        let Some(content) = self.state().text.as_ref().map(|drawn| drawn.content) else {
+            return false;
+        };
+        crate::sight::contains(
+            &Views,
+            self.clone(),
+            (
+                content.origin.x.0,
+                content.origin.y.0,
+                content.origin.x.0 + content.size.width.0,
+                content.origin.y.0 + content.size.height.0,
+            ),
+        )
+    }
+
+    fn record_text_paint(&self) {
+        let state = self.state();
+        if let Some(drawn) = &state.text
+            && !drawn.cut.get()
+            && let Some(version) = drawn.presentation_version.get()
+            && let Some(stamp) = drawn.text.content_stamp
+            && let Some(surface) = self.surface()
+            && self.ns().window() == surface.root.ns().window()
+            && self.presentation_text_visible()
+            && surface.record_text_paint(self, version, stamp)
+        {
+            drawn.presentation_version.set(None);
+        }
     }
 
     /// Makes this the root view of a window of `surface`'s app
@@ -3170,6 +3251,7 @@ impl NshView {
         let shown = crate::text::show_raster(self, layer);
         if shown {
             self.ivars().rastered.set(true);
+            self.record_text_paint();
         }
         shown
     }

@@ -44,12 +44,29 @@ impl GpuState {
 }
 
 /// The surface's GPU views, and whether its draw callback runs.
-#[derive(Default)]
 pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
     /// The GPU views, to size them and tell those out of sight.
     shown: Vec<NshView>,
     ticking: bool,
+    // MagicTutor fork: 仅在布局/可见性/尺寸变动后才全量同步 GPU 视图尺寸与可见性，非 GPU 批次走 O(1) 快路径；退场条件：上游内置按脏同步后可移除。
+    layout_dirty: bool,
+}
+
+impl Default for SurfaceGpu {
+    fn default() -> Self {
+        Self {
+            views: None,
+            shown: Vec::new(),
+            ticking: false,
+            layout_dirty: true,
+        }
+    }
+}
+
+// MagicTutor fork: revisit 检测到节点位置变更时标记 GPU 视图需重检尺寸与可见性；退场条件：上游内置按脏同步后可移除。
+pub(crate) fn mark_layout_dirty(surface: &Surface) {
+    surface.gpu.borrow_mut().layout_dirty = true;
 }
 
 impl SurfaceGpu {
@@ -77,6 +94,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
     }
     {
         let mut gpu = surface.gpu.borrow_mut();
+        gpu.layout_dirty = true;
         if !gpu.shown.contains(view) {
             gpu.shown.push(view.clone());
         }
@@ -112,7 +130,7 @@ pub(crate) fn props(
         return false;
     }
     surface.gpu.borrow_mut().views().set_props(view.id(), props);
-    start(surface);
+    // MagicTutor fork: props 仅在 Surface::apply_batch 中调用，同事务末尾由 flush_sync 同步呈现；若同步后仍有在途/动画帧，再由 flush_sync 兜底调用 start(surface)，避免常驻空转 frame_callback 触发 defers_batches() 与异步 Command::Frame 抢跑；退场条件：上游内置同步帧锁后可移除。
     true
 }
 
@@ -142,6 +160,7 @@ pub(crate) fn animated(surface: &Surface, moved: &mut Vec<(NodeId, Arc<str>, Ani
 /// Its size changed: a frame of the new size is rendered.
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     if view.state().gpu.is_some() {
+        surface.gpu.borrow_mut().layout_dirty = true;
         start(surface);
     }
 }
@@ -152,6 +171,7 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView) {
         return;
     }
     let mut gpu = surface.gpu.borrow_mut();
+    gpu.layout_dirty = true;
     gpu.shown.retain(|v| v != view);
     if let Some(views) = gpu.views.as_mut() {
         views.remove(view.id());
@@ -165,6 +185,7 @@ pub(crate) fn shown(view: &NshView) {
         return;
     }
     if let Some(surface) = view.surface() {
+        surface.gpu.borrow_mut().layout_dirty = true;
         start(&surface);
     }
 }
@@ -181,25 +202,38 @@ pub(crate) fn clear(surface: &Surface) {
 /// decided on a display frame, as shaders do: while mounting, AppKit has
 /// not placed the views yet and every one would look out of sight.
 fn sync(surface: &Surface, sight: bool) -> bool {
+    let root_window = surface.root.ns().window();
+    let root_scale = crate::view::backing_scale_of(surface.root.ns()) as f32;
     let hidden = {
         let mut gpu = surface.gpu.borrow_mut();
-        let SurfaceGpu { views, shown, .. } = &mut *gpu;
+        let SurfaceGpu {
+            views,
+            shown,
+            layout_dirty,
+            ..
+        } = &mut *gpu;
         let Some(views) = views.as_mut() else {
             return false;
         };
         let mut hidden = Vec::new();
         for view in shown.iter() {
             let size = view.state().frame.size;
-            views.set_size(
-                view.id(),
-                size,
-                crate::view::backing_scale_of(view.ns()) as f32,
-            );
+            let ns = view.ns();
+            // MagicTutor fork: 同窗口视图复用 root_scale，避免每次 drain 对所有 GpuView 重复调用 -[NSView convertSizeToBacking:]；退场条件：上游缓存 backing_scale 后可移除。
+            let scale = if ns.window() == root_window {
+                root_scale
+            } else {
+                crate::view::backing_scale_of(ns) as f32
+            };
+            views.set_size(view.id(), size, scale);
             let out = sight && !view.shown();
             views.set_hidden(view.id(), out);
             if out {
                 hidden.push(view.clone());
             }
+        }
+        if sight {
+            *layout_dirty = false;
         }
         hidden
     };
@@ -245,24 +279,140 @@ fn frame(surface: &Rc<Surface>) -> bool {
             return false;
         };
         views.tick(|id| new.push(id));
-        for id in &new {
-            let Some(view) = shown.iter().find(|v| v.id() == *id) else {
-                continue;
-            };
-            let state = view.state();
-            let Some(layer) = state.gpu.as_ref().map(|g| &g.layer) else {
-                continue;
-            };
-            if views
-                .with_surface(*id, |s| crate::shader::show_surface(layer, s))
-                .is_none()
-            {
-                // No surface (no Metal device): the frame read back.
-                views.with_frame(*id, |f| crate::shader::show_pixels(layer, f));
-            }
+        present(views, shown, &new);
+        views.take_events()
+    };
+    dispatch_events(surface, events);
+    surface
+        .gpu
+        .borrow()
+        .views
+        .as_ref()
+        .is_some_and(GpuViews::wants_frame)
+}
+
+fn view_label(shown: &[NshView], id: NodeId) -> String {
+    if let Some(view) = shown.iter().find(|v| v.id() == id)
+        && let Some(test_id) = view
+            .state()
+            .props
+            .as_ref()
+            .and_then(|p| p.test_id.as_deref())
+    {
+        return format!("{id}:{test_id}");
+    }
+    id.to_string()
+}
+
+// MagicTutor fork: 在 CATransaction 事务内同步提交并原子替换所有已就绪 GpuView 图层内容，消除与 CALayer 动画/位移的 2 帧相位撕裂；退场条件：上游合入同步帧锁后可移除。
+pub(crate) fn flush_sync(surface: &Rc<Surface>) {
+    {
+        let gpu = surface.gpu.borrow();
+        let Some(views) = gpu.views.as_ref() else {
+            return;
+        };
+        if !gpu.layout_dirty && !views.wants_frame() {
+            return;
+        }
+    }
+    let trace = log::log_enabled!(target: "nsh::perf", log::Level::Info);
+    let t_sync = trace.then(std::time::Instant::now);
+    if !sync(surface, true) {
+        return;
+    }
+    let sync_us = t_sync.map_or(0, |t| t.elapsed().as_micros());
+    let mut new = Vec::new();
+    let t_wait = trace.then(std::time::Instant::now);
+    let mut wait_us: u128 = 0;
+    let mut present_us: u128 = 0;
+    let events = {
+        let mut gpu = surface.gpu.borrow_mut();
+        let SurfaceGpu { views, shown, .. } = &mut *gpu;
+        let Some(views) = views.as_mut() else {
+            return;
+        };
+        views.flush_sync(std::time::Duration::from_millis(33), |id| new.push(id));
+        if let Some(t) = t_wait {
+            wait_us = t.elapsed().as_micros();
+        }
+        let t_present = trace.then(std::time::Instant::now);
+        present(views, shown, &new);
+        if let Some(t) = t_present {
+            present_us = t.elapsed().as_micros();
         }
         views.take_events()
     };
+    dispatch_events(surface, events);
+    let (still_wants_frame, pending_labels, new_labels, views_len) = {
+        let gpu = surface.gpu.borrow();
+        let still = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
+        let need_labels = trace && (still || sync_us + wait_us + present_us >= 4000);
+        if need_labels {
+            let pending = gpu
+                .views
+                .as_ref()
+                .map(|v| {
+                    v.pending_view_ids()
+                        .into_iter()
+                        .map(|id| view_label(&gpu.shown, id))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let news = new
+                .iter()
+                .map(|&id| view_label(&gpu.shown, id))
+                .collect::<Vec<_>>();
+            (still, pending, news, gpu.shown.len())
+        } else {
+            (still, Vec::new(), Vec::new(), gpu.shown.len())
+        }
+    };
+    if still_wants_frame {
+        log::warn!(
+            target: "nsh::perf",
+            "gpu_view_flush_sync_miss new_count={} views={} sync_us={} wait_us={} present_us={} new={:?} pending={:?}",
+            new.len(),
+            views_len,
+            sync_us,
+            wait_us,
+            present_us,
+            new_labels,
+            pending_labels
+        );
+        start(surface);
+    } else if trace && sync_us + wait_us + present_us >= 4000 {
+        log::info!(
+            target: "nsh::perf",
+            "gpu_view_flush_sync_slow total_us={} sync_us={} wait_us={} present_us={} new={:?}",
+            sync_us + wait_us + present_us,
+            sync_us,
+            wait_us,
+            present_us,
+            new_labels
+        );
+    }
+}
+
+fn present(views: &GpuViews, shown: &[NshView], new: &[NodeId]) {
+    for id in new {
+        let Some(view) = shown.iter().find(|v| v.id() == *id) else {
+            continue;
+        };
+        let state = view.state();
+        let Some(layer) = state.gpu.as_ref().map(|g| &g.layer) else {
+            continue;
+        };
+        if views
+            .with_surface(*id, |s| crate::shader::show_surface(layer, s))
+            .is_none()
+        {
+            // No surface (no Metal device): the frame read back.
+            views.with_frame(*id, |f| crate::shader::show_pixels(layer, f));
+        }
+    }
+}
+
+fn dispatch_events(surface: &Rc<Surface>, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
     for (id, name, data) in events {
         surface.event(
             id,
@@ -270,10 +420,10 @@ fn frame(surface: &Rc<Surface>) -> bool {
             EventPayload::Native { name, data },
         );
     }
-    surface
-        .gpu
-        .borrow()
-        .views
-        .as_ref()
-        .is_some_and(GpuViews::wants_frame)
+}
+
+// MagicTutor fork: 供 MacNative::canvas_paths 查询 gpu_view() 的测试路径几何；退场条件：上游支持后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn inspect_paths(surface: &Surface, id: NodeId) -> Option<JsonValue> {
+    surface.gpu.borrow().views.as_ref()?.inspect_paths(id)
 }

@@ -25,6 +25,26 @@ use crate::surface::Surface;
 
 type Images = FxHashMap<Arc<str>, Option<crate::image::CanvasBitmap>>;
 
+// MagicTutor fork: 同步离屏将 Drawing 渲染为 PNG 字节流，供阅读器导出与无头视觉比对验证；退场条件：上游公开同步离屏 Canvas 渲染接口后可移除。
+/// Synchronously renders `drawing` into a `width` × `height` PNG at `scale`
+/// pixels per point (for headless visual parity verification).
+pub fn render_drawing_png(
+    drawing: Arc<Drawing>,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<Vec<u8>, String> {
+    let job = Job {
+        drawing,
+        images: Images::default(),
+        width,
+        height,
+        scale,
+        format: ImageFormat::Png,
+    };
+    job.encode().map_err(|e| format!("{e:?}"))
+}
+
 /// Renders `drawing` into a `width` × `height` pixel image at `scale`
 /// pixels per point and answers request `id`.
 pub(crate) fn render(

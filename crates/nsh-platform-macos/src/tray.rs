@@ -351,6 +351,33 @@ fn bounds(status: &NSStatusItem, mtm: MainThreadMarker) -> Option<Bounds<Points>
     ))
 }
 
+// MagicTutor fork: 供原生端到端回放查询托盘图标位置并触发主点击；退场条件：上游测试代理原生支持托盘观察与点击后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+fn status_item_for(surface: &Surface) -> Option<Retained<NSStatusItem>> {
+    ITEM.with(|item| {
+        item.borrow()
+            .as_ref()
+            .filter(|item| item.owner == surface.key())
+            .map(|item| item.status.clone())
+    })
+}
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn test_bounds(surface: &Surface) -> Option<Bounds<Points>> {
+    let item = status_item_for(surface)?;
+    bounds(&item, surface.mtm)
+}
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn test_press(surface: &Surface) -> Result<(), String> {
+    let button = status_item_for(surface)
+        .and_then(|item| item.button(surface.mtm))
+        .ok_or("the app has no tray button")?;
+    // SAFETY: a primary button activation with no sender, on the main thread.
+    unsafe { button.performClick(None) };
+    Ok(())
+}
+
 /// A secondary click, with an `onClick`: the item shows its menu for as long
 /// as the click's tracking lasts, as AppKit highlights the item and places
 /// the menu only for a menu of its own.

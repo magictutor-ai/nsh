@@ -61,8 +61,8 @@ use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, ImageSource, NodeId, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuAnchor, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarOptions, TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
     },
     geometry::{DevicePixels, Edges, Points, size},
 };
@@ -970,6 +970,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_)
         | DesktopCommand::SetAttributes(_)
         | DesktopCommand::Request(_) => crate::window::command(surface, ROOT_ID, None, command),
+        // MagicTutor fork: 允许业务层主动声明窗口处于实时缩放态以同步抑制重排抖动；退场条件：上游提供 DesktopCommand::SetLiveResize 后可移除。
+        DesktopCommand::SetLiveResize(on) => surface.live_resize(*on),
         // As the Quit item: the standalone runner stops and returns, also
         // with its window kept hidden; an embedding app keeps its own
         // lifecycle.
@@ -1008,7 +1010,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(role) => perform(*role),
         // The menu bar is the system's.
         DesktopCommand::SetMenuBar(_) => {}
-        DesktopCommand::PopupMenu { items, at } => {
+        // MagicTutor fork: 支持 MenuAnchor 将下拉菜单锚定在按钮正下方/上方；退场条件：上游 PopupMenu 原生支持 anchor 后可移除。
+        DesktopCommand::PopupMenu { items, at, anchor } => {
             // The menu tracks the mouse in a loop of its own: not while the
             // batch is applied. From the run loop, not the main queue: a
             // main-queue block would hold the queue while the menu tracks,
@@ -1016,6 +1019,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             let key = surface.key();
             let items = items.clone();
             let at = at.map(|p| (p.x.0, p.y.0));
+            let anchor = *anchor;
             let chrome = &surface.chrome;
             let asked = chrome.popups_asked.get() + 1;
             chrome.popups_asked.set(asked);
@@ -1023,7 +1027,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                 if let Some(surface) = Surface::with_key(key)
                     && surface.chrome.popups_closed.get() < asked
                 {
-                    popup(&surface, &items, at);
+                    popup(&surface, &items, at, anchor);
                 }
             });
             // SAFETY: the common modes' name is a constant of Foundation's.
@@ -1908,7 +1912,8 @@ fn restore_menu(app: &NSApplication) {
     }
 }
 
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用上下文菜单句柄供端到端回放选择；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 thread_local! {
     /// The context menu tracking now, for the test agent to choose from
     /// ([`choose_open_menu`]).
@@ -1918,7 +1923,7 @@ thread_local! {
 
 /// Records `menu` as the context menu tracking now (`None` once it
 /// closed), for the test agent ([`choose_open_menu`]).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn set_open_menu(menu: Option<Retained<NSMenu>>) {
     OPEN_MENU.with(|open| *open.borrow_mut() = menu);
 }
@@ -1926,7 +1931,7 @@ pub(crate) fn set_open_menu(menu: Option<Retained<NSMenu>>) {
 /// Chooses the item of the open context menu at the end of `path` (the
 /// labels of the submenus on the way, then its own), as a click on it
 /// does, and closes the menu (`nsh test --target macos`).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn choose_open_menu(path: &[String]) -> Result<(), String> {
     let root = OPEN_MENU
         .with(|open| open.borrow().clone())
@@ -1951,7 +1956,7 @@ pub(crate) fn choose_open_menu(path: &[String]) -> Result<(), String> {
 }
 
 /// Closes the open context menu with nothing chosen.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn close_open_menu() -> Result<(), String> {
     let root = OPEN_MENU
         .with(|open| open.borrow().clone())
@@ -1960,37 +1965,89 @@ pub(crate) fn close_open_menu() -> Result<(), String> {
     Ok(())
 }
 
+// MagicTutor fork: 根据锚点按钮屏幕矩形与可见屏边界计算下拉菜单弹出坐标（空间不足自动向上翻转）；退场条件：上游原生支持锚定下拉菜单定位后可移除。
+/// Resolves a dropdown against the mounted button and the visible screen that
+/// contains its window. AppKit still owns the menu's tracking and final fit.
+fn anchored_menu_location(
+    surface: &Surface,
+    menu: &NSMenu,
+    anchor: MenuAnchor,
+) -> Option<(Retained<NSView>, NSPoint)> {
+    let view = surface.mounter.borrow().views.get(&anchor.node)?.clone();
+    if !view.can_target() || view.ns().isHiddenOrHasHiddenAncestor() {
+        return None;
+    }
+    let window = view.ns().window()?;
+    let root = crate::input::root_in(surface, &window);
+    let frame = window.convertRectToScreen(view.ns().convertRect_toView(view.ns().bounds(), None));
+    let size = menu.size();
+    let gap = f64::from(anchor.gap.0);
+    let mut x = if anchor.rtl {
+        frame.origin.x + frame.size.width - size.width
+    } else {
+        frame.origin.x
+    };
+    // Screen coordinates go up. The point passed to AppKit is the menu's
+    // top edge, whether the menu opens below the button or above it.
+    let mut top = frame.origin.y - gap;
+    if let Some(screen) = window.screen() {
+        let area = screen.visibleFrame();
+        let max_x = area.origin.x + area.size.width;
+        let max_y = area.origin.y + area.size.height;
+        x = x.clamp(area.origin.x, (max_x - size.width).max(area.origin.x));
+        let above_start = frame.origin.y + frame.size.height + gap;
+        let below = top - area.origin.y;
+        let above = max_y - above_start;
+        if size.height > below && above > below {
+            top = above_start + size.height;
+        }
+    }
+    let in_window = window.convertPointFromScreen(NSPoint::new(x, top));
+    let location = root.ns().convertPoint_fromView(in_window, None);
+    Some((root.ns().retain(), location))
+}
+
 /// Shows a context menu at `at` (root coordinates) or at the mouse, in
 /// the window the last pointer event was in (the main one, or a window of
 /// the app's own, whose content `at` is in then).
-fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>) {
-    let root = crate::input::event_root(surface);
-    let root = root.ns();
+fn popup(
+    surface: &Rc<Surface>,
+    items: &Arc<[MenuItem]>,
+    at: Option<(f32, f32)>,
+    anchor: Option<MenuAnchor>,
+) {
     // Kept while the menu is open: an icon that arrives then shows at once.
     let mut loads = Vec::new();
     let menu = menu(surface, "", items, &mut loads);
-    // The root view is flipped: y goes down, as the app's. Without a
-    // place, where the root's pointer events put the mouse: the hardware
-    // cursor's place only when they put it nowhere, as synthesized input
-    // (the test agent's) leaves the cursor where it is, on another display
-    // when the window is on a secondary one.
-    let location = match at.or_else(|| crate::input::pointer_location(surface)) {
-        Some((x, y)) => NSPoint::new(x as f64, y as f64),
-        None => {
-            let Some(window) = root.window() else { return };
-            let in_window = window.convertPointFromScreen(NSEvent::mouseLocation());
-            root.convertPoint_fromView(in_window, None)
-        }
+    let placement = if let Some(anchor) = anchor {
+        anchored_menu_location(surface, &menu, anchor)
+    } else {
+        let root = crate::input::event_root(surface);
+        // The root view is flipped: y goes down, as the app's. Without a
+        // place, where the root's pointer events put the mouse: the hardware
+        // cursor's place only when they put it nowhere, as synthesized input
+        // (the test agent's) leaves the cursor where it is, on another display
+        // when the window is on a secondary one.
+        at.or_else(|| crate::input::pointer_location(surface))
+            .map(|(x, y)| NSPoint::new(f64::from(x), f64::from(y)))
+            .or_else(|| {
+                let window = root.ns().window()?;
+                let in_window = window.convertPointFromScreen(NSEvent::mouseLocation());
+                Some(root.ns().convertPoint_fromView(in_window, None))
+            })
+            .map(|location| (root.ns().retain(), location))
     };
-    #[cfg(feature = "dev")]
-    OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
-    let before = surface.chrome.open_popup.replace(Some(menu.clone()));
-    // Returns once the menu closed (the chosen item's action sent).
-    menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(root));
-    surface.chrome.open_popup.replace(before);
+    if let Some((root, location)) = placement {
+        #[cfg(any(feature = "dev", feature = "native-test"))]
+        OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
+        let before = surface.chrome.open_popup.replace(Some(menu.clone()));
+        // Returns once the menu closed (the chosen item's action sent).
+        menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(&root));
+        surface.chrome.open_popup.replace(before);
+        #[cfg(any(feature = "dev", feature = "native-test"))]
+        OPEN_MENU.with(|open| open.borrow_mut().take());
+    }
     drop(loads);
-    #[cfg(feature = "dev")]
-    OPEN_MENU.with(|open| open.borrow_mut().take());
     // A menu opened during a press (`onPressDown`, a long press) took its
     // release: the press ends here, or the view would stay pressed.
     crate::input::cancel_pointer(surface);

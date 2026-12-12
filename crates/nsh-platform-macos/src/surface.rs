@@ -68,7 +68,7 @@ enum Message {
     /// A batch, when the engine handed it over (while a performance
     /// monitor measures), and the pictures of its texts the engine thread
     /// painted ([`crate::text::prerender`]).
-    Batch(MountBatch, Option<Instant>, crate::text::Rasters),
+    Batch(MountBatch, BatchTiming, crate::text::Rasters),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -83,6 +83,17 @@ enum Message {
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
 }
+
+// MagicTutor fork: 携带批次提交时间戳与可视化探针版本号，用于端到端渲染延迟与慢挂载归属测量；退场条件：上游提供等价的提交批次探针后可移除。
+struct BatchTiming {
+    sent: Option<Instant>,
+    version: Option<u32>,
+}
+
+static NEXT_PRESENTATION_VERSION: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+static NEXT_TEXT_PRESENTATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static NEXT_PRESENTATION_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A batch with `rasters` is about to wait behind `queued`: the batches
 /// waiting right before it (back to the first message that is not a batch,
@@ -144,6 +155,8 @@ struct Sink {
     pending: Arc<AtomicBool>,
     /// A performance monitor measures: batches carry when they were sent.
     perf: Arc<AtomicBool>,
+    // MagicTutor fork: 是否开启主窗口提交批次可视化探针；退场条件：上游内置提交批次探针后可移除。
+    presentation_probe: bool,
     /// The directory `import()` chunks load from ([`AppOptions::chunks`]).
     chunks: Option<PathBuf>,
     /// The backing scale of the surface's window (`f64` bits), which its
@@ -169,6 +182,11 @@ impl Sink {
 }
 
 impl MountSink for Sink {
+    // MagicTutor fork: 请求引擎下发 MountItem::TreeOrder，供 macOS 无障碍表格按逻辑顺序排序行列；退场条件：上游 macOS 后端默认启用 needs_tree_order 后可移除。
+    fn needs_tree_order(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
@@ -181,7 +199,22 @@ impl MountSink for Sink {
             crate::text::prerender(&batch, scale, &mut state)
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        // MagicTutor fork: 为开启可视化探针的批次分配递增版本号并记录 commit 时刻；退场条件：上游提供原生批次探针后可移除。
+        let version = self.presentation_probe.then(|| {
+            let version = NEXT_PRESENTATION_VERSION.fetch_add(1, Ordering::Relaxed);
+            log::info!(
+                target: "nsh::perf",
+                "presentation_batch phase=commit version={} host_ticks={}",
+                version,
+                crate::presentation::ticks()
+            );
+            version
+        });
+        self.send(Message::Batch(
+            batch,
+            BatchTiming { sent, version },
+            rasters,
+        ));
     }
 
     fn report_error(&self, message: &str) {
@@ -259,6 +292,11 @@ pub(crate) struct Surface {
     pub(crate) mtm: MainThreadMarker,
     /// The root view (node [`ROOT_ID`]): the surface's view.
     pub(crate) root: NshView,
+    // MagicTutor fork: 主窗口批次与文本可视化探针状态；退场条件：上游提供原生批次探针后可移除。
+    pub(crate) presentation_probe: Cell<bool>,
+    presentation_marker: RefCell<Option<crate::presentation::BatchMarker>>,
+    presentation_text: RefCell<Option<crate::presentation::BatchMarker>>,
+    presented_text: RefCell<Option<NshView>>,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
     /// The mounter's view table while it applies a scroll item
@@ -281,6 +319,9 @@ pub(crate) struct Surface {
     pub(crate) input: crate::input::Input,
     /// The text selection ([`crate::text::Selected`]).
     pub(crate) selection: crate::text::Selected,
+    // MagicTutor fork: 后台原生回放专用私有剪贴板，避免污染系统全局剪贴板；退场条件：上游测试代理内置私有剪贴板后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub(crate) test_clipboard: RefCell<Option<crate::system::TestClipboard>>,
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
     rx: RefCell<Option<Receiver<Message>>>,
@@ -329,11 +370,11 @@ pub(crate) struct Surface {
     cosmetic_frames: Cell<usize>,
     /// The model of the app the agent's steps see: a test session's (`nsh
     /// test --target`), or a development session's (`nsh test --attach`).
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
     /// Whether a test drives the app (`nsh test --target`), not only an
     /// attached session's steps ([`Surface::testing`]).
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     testing: Cell<bool>,
     /// The display link, once something wanted frames, and the root it
     /// was made from (it is made again from another window's:
@@ -397,6 +438,8 @@ pub(crate) struct Surface {
     /// ([`crate::AppOptions::transparent`]). Standalone windows instead
     /// track their live transparency in `main_window`.
     pub(crate) transparent: Cell<bool>,
+    // MagicTutor fork: 标记 WindowBackground 非 Opaque，抑制 follow_background 绘制兜底背景；退场条件：上游统一窗口背景透明标志后可移除。
+    pub(crate) transparent_background: Cell<bool>,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
@@ -463,6 +506,10 @@ impl Surface {
             key,
             mtm,
             root: root.clone(),
+            presentation_probe: Cell::new(false),
+            presentation_marker: RefCell::new(None),
+            presentation_text: RefCell::new(None),
+            presented_text: RefCell::new(None),
             mounter: RefCell::new(Mounter::new(root.clone())),
             lent_views: RefCell::new(None),
             #[cfg(feature = "dev")]
@@ -472,6 +519,8 @@ impl Surface {
             windows: RefCell::default(),
             input: Default::default(),
             selection: Default::default(),
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            test_clipboard: RefCell::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
             rx: RefCell::new(None),
@@ -489,9 +538,9 @@ impl Surface {
             background_frames: Cell::new(0),
             ticking: Cell::new(0),
             cosmetic_frames: Cell::new(0),
-            #[cfg(feature = "dev")]
+            #[cfg(any(feature = "dev", feature = "native-test"))]
             test_model: RefCell::default(),
-            #[cfg(feature = "dev")]
+            #[cfg(any(feature = "dev", feature = "native-test"))]
             testing: Cell::new(false),
             link: RefCell::new(None),
             link_rate: Cell::new(None),
@@ -513,6 +562,7 @@ impl Surface {
             standalone: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
+            transparent_background: Cell::new(false),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
             asset_base: RefCell::new(None),
@@ -575,7 +625,7 @@ impl Surface {
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
-        #[cfg(feature = "dev")]
+        #[cfg(any(feature = "dev", feature = "native-test"))]
         if let Some(model) = &*self.test_model.borrow() {
             model.set_up_engine(&mut config);
         }
@@ -586,6 +636,7 @@ impl Surface {
             tx,
             pending: pending.clone(),
             perf: self.perf_on.clone(),
+            presentation_probe: self.presentation_probe.get(),
             chunks: self.chunks.borrow().clone(),
             raster_scale: self.raster_scale.clone(),
             raster_state: Mutex::default(),
@@ -621,7 +672,7 @@ impl Surface {
                 crate::image::set_disk_cache(self, engine.image_cache());
                 *self.media_files.borrow_mut() = engine.media_files();
                 // The test moves its clock through the engine.
-                #[cfg(feature = "dev")]
+                #[cfg(any(feature = "dev", feature = "native-test"))]
                 if let Some(model) = &*self.test_model.borrow() {
                     model.engine_started(engine.control());
                 }
@@ -685,7 +736,41 @@ impl Surface {
 
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
-        self.control(|c| c.dispatch_event(id, kind, payload));
+        self.control(|c| {
+            // MagicTutor fork: 开启 presentation_probe 时为输入/按键/粘贴/IME 事件注入 InputTrace 序号，以便关联端到端上屏延迟；退场条件：上游内置输入延迟追踪后可移除。
+            let family = self
+                .presentation_probe
+                .get()
+                .then(|| match kind {
+                    EventKind::ChangeText => Some("text_change"),
+                    EventKind::KeyCommand | EventKind::KeyPress => Some("key"),
+                    EventKind::Paste => Some("paste"),
+                    EventKind::CompositionChange => {
+                        let marked = matches!(&payload, EventPayload::Map(fields)
+                            if fields.iter().any(|(key, value)| *key == "composing"
+                                && matches!(value, nsh_core::PayloadValue::Bool(true))));
+                        Some(if marked { "ime_preedit" } else { "ime_end" })
+                    }
+                    _ => None,
+                })
+                .flatten();
+            if let Some(family) = family {
+                let sequence = NEXT_PRESENTATION_INPUT.fetch_add(1, Ordering::Relaxed);
+                let stamp = nsh_core::input_trace::InputTrace::new(
+                    sequence,
+                    family,
+                    crate::presentation::ticks,
+                );
+                log::info!(
+                    target: "nsh::perf",
+                    "presentation_input family={family} sequence={sequence} host_ticks={}",
+                    crate::presentation::ticks()
+                );
+                c.dispatch_traced_event(stamp, id, kind, payload);
+            } else {
+                c.dispatch_event(id, kind, payload);
+            }
+        });
     }
 
     /// Shows fatal app errors with `f` (development hosts).
@@ -875,6 +960,12 @@ impl Surface {
             return;
         };
         let mut applied = false;
+        let trace_drain = log::log_enabled!(target: "nsh::perf", log::Level::Info);
+        let t_drain = trace_drain.then(Instant::now);
+        let mut handle_us: u128 = 0;
+        let mut revisit_us: u128 = 0;
+        let mut flush_sync_us: u128 = 0;
+        let mut t_before_commit: Option<Instant> = None;
         quiet(|| {
             // Taken one at a time, never collected first: applying one may
             // wait for a layout in a nested pass that reads what follows
@@ -882,6 +973,7 @@ impl Surface {
             // #4389), and what this pass would then apply after it is older
             // than what it already applied. What came by the start is all
             // this pass takes, so a busy engine cannot hold it.
+            let t_handle = trace_drain.then(Instant::now);
             for _ in 0..rx.len() {
                 let Ok(message) = rx.try_recv() else {
                     break;
@@ -904,11 +996,42 @@ impl Surface {
                 }
                 applied |= self.handle(message, monitor.as_deref());
             }
+            if let Some(t) = t_handle {
+                handle_us = t.elapsed().as_micros();
+            }
             if applied {
                 self.write_animations();
+                let t_revisit = trace_drain.then(Instant::now);
                 self.revisit();
+                if let Some(t) = t_revisit {
+                    revisit_us = t.elapsed().as_micros();
+                }
+                let t_flush = trace_drain.then(Instant::now);
+                crate::gpu_view::flush_sync(self);
+                if let Some(t) = t_flush {
+                    flush_sync_us = t.elapsed().as_micros();
+                }
+                if trace_drain {
+                    t_before_commit = Some(Instant::now());
+                }
             }
         });
+        if applied && let Some(t0) = t_drain {
+            let total_us = t0.elapsed().as_micros();
+            if total_us >= 8000 {
+                let commit_us = t_before_commit.map_or(0, |t| t.elapsed().as_micros());
+                // MagicTutor fork: 仅在 drain 超过 8ms 时拆分 handle/revisit/flush_sync/commit 耗时，定位主线程卡顿归属；退场条件：性能根因收口后可移除。
+                log::info!(
+                    target: "nsh::perf",
+                    "surface_drain_slow total_us={} handle_us={} revisit_us={} flush_sync_us={} commit_us={}",
+                    total_us,
+                    handle_us,
+                    revisit_us,
+                    flush_sync_us,
+                    commit_us
+                );
+            }
+        }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.
             let cost = start.elapsed();
@@ -927,17 +1050,34 @@ impl Surface {
     /// batch (applied).
     fn handle(self: &Rc<Self>, message: Message, monitor: Option<&PerfMonitor>) -> bool {
         match message {
-            Message::Batch(batch, sent, rasters) => {
-                if let (Some(monitor), Some(sent)) = (monitor, sent) {
+            Message::Batch(batch, timing, rasters) => {
+                if let (Some(monitor), Some(sent)) = (monitor, timing.sent) {
                     monitor.record_latency(sent.elapsed());
                 }
                 self.mounter.borrow_mut().rasters = rasters;
-                self.apply(&batch);
+                self.apply(&batch, timing.version);
+                // MagicTutor fork: 在挂载事务内更新主窗口可视化批次标记并校验文本探针可见性；退场条件：上游提供原生批次探针后可移除。
+                if let Some(version) = timing.version
+                    && let Some(host) = self.root.ns().layer()
+                    && self
+                        .presentation_marker
+                        .borrow_mut()
+                        .get_or_insert_with(crate::presentation::BatchMarker::new)
+                        .show(&host, version)
+                {
+                    log::info!(
+                        target: "nsh::perf",
+                        "presentation_batch phase=mounted version={} host_ticks={}",
+                        version,
+                        crate::presentation::ticks()
+                    );
+                }
+                self.revalidate_text_paint();
                 return true;
             }
             Message::Error(message) => {
                 log::error!("{message}");
-                #[cfg(feature = "dev")]
+                #[cfg(any(feature = "dev", feature = "native-test"))]
                 if let Some(model) = &*self.test_model.borrow() {
                     model.error(message.to_string());
                 }
@@ -995,9 +1135,54 @@ impl Surface {
         false
     }
 
-    fn apply(self: &Rc<Self>, batch: &MountBatch) {
+    // MagicTutor fork: 记录并校验文本绘制的可视化探针状态；退场条件：上游提供文本绘制探针后可移除。
+    pub(crate) fn record_text_paint(
+        &self,
+        view: &NshView,
+        batch: u32,
+        stamp: nsh_core::input_trace::ContentStamp,
+    ) -> bool {
+        let Some(host) = self.root.ns().layer() else {
+            return false;
+        };
+        let paint = NEXT_TEXT_PRESENTATION.fetch_add(1, Ordering::Relaxed);
+        if !self
+            .presentation_text
+            .borrow_mut()
+            .get_or_insert_with(crate::presentation::BatchMarker::new)
+            .show_text(&host, paint)
+        {
+            return false;
+        }
+        *self.presented_text.borrow_mut() = Some(view.clone());
+        log::info!(
+            target: "nsh::perf",
+            "presentation_text paint={} version={} sequence={} revision={} host_ticks={}",
+            paint,
+            batch,
+            stamp.sequence,
+            stamp.revision,
+            crate::presentation::ticks()
+        );
+        true
+    }
+
+    fn revalidate_text_paint(&self) {
+        let mut owner = self.presented_text.borrow_mut();
+        if owner
+            .as_ref()
+            .is_some_and(|view| !view.presentation_text_visible())
+        {
+            owner.take();
+            if let Some(marker) = self.presentation_text.borrow_mut().as_mut() {
+                marker.hide();
+            }
+        }
+    }
+
+    fn apply(self: &Rc<Self>, batch: &MountBatch, presentation_version: Option<u32>) {
         self.applying.set(true);
-        self.apply_batch(batch);
+        self.apply_batch(batch, presentation_version);
         self.applying.set(false);
         // Messages that arrived during a nested run loop: on the main
         // queue's next turn, after the rest of what applied this batch.
@@ -1011,7 +1196,9 @@ impl Surface {
         }
     }
 
-    fn apply_batch(self: &Rc<Self>, batch: &MountBatch) {
+    fn apply_batch(self: &Rc<Self>, batch: &MountBatch, presentation_version: Option<u32>) {
+        // MagicTutor fork: 性能监控开启时测量单次批次挂载耗时，超过 8ms 输出慢挂载视图归属摘要；退场条件：上游内置慢挂载批次归属日志后可移除。
+        let measured = self.perf_on.load(Ordering::Relaxed).then(Instant::now);
         // A batch may change what a running frame callback has left (a
         // transition retargeted, a scroll view told to scroll) without
         // adding one: their deadlines are of before it, so each runs again
@@ -1028,16 +1215,26 @@ impl Surface {
                 item,
                 MountItem::Animation(_) | MountItem::AnimationBindings { .. }
             ) {
-                self.mounter.borrow_mut().apply(self, item);
+                self.mounter
+                    .borrow_mut()
+                    .apply(self, item, presentation_version);
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        if let Some(start) = measured {
+            let elapsed = start.elapsed();
+            if elapsed >= std::time::Duration::from_millis(8) {
+                self.mounter
+                    .borrow()
+                    .trace_slow_batch(batch, presentation_version.unwrap_or(0));
+            }
+        }
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
         // Before a window shows: AppKit may resize it as it does, and the
         // batches of its new layout apply then ([`Surface::await_layout`]).
-        #[cfg(feature = "dev")]
+        #[cfg(any(feature = "dev", feature = "native-test"))]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
         }
@@ -1146,7 +1343,7 @@ impl Surface {
     /// glides, zooms; not a scroll indicator's fade, after which nothing
     /// changes) or a view's transitions (not its keyframes repeating
     /// forever); or batches wait for the next frame.
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     pub(crate) fn animating(&self) -> bool {
         self.anim.borrow().finishing()
             || self.frame_callbacks.borrow().len() > self.cosmetic_frames.get()
@@ -1159,7 +1356,7 @@ impl Surface {
     /// go to it from now on. `testing`: a test drives the app (`nsh test
     /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
     /// drive it as it runs.
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     pub(crate) fn set_test_model(
         &self,
         model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
@@ -1454,9 +1651,9 @@ impl Surface {
 
     /// Whether `nsh test --target` drives the app ([`Surface::set_test_model`]).
     pub(crate) fn testing(&self) -> bool {
-        #[cfg(feature = "dev")]
+        #[cfg(any(feature = "dev", feature = "native-test"))]
         return self.testing.get();
-        #[cfg(not(feature = "dev"))]
+        #[cfg(not(any(feature = "dev", feature = "native-test")))]
         false
     }
 
@@ -1504,9 +1701,31 @@ impl Surface {
         };
         let start = Instant::now();
         let dirty = self.wants_frames();
-        quiet(|| self.tick(now, drawn));
+        let mut flush_sync_us: u128 = 0;
+        let mut callbacks_us: u128 = 0;
+        let mut t_before_commit: Option<Instant> = None;
+        let trace_tick = log::log_enabled!(target: "nsh::perf", log::Level::Info);
+        quiet(|| {
+            let (f_us, c_us) = self.tick_measured(now, drawn, trace_tick);
+            flush_sync_us = f_us;
+            callbacks_us = c_us;
+            if trace_tick {
+                t_before_commit = Some(Instant::now());
+            }
+        });
         let ticked = Instant::now();
         let cost = ticked.duration_since(start);
+        if dirty && cost >= Duration::from_millis(8) && trace_tick {
+            let commit_us = t_before_commit.map_or(0, |t| ticked.duration_since(t).as_micros());
+            log::info!(
+                target: "nsh::perf",
+                "surface_tick_slow total_us={} flush_sync_us={} callbacks_us={} commit_us={}",
+                cost.as_micros(),
+                flush_sync_us,
+                callbacks_us,
+                commit_us
+            );
+        }
         monitor.record_work(cost, dirty);
         crate::fps::ticked(cost);
         monitor.vsync(
@@ -1518,7 +1737,11 @@ impl Surface {
     /// `drawn`: a display link frame; a deadline's keeps the real time
     /// ([`nsh_core::animation::Animator::tick_frame`]).
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
-        let applied = self.apply_queued(FRAME_BATCHES);
+        let _ = self.tick_measured(now, drawn, false);
+    }
+
+    fn tick_measured(self: &Rc<Self>, now: f64, drawn: bool, trace: bool) -> (u128, u128) {
+        let (applied, applied_geometry) = self.apply_queued(FRAME_BATCHES);
         let ticked = if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
@@ -1529,9 +1752,17 @@ impl Surface {
         } else {
             false
         };
+        let mut flush_sync_us: u128 = 0;
         if applied || ticked {
             self.write_animations();
+            let t_flush = trace.then(Instant::now);
+            // MagicTutor fork: 在 frame_callbacks（含 gpu_view::frame）之前优先同步冲刷本帧 GPU 视图，防止异步 Command::Frame 抢跑清零 due；退场条件：上游内置同步帧锁后可移除。
+            crate::gpu_view::flush_sync(self);
+            if let Some(t) = t_flush {
+                flush_sync_us = t.elapsed().as_micros();
+            }
         }
+        let t_cb = trace.then(Instant::now);
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
         self.ticking.set(callbacks.len());
         // The callbacks kept say again which rate they need.
@@ -1550,40 +1781,56 @@ impl Surface {
             kept.append(&mut added);
             *added = kept;
         }
+        let callbacks_us = t_cb.map_or(0, |t| t.elapsed().as_micros());
         if self.js_frame.replace(false) {
             self.control(|c| c.frame());
         }
-        // A batch changes more than moves count (clips, deletions); else
-        // only a move can show a view put off. A transform counts only
-        // when its subtree has deferred drawing or placement, so an
-        // endless animation elsewhere does not force a pass every frame.
-        if applied || self.needs_revisit() {
+        // MagicTutor fork: 纯 MountItem::Canvas 绘制批次不会改变任何节点几何/可见性/输入框位置，跳过 revisit() 与 text_input::sync() 以降低手写墨迹高频重绘时的主线程开销；退场条件：上游区分纯绘制批次跳过几何重扫后可移除。
+        let moved = self.needs_revisit();
+        if applied_geometry || moved {
             self.revisit();
+            self.revalidate_text_paint();
         }
-        // A pad hosted above its input's transforms takes the place those
-        // transforms show, so it follows them this frame.
-        crate::text_input::sync(self);
+        if applied_geometry || ticked || moved || crate::text_input::has_forgotten() {
+            crate::text_input::sync(self);
+        }
+        (flush_sync_us, callbacks_us)
     }
 
     /// Applies the batches that waited for this frame, in order, until
     /// `budget` is spent (at least one): the rest wait for the next frame,
     /// so one frame's main-thread work stays bounded when the engine sent
     /// several. A batch is the state of one commit and is applied whole.
-    /// Whether any was.
-    fn apply_queued(self: &Rc<Self>, budget: std::time::Duration) -> bool {
+    /// Returns `(any_applied, any_non_canvas_geometry_change)`.
+    fn apply_queued(self: &Rc<Self>, budget: std::time::Duration) -> (bool, bool) {
         if self.queued.borrow().is_empty() {
-            return false;
+            return (false, false);
         }
         let monitor = self.perf.borrow().clone();
         let start = Instant::now();
         let mut applied = false;
+        let mut applied_geometry = false;
         while !applied || start.elapsed() < budget {
             let Some(message) = self.queued.borrow_mut().pop_front() else {
                 break;
             };
-            applied |= self.handle(message, monitor.as_deref());
+            // MagicTutor fork: 识别纯 Canvas 批次，避免高频手写墨迹绘制触发全树 revisit 与 text_input::sync；退场条件：上游区分纯 Canvas 批次后可移除。
+            let is_canvas_only = matches!(
+                &message,
+                Message::Batch(batch, _, _)
+                    if !batch.items.is_empty()
+                        && batch
+                            .items
+                            .iter()
+                            .all(|item| matches!(item, MountItem::Canvas { .. }))
+            );
+            let did_apply = self.handle(message, monitor.as_deref());
+            applied |= did_apply;
+            if did_apply && !is_canvas_only {
+                applied_geometry = true;
+            }
         }
-        applied
+        (applied, applied_geometry)
     }
 
     /// `view`, already marked stale, is drawn at the next pass if it can be
@@ -1624,6 +1871,9 @@ impl Surface {
     pub(crate) fn revisit(&self) {
         // Taken before the pass: a move during it is revisited next frame.
         let moves = crate::sight::moves();
+        if moves != self.revisited.get() {
+            crate::gpu_view::mark_layout_dirty(self);
+        }
         if let Ok(mounter) = self.mounter.try_borrow() {
             mounter.place_shown();
         }

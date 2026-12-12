@@ -286,7 +286,8 @@ impl NativeState {
 
     /// Whether a hosted web view is still being made, loading its page or
     /// painting the finished page for the first time.
-    #[cfg(feature = "dev")]
+    // MagicTutor fork: native-test 模式复用宿主内容加载等待检查；退场条件：上游解耦 dev 与本地回放后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     pub(crate) fn hosted_content_loading(&self) -> bool {
         let waiting = self.waiting.borrow();
         self.hosts.borrow().iter().any(|(id, host)| match host {
@@ -1908,6 +1909,10 @@ fn report(player: &AnyObject, emitter: &Emitter, status: &Status) {
 /// Lets pages talk to the app: `window.nsh.postMessage(data)`.
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
 
+// MagicTutor fork: 挂载 WebView 打印导出 PDF 子模块；退场条件：上游 macOS WebView 原生支持 PrintToPdf 后可移除。
+#[path = "native_web_print.rs"]
+mod web_print;
+
 /// Ivars of [`WebHandler`].
 struct WebIvars {
     emitter: Emitter,
@@ -1920,6 +1925,11 @@ struct WebIvars {
     /// The core asked this view to hold downloads
     /// (`NativeProp::DeferDownloads`); an `onDownload` listener counts too.
     defer_downloads: Cell<bool>,
+    // MagicTutor fork: 捕获主文档 PDF 导航转为下载及记录打印生命周期状态；退场条件：上游 WebView 支持 PDF 导航捕获与打印导出后可移除。
+    capture_pdf_navigation: Cell<bool>,
+    print_generation: Cell<u64>,
+    can_print: Cell<bool>,
+    printing: Cell<bool>,
     navigation: Cell<Option<usize>>,
     /// Response policies that converted a navigation into a download.
     downloading: RefCell<FxHashSet<usize>>,
@@ -1991,6 +2001,10 @@ define_class!(
                     .borrow()
                     .as_ref()
                     .is_none_or(|h| h.allows(&url)));
+            // MagicTutor fork: 主帧新导航开始时使先前页面的打印能力失效；退场条件：上游 WebView 支持 PrintToPdf 生命周期管理后可移除。
+            if main && allowed {
+                self.invalidate_print();
+            }
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
                 let message = format!("navigation to {url} is not granted");
@@ -2012,6 +2026,48 @@ define_class!(
             }
             // WKNavigationActionPolicyCancel = 0, Allow = 1, Download = 2.
             decide.call((if download { 2 } else { allowed as isize },));
+        }
+
+        // MagicTutor fork: 拦截 target="_blank" / window.open() 到当前 WebView 加载，避免网页导入/资料浏览时链接点击被静默丢弃；退场条件：上游 WKUIDelegate 处理新窗口导航后可移除。
+        /// Open `target="_blank"` / `window.open()` navigations in the same web view
+        /// when allowed by the app's `webview` capability, instead of silently dropping them.
+        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            web: &AnyObject,
+            _configuration: &AnyObject,
+            action: &AnyObject,
+            _features: &AnyObject,
+        ) -> *mut AnyObject {
+            // SAFETY: WebKit's documented WKUIDelegate / WKNavigationAction API.
+            let (request, url) = unsafe {
+                let request: Retained<AnyObject> = msg_send![action, request];
+                let url: Option<Retained<NSURL>> = msg_send![&request, URL];
+                let url = url
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                (request, url)
+            };
+            let ivars = self.ivars();
+            let allowed = navigation_allowed(
+                ivars.access.as_deref(),
+                ivars.allow_origin.borrow().as_ref(),
+                ivars.file.borrow().as_deref(),
+                true,
+                &url,
+            ) && ivars
+                .allow_navigation
+                .borrow()
+                .as_ref()
+                .is_none_or(|h| h.allows(&url));
+            if allowed && !url.is_empty() {
+                // SAFETY: `web` is the owning WKWebView and `request` is a valid NSURLRequest.
+                unsafe {
+                    let _: Option<Retained<AnyObject>> = msg_send![web, loadRequest: &*request];
+                }
+            }
+            std::ptr::null_mut()
         }
 
         /// The page's `getUserMedia` gets what the app's `webview.media`
@@ -2075,7 +2131,11 @@ define_class!(
             response: &AnyObject,
             decide: &block2::Block<dyn Fn(isize)>,
         ) {
-            let download = self.wants_download() && web_download::is_download(response);
+            // MagicTutor fork: 允许按 capture_pdf_navigation 将主帧 PDF 响应转为下载流供阅读器导入；退场条件：上游支持 PDF 响应拦截后可移除。
+            let capture_pdf = self.ivars().capture_pdf_navigation.get()
+                && web_print::is_main_frame_pdf(response);
+            let download =
+                self.wants_download() && (capture_pdf || web_download::is_download(response));
             if download && let Some(navigation) = self.ivars().navigation.get() {
                 self.ivars().downloading.borrow_mut().insert(navigation);
             }
@@ -2102,6 +2162,8 @@ define_class!(
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
+            // MagicTutor fork: 新导航开始时使上一页打印状态失效；退场条件：上游 WebView 支持 PrintToPdf 后可移除。
+            self.invalidate_print();
             self.ivars().evaluations.navigated();
             self.ivars().loading.set(true);
             self.ivars().navigation.set(navigation.map(download_key));
@@ -2113,6 +2175,8 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
+            // MagicTutor fork: WebKit 内容进程异常退出时使打印状态失效；退场条件：上游 WebView 支持 PrintToPdf 后可移除。
+            self.invalidate_print();
             self.ivars().evaluations.process_terminated();
             self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
@@ -2136,6 +2200,11 @@ define_class!(
             if let Some(navigation) = navigation {
                 self.ivars().downloading.borrow_mut().remove(&download_key(navigation));
             }
+            // MagicTutor fork: 主帧导航完成后允许执行 PrintToPdf；退场条件：上游 WebView 支持 PrintToPdf 后可移除。
+            self.ivars().can_print.set(
+                navigation
+                    .is_some_and(|item| self.ivars().navigation.get() == Some(download_key(item))),
+            );
             self.emit(EventKind::Load, || navigation_state(web, false));
             self.emit(EventKind::NavigationStateChange, || {
                 navigation_state(web, false)
@@ -2173,6 +2242,10 @@ impl WebHandler {
             access,
             download,
             defer_downloads: Cell::default(),
+            capture_pdf_navigation: Cell::default(),
+            print_generation: Cell::default(),
+            can_print: Cell::default(),
+            printing: Cell::default(),
             navigation: Cell::default(),
             downloading: RefCell::default(),
             file: RefCell::new(None),
@@ -2202,6 +2275,15 @@ impl WebHandler {
     /// The core asked (or stopped asking) this view to hold downloads.
     fn set_defer_downloads(&self, defer: bool) {
         self.ivars().defer_downloads.set(defer);
+    }
+
+    // MagicTutor fork: 导航切换或内容进程重启时递增打印代际并关闭打印标志；退场条件：上游 WebView 支持 PrintToPdf 后可移除。
+    fn invalidate_print(&self) {
+        let ivars = self.ivars();
+        ivars.can_print.set(false);
+        ivars
+            .print_generation
+            .set(ivars.print_generation.get().wrapping_add(1));
     }
 
     /// The web view's `allowOrigin`: its next navigations are checked with it.
@@ -2482,7 +2564,7 @@ impl WebHost {
     }
 
     /// Whether this view's page is still being made, loaded or first painted.
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     fn busy(&self) -> bool {
         self.hold_load || self.load_pending || self.loading.get()
     }
@@ -2602,11 +2684,6 @@ impl WebHost {
                 ];
                 let _: () = msg_send![&web, setNavigationDelegate: &**handler];
                 let _: () = msg_send![&web, setUIDelegate: &**handler];
-                // Transparent by default (WebKit paints white otherwise): a
-                // page without a background shows the view behind it, the
-                // way `backgroundColor` on the node expects.
-                let no: Retained<AnyObject> = msg_send![class(c"NSNumber")?, numberWithBool: false];
-                let _: () = msg_send![&web, setValue: &*no, forKey: &*NSString::from_str("drawsBackground")];
                 crate::surface::quiet(|| fill(&view, as_view(&web)));
                 Some(web)
             }
@@ -2628,6 +2705,11 @@ impl WebHost {
     fn set(&mut self, p: &WebProps) {
         self.scrolls = p.scrollable;
         self.handler.set_defer_downloads(p.defer_downloads);
+        // MagicTutor fork: 同步 capture_pdf_navigation 开关；退场条件：上游支持 PDF 导航拦截后可移除。
+        self.handler
+            .ivars()
+            .capture_pdf_navigation
+            .set(p.capture_pdf_navigation);
         // Before the source loads: it applies to that navigation.
         self.handler.set_allow_origin(p.allow_origin.clone());
         self.handler
@@ -2649,6 +2731,15 @@ impl WebHost {
             || p.injected_js_before != old.injected_js_before;
         // SAFETY: WebKit's documented API.
         unsafe {
+            // MagicTutor fork: 按 page_background 控制 WKWebView drawsBackground，支持网页背景透明与默认白底切换；退场条件：上游 WebProps 支持 page_background 后可移除。
+            if (first && !p.page_background) || (!first && p.page_background != old.page_background)
+            {
+                let draws: Retained<AnyObject> = msg_send![
+                    class(c"NSNumber").expect("Foundation loaded"),
+                    numberWithBool: p.page_background
+                ];
+                let _: () = msg_send![web, setValue: &*draws, forKey: &*NSString::from_str("drawsBackground")];
+            }
             let config: Retained<AnyObject> = msg_send![web, configuration];
             if scripts_changed {
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
@@ -2781,12 +2872,32 @@ impl Drop for WebHost {
 fn web_request(
     surface: &Rc<Surface>,
     node: NodeId,
-    _web: &AnyObject,
+    web: &AnyObject,
     handler: &WebHandler,
     request: &WebViewRequest,
 ) {
     let download = handler.ivars().download.clone();
     match &request.operation {
+        // MagicTutor fork: 接通 WebView 打印导出 PDF 请求，支持网页资料导入为 PDF；退场条件：上游原生实现 WebViewOperation::PrintToPdf 后可移除。
+        WebViewOperation::PrintToPdf { staging, options } => {
+            let id = request.id;
+            let control = surface.event_control();
+            let result = web_print::start(web, handler, staging, *options, move |result| {
+                if let Some(control) = control {
+                    control.dispatch_event(
+                        node,
+                        EventKind::WebViewReply,
+                        nsh_core::webview::reply(
+                            id,
+                            result.map(|bytes| serde_json::json!({ "bytes": bytes })),
+                        ),
+                    );
+                }
+            });
+            if let Err(error) = result {
+                reply(surface, node, id, Err(error.into()));
+            }
+        }
         WebViewOperation::StartDownload { id, staging } => {
             match download.start(id, staging) {
                 // WebKit accepted the destination; the core publishes the

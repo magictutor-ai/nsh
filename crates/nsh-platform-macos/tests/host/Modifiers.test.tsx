@@ -1,0 +1,20 @@
+import { expect, open, test } from "nsh/test";
+test("held modifiers reach native presses and a pointer already down", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Trusted input: true");
+  await app.keyboard.down("shift");
+  await app.press("id:modifier-target");
+  await app.waitFor("Pressed modifiers: true,false,false,false");
+  await app.keyboard.down("mod");
+  await app.press("id:modifier-target");
+  await app.waitFor("Pressed modifiers: true,true,false,false");
+  await app.keyboard.up("shift");
+  await app.dragAndHold("id:modifier-target", { x: 20, y: 0 });
+  await app.waitFor("Moved modifiers: false,true,false,false");
+  await app.keyboard.up("mod");
+  await app.moveHeld({ x: 10, y: 0 });
+  await app.waitFor("Moved modifiers: false,false,false,false");
+  await app.drop();
+  await app.press("id:modifier-target");
+  expect(app.shows("Pressed modifiers: false,false,false,false")).toBe(true);
+});

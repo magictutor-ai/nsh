@@ -130,7 +130,8 @@ pub(crate) fn close(surface: &Surface) {
 }
 
 /// Whether an input's edit menu is open (the test agent).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用系统编辑菜单状态查询；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn is_open() -> bool {
     STATE.with(|s| s.open.borrow().is_some())
 }

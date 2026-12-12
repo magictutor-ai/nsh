@@ -19,15 +19,15 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, ROOT_ID,
-    keymap::{Key, Keymap, Keystroke, Modifiers},
+    EventKind, EventPayload, NodeId, PayloadValue, PointerEvents, ROOT_ID,
+    keymap::{Key, Keymap, Keystroke, Modifiers, OVERLAY_ESCAPE_BINDING},
     platform::Os,
 };
 use objc2::{ProtocolType, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputClient, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
 
-use crate::surface::Surface;
+use crate::{surface::Surface, view::NshView};
 
 /// A surface's table of bindings.
 #[derive(Default)]
@@ -55,7 +55,8 @@ pub(crate) fn clear(surface: &Surface) {
 /// application's monitors do not see because the window is handed them
 /// directly): whether a binding consumed it (then the window must not get
 /// it; a binding passing it through is reported and the window gets it).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式允许原生测试回放触发快捷键匹配；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn fires(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     pressed(surface, event)
 }
@@ -95,6 +96,18 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         None => nsh_core::keymap::KeyMatch::None,
     };
     if let Some(id) = found.fired() {
+        // MagicTutor fork: Modal 打开时按 Escape 优先关闭 Modal 内最顶层可取消子弹窗，而非误关被遮挡的底层浮层或整层 Modal；退场条件：上游 Keymap 支持按 Modal 作用域过滤 Escape 绑定后可移除。
+        if id == OVERLAY_ESCAPE_BINDING
+            && let Some(modal) = crate::navigation::presented_modal(surface)
+        {
+            // A covered overlay must not intercept Escape. A live popup
+            // in the presented modal gets the key before the modal itself.
+            let Some(id) = cancel_target(modal.ns()) else {
+                return false;
+            };
+            surface.event(id, EventKind::Cancel, EventPayload::None);
+            return true;
+        }
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
@@ -120,6 +133,31 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         return typed.consumed();
     }
     found.consumed()
+}
+
+// MagicTutor fork: 在当前 Modal 子树中从最顶层到最底层查找可响应 EventKind::Cancel 的可见节点；退场条件：上游 Keymap 支持按 Modal 作用域分发 Escape 后可移除。
+fn cancel_target(scope: &NSView) -> Option<NodeId> {
+    if scope.isHidden() {
+        return None;
+    }
+    let own = if let Some(view) = NshView::from_ns(scope) {
+        let state = view.state();
+        if state.props().pointer_events == PointerEvents::None {
+            return None;
+        }
+        state
+            .events
+            .contains(EventKind::Cancel)
+            .then_some(view.id())
+    } else {
+        None
+    };
+    let subviews: Vec<_> = scope.subviews().iter().collect();
+    subviews
+        .into_iter()
+        .rev()
+        .find_map(|view| cancel_target(&view))
+        .or(own)
 }
 
 /// The window root and the focus the bindings of a key in `window` are

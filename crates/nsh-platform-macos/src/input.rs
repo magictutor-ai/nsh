@@ -78,7 +78,7 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
     NSWindow,
 };
-use objc2_foundation::{NSDate, NSSize};
+use objc2_foundation::{NSDate, NSPoint, NSRect, NSSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -114,6 +114,8 @@ struct Transform {
     degrees: f32,
     /// Where the pointer is (root coordinates).
     at: (f32, f32),
+    // MagicTutor fork: 标记捏合/旋转手势是否因系统取消而结束，供 transform_end 调用 pinch_cancel；退场条件：上游区分捏合取消阶段后可移除。
+    cancelled: bool,
 }
 
 /// A left press on a drag region ([`window_press`]): a drag past the slop moves the
@@ -334,7 +336,20 @@ pub(crate) fn reset(surface: &Surface) {
     input.wheel.borrow_mut().take();
     input.momentum.borrow_mut().take();
     input.latch.borrow_mut().take();
+    // MagicTutor fork: 表面重置时向正在接管滚轮的节点补发 WheelPhase::Cancel，避免交互状态机卡死；退场条件：上游支持 WheelPhase 取消语义后可移除。
+    let prev_taker = input.wheel_listener.borrow().taker().cloned();
     input.wheel_listener.borrow_mut().clear();
+    if let Some(view) = prev_taker {
+        let cancel = nsh_core::WheelEvent::new(
+            point(Points(0.0), Points(0.0)),
+            point(Points(0.0), Points(0.0)),
+            nsh_core::WheelDelta::Points(point(Points(0.0), Points(0.0))),
+            nsh_core::keymap::Modifiers::default(),
+        )
+        .with_phase(nsh_core::WheelPhase::Cancel);
+        let id = view.state().id;
+        surface.event(id, EventKind::Wheel, EventPayload::Wheel(cancel));
+    }
     input.pinch_listener.borrow_mut().clear();
     input.hover_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
@@ -517,7 +532,12 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_cor
     if cursor_affected {
         surface.input.cursor_dirty.set(true);
     }
-    release_invalid_control_focus(surface, view);
+    // MagicTutor fork: TextInput 属性（如禁用态）变化时同步更新原生文本控件状态；退场条件：上游在 props_changed 自动同步 Input 禁用态后可移除。
+    if view.kind() == ViewKind::Input {
+        crate::text_input::props_changed(view);
+    } else {
+        release_invalid_control_focus(surface, view);
+    }
 }
 
 fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
@@ -652,6 +672,8 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
+        // MagicTutor fork: 支持自定义 PNG 图片光标（如画笔/荧光笔/橡皮擦工具光标）；退场条件：上游 Cursor 支持自定义图片资源后可移除。
+        Cursor::Image(image) => image_cursor(image),
         Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),
         Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
@@ -682,6 +704,38 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
         Cursor::None => invisible_cursor(),
         _ => NSCursor::arrowCursor(),
     }
+}
+
+// MagicTutor fork: 缓存按静态 CursorImage 构造的 NSCursor，避免每次移动重复解码 PNG；退场条件：上游内置图片光标缓存后可移除。
+fn image_cursor(asset: &'static nsh_core::CursorImage) -> Retained<NSCursor> {
+    thread_local! {
+        static CURSORS: RefCell<std::collections::HashMap<*const nsh_core::CursorImage, Retained<NSCursor>>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+    CURSORS.with(|cursors| {
+        cursors
+            .borrow_mut()
+            .entry(asset)
+            .or_insert_with(|| {
+                let data = objc2_foundation::NSData::with_bytes(asset.png);
+                let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+                    return NSCursor::crosshairCursor();
+                };
+                image.setSize(NSSize::new(
+                    f64::from(asset.size[0]),
+                    f64::from(asset.size[1]),
+                ));
+                NSCursor::initWithImage_hotSpot(
+                    NSCursor::alloc(),
+                    &image,
+                    objc2_foundation::NSPoint::new(
+                        f64::from(asset.hotspot[0]),
+                        f64::from(asset.hotspot[1]),
+                    ),
+                )
+            })
+            .clone()
+    })
 }
 
 /// The macOS 15 frame resize cursor of an edge or corner resize `cursor`:
@@ -793,17 +847,54 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         // the hosted view sets its own: the next one is set again
         Some(hit) if hit.native.is_some() => return surface.input.cursor.set(None),
         Some(hit) => {
-            if over_link(surface, &hit.view, x, y) {
+            // MagicTutor fork: 自定义图片光标（如画笔/高亮工具）不被文本链接指针光标抢占；退场条件：上游光标优先级支持自定义图片光标后可移除。
+            let cursor = cursor_at(&hit);
+            if !matches!(cursor, Cursor::Image(_)) && over_link(surface, &hit.view, x, y) {
                 Cursor::Pointer
             } else {
-                cursor_at(&hit)
+                cursor
             }
         }
         None => Cursor::Default,
     };
-    if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), cursor) {
+    let previous = surface.input.cursor.get();
+    // MagicTutor fork: 检测 AppKit 跨原生区域时覆写自定义图片光标的情况并自动恢复；退场条件：上游解决跨原生区域自定义光标覆写后可移除。
+    let image_replaced =
+        !always && previous == Some(cursor) && matches!(cursor, Cursor::Image(_)) && {
+            let current = NSCursor::currentCursor();
+            let expected = ns_cursor(cursor);
+            current.hotSpot() != expected.hotSpot()
+                || current.image().size() != expected.image().size()
+        };
+    if let Some(cursor) = cursor_to_set(always || image_replaced, previous, cursor) {
         ns_cursor(cursor).set();
         surface.input.cursor.set(Some(cursor));
+    }
+}
+
+// MagicTutor fork: 暴露当前已应用光标与测试日志输出，供原生端到端回放核验工具光标；退场条件：上游测试代理原生暴露当前光标状态后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn applied_cursor(surface: &Surface) -> Option<Cursor> {
+    surface.input.cursor.get()
+}
+
+#[cfg(feature = "native-test")]
+pub(crate) fn report_test_cursor(surface: &Surface) {
+    let cursor = applied_cursor(surface);
+    if matches!(cursor, Some(Cursor::Image(_))) {
+        let native = NSCursor::currentCursor();
+        let size = native.image().size();
+        let hotspot = native.hotSpot();
+        log::info!(
+            target: "nsh::test",
+            "hover cursor={cursor:?} size={}x{} hot={},{}",
+            size.width,
+            size.height,
+            hotspot.x,
+            hotspot.y
+        );
+    } else {
+        log::info!(target: "nsh::test", "hover cursor={cursor:?}");
     }
 }
 
@@ -1556,11 +1647,37 @@ pub(crate) fn is_key_control(view: &NshView) -> bool {
     is_key_stop(view) && view.state().events.contains(EventKind::Press)
 }
 
+// MagicTutor fork: 判断点击是否落在当前已聚焦的键盘控件内，避免 root 视图在 mouseDown 时抢走 firstResponder；退场条件：上游 root 视图点击不再抢夺已聚焦控件焦点后可移除。
+/// AppKit delivers NSH presses through the root. A press on the focused
+/// control must not make that delivery view the new first responder.
+pub(crate) fn presses_focused_control(root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| crate::popup::focus_window(&window).firstResponder())
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .and_then(|view| NshView::from_ns(&view))
+        .filter(is_key_control)
+    else {
+        return false;
+    };
+    let point = root
+        .ns()
+        .convertPoint_fromView(event.locationInWindow(), None);
+    pick(root, point.x as f32, point.y as f32).is_some_and(|hit| {
+        hit.native.is_none() && (hit.view == focused || hit.view.ns().isDescendantOf(focused.ns()))
+    })
+}
+
 /// `focus()` on a view that is not an input: the keyboard focus moves to
 /// it as Tab moves it there (its `becomeFirstResponder` sets `focus:` and
 /// reports `onFocus`), if it is a stop of Tab ([`is_key_stop`]).
 pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
-    if !is_key_stop(view) || has_key_focus(view) {
+    // MagicTutor fork: Toolbar 等容器调用 focus() 时向下委派到首个可聚焦子控件，使标选浮条等键盘入口生效；退场条件：上游 focus_control 恢复容器委派。
+    let Some(view) = key_stop_within(view) else {
+        return;
+    };
+    if has_key_focus(&view) {
         return;
     }
     let Some(window) = view.key_window() else {
@@ -1572,6 +1689,16 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
         crate::popup::make_first_responder(&window, None);
     }
     crate::popup::make_first_responder(&window, Some(view.ns()));
+}
+
+// MagicTutor fork: 沿子树查找首个 is_key_stop 控件；退场条件：上游 focus_control 恢复容器委派。
+fn key_stop_within(view: &NshView) -> Option<NshView> {
+    if is_key_stop(view) {
+        return Some(view.clone());
+    }
+    view.child_views()
+        .into_iter()
+        .find_map(|child| key_stop_within(&child))
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus:
@@ -1699,6 +1826,45 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
         return true;
     }
     activate(surface, view.id(), view.state().events, "accessibility");
+    true
+}
+
+// MagicTutor fork: 支持 macOS 无障碍可调节控件（如滑块/字号步进器）的 AXIncrement / AXDecrement 动作；退场条件：上游 macOS 无障碍层实现 increment/decrement 动作分发后可移除。
+/// Whether this view currently offers the native adjustable action `name`.
+pub(crate) fn takes_accessibility_step(surface: &Surface, view: &NshView, name: &str) -> bool {
+    let Some(state) = view.try_state() else {
+        return false;
+    };
+    if !state.events.contains(EventKind::AccessibilityAction)
+        || state.props().accessibility.state.disabled
+        || state.props().accessibility.hidden
+        || !state
+            .props()
+            .accessibility
+            .actions
+            .iter()
+            .any(|action| &*action.name == name)
+    {
+        return false;
+    }
+    drop(state);
+    view.seen_by_keys() && view.is_within(&crate::navigation::focus_scope(surface))
+}
+
+// MagicTutor fork: 将无障碍步进动作转发为 AccessibilityAction 事件；退场条件：上游 macOS 无障碍层实现 increment/decrement 动作分发后可移除。
+/// Forwards an adjustable action to the same listener used on other platforms.
+pub(crate) fn accessibility_step(surface: &Surface, view: &NshView, name: &str) -> bool {
+    if !takes_accessibility_step(surface, view, name) {
+        return false;
+    }
+    surface.event(
+        view.id(),
+        EventKind::AccessibilityAction,
+        EventPayload::Map(vec![(
+            "actionName",
+            nsh_core::PayloadValue::Str(name.to_owned()),
+        )]),
+    );
     true
 }
 
@@ -2255,37 +2421,68 @@ pub(crate) fn local(_surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32,
 /// transforms on the way (layer transforms, which AppKit's conversions
 /// leave out), as [`local`] undoes them. `None` when a transform's
 /// perspective puts the point at infinity.
-#[cfg(feature = "dev")]
-pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<(f32, f32)> {
+// MagicTutor fork: 保持窗口矩形投影全程使用 f64 精度（相减前不截断为 f32），避免小数平移下无障碍/CUA 命中框尺寸漂移；退场条件：上游 to_top/project/rect_in_window 统一采用 f64 后可移除。
+fn to_top_f64(views: &[NshView], p: (f64, f64), transforms: bool) -> Option<(f64, f64)> {
     let mut p = p;
-    for pair in chain(view).windows(2) {
+    for pair in views.windows(2) {
         let (child, parent) = (&pair[0], &pair[1]);
-        if transforms && let Some(m) = child.state().transform() {
+        if transforms && let Some(m) = child.try_state()?.transform() {
             p = project(&m, p)?;
         }
         let origin = child.ns().frame().origin;
         let (o, z) = container_offset(parent);
         p = (
-            (p.0 + origin.x as f32 - o.0) * z,
-            (p.1 + origin.y as f32 - o.1) * z,
+            (p.0 + origin.x - f64::from(o.0)) * f64::from(z),
+            (p.1 + origin.y - f64::from(o.1)) * f64::from(z),
         );
     }
     Some(p)
 }
 
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<(f32, f32)> {
+    let (x, y) = to_top_f64(&chain(view), (f64::from(p.0), f64::from(p.1)), transforms)?;
+    Some((x as f32, y as f32))
+}
+
+// MagicTutor fork: 结合 AppKit 窗口原点与 f64 变换投影计算节点局部矩形在窗口中的精确坐标；退场条件：上游提供 f64 精度的 rect_in_window 后可移除。
+/// A view's local rectangle in AppKit window coordinates, including layer
+/// transforms. Use AppKit's frame conversion for the window origin and
+/// apply the same corner projections as pointer hit testing.
+pub(crate) fn rect_in_window(view: &NshView, rect: NSRect) -> Option<NSRect> {
+    let plain = view.ns().convertRect_toView(rect, None);
+    let (x, y) = (rect.origin.x, rect.origin.y);
+    let (w, h) = (rect.size.width, rect.size.height);
+    let views = chain(view);
+    let base = to_top_f64(&views, (x, y), false)?;
+    let mut min = (f64::INFINITY, f64::INFINITY);
+    let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (dx, dy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+        let (x, y) = to_top_f64(&views, (x + dx, y + dy), true)?;
+        min = (min.0.min(x - base.0), min.1.min(y - base.1));
+        max = (max.0.max(x - base.0), max.1.max(y - base.1));
+    }
+    Some(NSRect::new(
+        NSPoint::new(
+            plain.origin.x + min.0,
+            plain.origin.y + plain.size.height - max.1,
+        ),
+        NSSize::new(max.0 - min.0, max.1 - min.1),
+    ))
+}
+
 /// Where row-vector transform `m` shows point `p` of a view's plane
 /// (z = 0), perspective included: what [`unproject`] inverts.
-#[cfg(feature = "dev")]
-fn project(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32)> {
+fn project(m: &nsh_core::Matrix, p: (f64, f64)) -> Option<(f64, f64)> {
     let m = &m.0;
-    let (x, y) = (p.0 as f64, p.1 as f64);
+    let (x, y) = p;
     let w = x * m[3] + y * m[7] + m[15];
     if w.abs() < 1e-12 {
         return None;
     }
     Some((
-        ((x * m[0] + y * m[4] + m[12]) / w) as f32,
-        ((x * m[1] + y * m[5] + m[13]) / w) as f32,
+        (x * m[0] + y * m[4] + m[12]) / w,
+        (x * m[1] + y * m[5] + m[13]) / w,
     ))
 }
 
@@ -3341,13 +3538,36 @@ fn transform_at(surface: &Surface, x: f32, y: f32, rotation: bool) -> Option<Tra
             scale: 1.0,
             degrees: 0.0,
             at: (x, y),
+            cancelled: false,
         })
     })
 }
 
+// MagicTutor fork: 构造包含 pagePosition 与 cancelled 字段的捏合事件载荷，统一原生滚动缩放与手势缩放生命周期；退场条件：上游 PinchStart/PinchEnd 载荷统一包含坐标与取消标记后可移除。
+fn pinch_payload(t: &Transform, scale: f32) -> EventPayload {
+    EventPayload::Map(vec![
+        ("scale", PayloadValue::Number(scale as f64)),
+        ("velocity", PayloadValue::Number(0.)),
+        (
+            "pagePosition",
+            PayloadValue::Point(point(Points(t.at.0), Points(t.at.1))),
+        ),
+        ("cancelled", PayloadValue::Bool(t.cancelled)),
+    ])
+}
+
 fn transform_begin(surface: &Rc<Surface>, t: &Transform) {
     if t.zoom {
-        return crate::scroll::pinch_begin(surface, &t.view);
+        crate::scroll::pinch_begin(surface, &t.view);
+        // MagicTutor fork: 原生滚动缩放开始时同样派发 PinchStart，供阅读器在缩放期间暂停高开销重绘；退场条件：上游原生滚动缩放派发 PinchStart 后可移除。
+        let (id, events) = {
+            let s = t.view.state();
+            (s.id, s.events)
+        };
+        if events.contains(EventKind::PinchStart) {
+            surface.event(id, EventKind::PinchStart, pinch_payload(t, 1.0));
+        }
+        return;
     }
     let (id, events) = {
         let s = t.view.state();
@@ -3363,7 +3583,7 @@ fn transform_begin(surface: &Rc<Surface>, t: &Transform) {
         }
     }
     if t.pinch && events.contains(EventKind::PinchStart) {
-        surface.event(id, EventKind::PinchStart, transform_payload("scale", 1.0));
+        surface.event(id, EventKind::PinchStart, pinch_payload(t, 1.0));
     }
     if t.rotation && events.contains(EventKind::RotationStart) {
         let payload = transform_payload("rotation", 0.0);
@@ -3387,21 +3607,37 @@ fn transform_move(surface: &Rc<Surface>, t: &Transform, rubber: bool) {
             anim.transform_moved(id, true, t.degrees);
         }
     }
+    if t.pinch && t.view.state().events.contains(EventKind::PinchMove) {
+        surface.event(id, EventKind::PinchMove, pinch_payload(t, t.scale));
+    }
     crate::surface::quiet(|| surface.write_animations());
     surface.ensure_ticking();
 }
 
 fn transform_end(surface: &Rc<Surface>, t: &Transform) {
     if t.zoom {
-        let at = local(surface, &t.view, t.at.0, t.at.1);
-        return crate::scroll::pinch_end(surface, &t.view, at);
+        // MagicTutor fork: 原生滚动缩放取消时回滚缩放与偏移，正常结束则提交并统一派发 PinchEnd；退场条件：上游原生滚动缩放支持 pinch_cancel 与 PinchEnd 后可移除。
+        if t.cancelled {
+            crate::scroll::pinch_cancel(surface, &t.view);
+        } else {
+            let at = local(surface, &t.view, t.at.0, t.at.1);
+            crate::scroll::pinch_end(surface, &t.view, at);
+        }
+        let (id, events) = {
+            let s = t.view.state();
+            (s.id, s.events)
+        };
+        if events.contains(EventKind::PinchEnd) {
+            surface.event(id, EventKind::PinchEnd, pinch_payload(t, t.scale));
+        }
+        return;
     }
     let (id, events) = {
         let s = t.view.state();
         (s.id, s.events)
     };
     if t.pinch && events.contains(EventKind::PinchEnd) {
-        surface.event(id, EventKind::PinchEnd, transform_payload("scale", t.scale));
+        surface.event(id, EventKind::PinchEnd, pinch_payload(t, t.scale));
     }
     if t.rotation && events.contains(EventKind::RotationEnd) {
         let payload = transform_payload("rotation", t.degrees);
@@ -3419,12 +3655,23 @@ fn trackpad_transform(
     rotation: bool,
     change: impl FnOnce(&mut Transform),
 ) {
+    trackpad_transform_phase(surface, event.phase(), x, y, rotation, change);
+}
+
+// MagicTutor fork: 拆分基于 NSEventPhase 的触控板变换分发函数，既处理 Cancelled 状态又支持 native-test 回放捏合/旋转手势；退场条件：上游提供显式 phase 入口与测试回放后可移除。
+fn trackpad_transform_phase(
+    surface: &Rc<Surface>,
+    phase: NSEventPhase,
+    x: f32,
+    y: f32,
+    rotation: bool,
+    change: impl FnOnce(&mut Transform),
+) {
     let slot = if rotation {
         &surface.input.rotation
     } else {
         &surface.input.pinch
     };
-    let phase = event.phase();
     if phase.contains(NSEventPhase::Began) {
         if let Some(old) = slot.borrow_mut().take() {
             transform_end(surface, &old);
@@ -3446,10 +3693,20 @@ fn trackpad_transform(
         transform_move(surface, &t, true);
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
-        && let Some(t) = slot.borrow_mut().take()
+        && let Some(mut t) = slot.borrow_mut().take()
     {
+        t.cancelled = phase.contains(NSEventPhase::Cancelled);
+        t.at = (x, y);
         transform_end(surface, &t);
     }
+}
+
+// MagicTutor fork: 供 native-test 原生端到端回放合成捏合/旋转手势；退场条件：上游测试代理原生支持触控板捏合回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn replay_pinch(surface: &Rc<Surface>, x: f32, y: f32, scale: f32, phase: NSEventPhase) {
+    trackpad_transform_phase(surface, phase, x, y, false, |t| {
+        t.scale = scale.max(0.01);
+    });
 }
 
 /// `magnifyWithEvent:`: a trackpad pinch.
@@ -4036,6 +4293,23 @@ fn wheel_event(
     let input = &surface.input;
     let phase = event.phase();
     let momentum = event.momentumPhase();
+    // MagicTutor fork: 映射滚轮事件阶段为 WheelPhase，并在 Command+两指滚轮时把 Scroll 视图的滚轮手势重定向给 onWheel（支持文档折叠手势）；退场条件：上游支持 WheelPhase 及修饰键重定向策略后可移除。
+    let cmd_held = event
+        .modifierFlags()
+        .contains(NSEventModifierFlags::Command);
+    let wheel_phase = if !momentum.is_empty() {
+        nsh_core::WheelPhase::Momentum
+    } else if phase.is_empty() {
+        nsh_core::WheelPhase::Discrete
+    } else if phase.contains(NSEventPhase::Began) {
+        nsh_core::WheelPhase::Begin
+    } else if phase.contains(NSEventPhase::Cancelled) {
+        nsh_core::WheelPhase::Cancel
+    } else if phase.contains(NSEventPhase::Ended) {
+        nsh_core::WheelPhase::End
+    } else {
+        nsh_core::WheelPhase::Change
+    };
     let step = if !momentum.is_empty() {
         if momentum.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
             WheelStep::End
@@ -4051,14 +4325,32 @@ fn wheel_event(
     } else if phase.contains(NSEventPhase::MayBegin) {
         // Fingers resting on the trackpad: a new touch, for which the
         // scroll views stop their glides.
+        let prev_taker = input.wheel_listener.borrow().taker().cloned();
         input.wheel_listener.borrow_mut().clear();
+        if let Some(view) = prev_taker {
+            let cancel = nsh_core::WheelEvent::new(
+                point(Points(0.0), Points(0.0)),
+                point(Points(0.0), Points(0.0)),
+                nsh_core::WheelDelta::Points(point(Points(0.0), Points(0.0))),
+                nsh_core::keymap::Modifiers::default(),
+            )
+            .with_phase(nsh_core::WheelPhase::Cancel);
+            let id = view.state().id;
+            surface.event(id, EventKind::Wheel, EventPayload::Wheel(cancel));
+        }
         return false;
     } else if phase.contains(NSEventPhase::Began) {
         WheelStep::Begin
+    } else if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        WheelStep::End
     } else {
         WheelStep::Continue
     };
     let moved = dx != 0.0 || dy != 0.0;
+    let boundary = matches!(
+        wheel_phase,
+        nsh_core::WheelPhase::Begin | nsh_core::WheelPhase::End | nsh_core::WheelPhase::Cancel
+    );
     // A momentum view counts while its glide can still be going on: one
     // left behind by fingers that stopped before lifting must not keep
     // later mouse notches from reaching a listener.
@@ -4076,8 +4368,8 @@ fn wheel_event(
     let took = step != WheelStep::Begin && input.wheel_listener.borrow().taker().is_some();
     let routed = input.wheel_listener.borrow_mut().route(
         step,
-        moved,
-        scrolling,
+        moved || (cmd_held && boundary),
+        scrolling && !cmd_held,
         |view| view.ns().window().is_some() && view.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&event_root(surface), x, y)?;
@@ -4093,7 +4385,11 @@ fn wheel_event(
                     .modifierFlags()
                     .contains(NSEventModifierFlags::Control),
             );
-            Some((view, takes && along && hit.native.is_none()))
+            let redirected_scroll = cmd_held && view.kind() == ViewKind::Scroll;
+            Some((
+                view,
+                (takes || redirected_scroll) && along && hit.native.is_none(),
+            ))
         },
     );
     let Some((view, takes)) = routed else {
@@ -4108,7 +4404,7 @@ fn wheel_event(
             crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
         }
     }
-    if moved {
+    if moved || (takes && boundary) {
         let delta = if precise {
             nsh_core::WheelDelta::Points(point(Points(dx), Points(dy)))
         } else {
@@ -4120,7 +4416,8 @@ fn wheel_event(
             point(Points(x), Points(y)),
             delta,
             modifiers(event.modifierFlags()),
-        );
+        )
+        .with_phase(wheel_phase);
         let id = view.state().id;
         surface.event(id, EventKind::Wheel, EventPayload::Wheel(wheel));
     }
@@ -4772,7 +5069,7 @@ mod tests {
         let shown = project(&m, (10.0, 20.0)).unwrap();
         assert!((shown.0 + 50.0 / 1.5).abs() < 0.0001);
         assert!((shown.1 - 40.0 / 1.5).abs() < 0.0001);
-        let local = unproject(&m, shown).unwrap();
+        let local = unproject(&m, (shown.0 as f32, shown.1 as f32)).unwrap();
         assert!((local.0 - 10.0).abs() < 0.0001);
         assert!((local.1 - 20.0).abs() < 0.0001);
     }

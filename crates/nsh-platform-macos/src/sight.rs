@@ -15,8 +15,46 @@
 
 use std::cell::Cell;
 
-pub(crate) use nsh_platform_apple::sight::{Sights, Span, Tree};
+pub(crate) use nsh_platform_apple::sight::{Sight, Sights, Span, Tree};
 use objc2_foundation::NSRect;
+
+// MagicTutor fork: 判断节点内容空间内的完整矩形是否全部可见，用于批次可视化探针确认文本已完全绘制在可见区域内；退场条件：上游 nsh_platform_apple::sight::Sights 提供 contains 方法后可移除。
+/// Whether an entire rectangle in the node's content space is visible.
+pub(crate) fn contains<T: Tree>(tree: &T, node: T::Node, rect: Span) -> bool {
+    let mut chain = vec![node];
+    while let Some(parent) = tree.parent(chain.last().expect("non-empty chain")) {
+        chain.push(parent);
+    }
+    if let Some(top) = chain.last()
+        && !tree.top_shown(top)
+    {
+        return false;
+    }
+    let mut sight = Sight::All;
+    for at in chain.iter().rev() {
+        if tree.hidden(at) {
+            return false;
+        }
+        let (offset, zoom, clips) = tree.content(at);
+        sight = nsh_platform_apple::sight::inner(
+            sight,
+            tree.frame(at),
+            (offset, zoom),
+            clips,
+            tree.transform(at),
+        );
+        if matches!(sight, Sight::Hidden) {
+            return false;
+        }
+    }
+    match sight {
+        Sight::Hidden => false,
+        Sight::All => true,
+        Sight::Within((x0, y0, x1, y1)) => {
+            x0 <= rect.0 && y0 <= rect.1 && x1 >= rect.2 && y1 >= rect.3
+        }
+    }
+}
 
 /// A frame as a [`Span`].
 pub(crate) fn placed(f: NSRect) -> Span {

@@ -124,6 +124,70 @@ use objc2_foundation::{
 
 use crate::surface::Surface;
 
+// MagicTutor fork: 后台原生端到端回放专用私有剪贴板（NSPasteboard::pasteboardWithUniqueName），避免测试污染宿主系统全局剪贴板；退场条件：上游测试代理内置私有剪贴板隔离后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) struct TestClipboard(Retained<NSPasteboard>);
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+impl TestClipboard {
+    fn new() -> Self {
+        Self(NSPasteboard::pasteboardWithUniqueName())
+    }
+}
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+impl Drop for TestClipboard {
+    fn drop(&mut self) {
+        // SAFETY: Only this test surface uses the uniquely named pasteboard.
+        let _: () = unsafe { msg_send![&self.0, releaseGlobally] };
+    }
+}
+
+pub(crate) fn pasteboard(_surface: &Surface) -> Retained<NSPasteboard> {
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    if let Some(board) = test_pasteboard(_surface) {
+        return board;
+    }
+    NSPasteboard::generalPasteboard()
+}
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn test_pasteboard(surface: &Surface) -> Option<Retained<NSPasteboard>> {
+    surface
+        .root
+        .ns()
+        .window()
+        .as_deref()
+        .is_some_and(crate::window::is_background_test_window)
+        .then(|| {
+            surface
+                .test_clipboard
+                .borrow_mut()
+                .get_or_insert_with(TestClipboard::new)
+                .0
+                .clone()
+        })
+}
+
+// MagicTutor fork: 返回当前正在展示的原生对话框窗口，供后台测试窗口定向发送键盘事件；退场条件：上游 key_window 原生感知展示中对话框后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn shown_dialog_window(surface: &Surface) -> Option<Retained<objc2_app_kit::NSWindow>> {
+    SYSTEM.with(|s| {
+        s.borrow()
+            .dialogs
+            .iter()
+            .rev()
+            .find(|shown| {
+                shown
+                    .surface
+                    .upgrade()
+                    .is_some_and(|owner| owner.key() == surface.key())
+                    && shown.shows != Shows::Waiting
+            })
+            .map(|shown| shown.alert.window())
+    })
+}
+
 /// A dialog of a surface: its `NSAlert` ([`show_dialog`]).
 struct Shown {
     surface: Weak<Surface>,
@@ -553,6 +617,14 @@ fn update(surface: &Surface) -> Lifecycle {
     env.locale_settings = locale_settings(env.locale);
     env.font_scale = 1.0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
+    // MagicTutor fork: 监听无障碍增强对比度、降低透明度及无色彩区分偏好，供 MagicTutor 主题适配；退场条件：上游 Environment 完整同步这些 macOS 无障碍标志后可移除。
+    env.increase_contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
+    env.reduce_transparency = workspace.accessibilityDisplayShouldReduceTransparency();
+    env.differentiate_without_color =
+        workspace.accessibilityDisplayShouldDifferentiateWithoutColor();
+    env.reduce_transparency = workspace.accessibilityDisplayShouldReduceTransparency();
+    env.differentiate_without_color =
+        workspace.accessibilityDisplayShouldDifferentiateWithoutColor();
     env.screen_reader = workspace.isVoiceOverEnabled();
     env.rtl = preferred_language_rtl();
     env.pixel_ratio =
@@ -641,10 +713,13 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// see-through window ([`crate::AppOptions::transparent`]) has none: what
 /// the app leaves unpainted shows what is behind the window.
 fn follow_background(surface: &Surface) {
-    if surface.transparent.get() {
-        if surface.background.replace(None).is_some()
-            && let Some(layer) = crate::view::superview(surface.root.ns()).and_then(|v| v.layer())
-        {
+    // MagicTutor fork: WindowBackground 非 Opaque 时同样清除根视图底层背景色；退场条件：上游统一窗口透明背景状态后可移除。
+    if surface.transparent.get() || surface.transparent_background.get() {
+        let Some(layer) = crate::view::superview(surface.root.ns()).and_then(|v| v.layer()) else {
+            surface.background.set(None);
+            return;
+        };
+        if surface.background.replace(None).is_some() {
             crate::surface::quiet(|| layer.setBackgroundColor(None));
         }
         return;
@@ -812,13 +887,31 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 activity.publish(url);
             }
         }
+        // MagicTutor fork: 接入 macOS 触控板 NSHapticFeedbackManager 震动反馈，提升阅读器拖拽对齐与操作手感；退场条件：上游 macOS 后端实现 Command::Haptic 后可移除。
+        Command::Haptic(effect) => {
+            use objc2_app_kit::{
+                NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
+                NSHapticFeedbackPerformer,
+            };
+            let pattern = match effect {
+                nsh_core::Haptic::Selection => NSHapticFeedbackPattern::LevelChange,
+                nsh_core::Haptic::Notification(nsh_core::HapticNotification::Success) => {
+                    NSHapticFeedbackPattern::Alignment
+                }
+                _ => NSHapticFeedbackPattern::Generic,
+            };
+            NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
+                pattern,
+                NSHapticFeedbackPerformanceTime::Now,
+            );
+        }
         Command::Announce(text) => crate::access::announce(
             crate::window::key_root(surface).ns(),
             text,
             NSAccessibilityPriorityLevel::Medium,
         ),
         Command::SetClipboard(text) => {
-            let pasteboard = NSPasteboard::generalPasteboard();
+            let pasteboard = pasteboard(surface);
             pasteboard.clearContents();
             // SAFETY: an immutable AppKit constant.
             let written = pasteboard
@@ -826,7 +919,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             clipboard_written(surface, written);
         }
         Command::SetClipboardItem(item) => {
-            let pasteboard = NSPasteboard::generalPasteboard();
+            let pasteboard = pasteboard(surface);
             pasteboard.clearContents();
             // SAFETY: immutable AppKit constants.
             let (string, kind_html) = unsafe { (NSPasteboardTypeString, NSPasteboardTypeHTML) };
@@ -837,6 +930,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             clipboard_written(surface, written);
         }
         Command::ReadClipboard { id, has_only } => read_clipboard(surface, *id, *has_only),
+        // MagicTutor fork: 恢复多格式剪贴板 ReadClipboardItem / WriteClipboardItem 派发以支持白板卡片/墨迹混合剪贴；退场条件：上游恢复该命令处理。
+        Command::ReadClipboardItem { id, formats } => {
+            let result = read_clipboard_item(&pasteboard(surface), formats);
+            clipboard_item_answer(surface, *id, result);
+        }
+        Command::WriteClipboardItem { id, item } => {
+            let result = write_clipboard_item(&pasteboard(surface), item).map(|_| None);
+            clipboard_item_answer(surface, *id, result);
+        }
         Command::SetClipboardImage(uri) => set_clipboard_image(uri),
         Command::ReadClipboardImage { id, has_only } => {
             read_clipboard_image(surface, *id, *has_only)
@@ -1452,7 +1554,8 @@ pub(crate) fn wake(app: &NSApplication) {
 /// alert shown on its own ends its modal loop on the click's
 /// `stopModalWithCode:` once an event comes, which is posted ([`wake`]);
 /// one still waiting for its turn is answered without showing.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用原生对话框按钮响应；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Result<(), String> {
     let (alert, shows) = SYSTEM
         .with(|s| {
@@ -1545,7 +1648,7 @@ fn set_clipboard_image(uri: &str) {
 /// pasteboard's first image of [`IMAGE_TYPES`]; a TIFF becomes PNG (an
 /// image source of any platform), off the main thread.
 fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
-    let pasteboard = NSPasteboard::generalPasteboard();
+    let pasteboard = pasteboard(surface);
     // The types on offer: reading them is no paste (no privacy notice).
     let kind = pasteboard.types().and_then(|types| {
         IMAGE_TYPES
@@ -1784,6 +1887,75 @@ pub(crate) fn has_pasted_types(pasteboard: &NSPasteboard) -> bool {
     pasteboard.types().is_some_and(|types| !types.is_empty())
 }
 
+// MagicTutor fork: 恢复多格式剪贴板辅助函数以支持自定义 UTI 数据；退场条件：上游恢复该能力。
+fn clipboard_item_answer(
+    surface: &Rc<Surface>,
+    id: u32,
+    result: Result<Option<nsh_core::clipboard::ClipboardItem>, String>,
+) {
+    surface.event(
+        ROOT_ID,
+        EventKind::Clipboard,
+        nsh_core::clipboard::item_answer(id, result),
+    );
+}
+
+fn read_clipboard_item(
+    board: &NSPasteboard,
+    formats: &[String],
+) -> Result<Option<nsh_core::clipboard::ClipboardItem>, String> {
+    let mut item = nsh_core::clipboard::ClipboardItem::default();
+    item.text = board
+        .stringForType(unsafe { NSPasteboardTypeString })
+        .map(|s| s.to_string());
+    for format in formats {
+        if let Some(data) = board.dataForType(&NSString::from_str(pasteboard_format(format))) {
+            item.data.insert(format.clone(), data.to_vec());
+        }
+    }
+    Ok((item.text.is_some() || !item.data.is_empty()).then_some(item))
+}
+
+fn write_clipboard_item(
+    board: &NSPasteboard,
+    value: &nsh_core::clipboard::ClipboardItem,
+) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
+    let item = NSPasteboardItem::new();
+    if let Some(text) = &value.text {
+        if !item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
+            return Err("cannot prepare clipboard text".into());
+        }
+    }
+    for (format, bytes) in &value.data {
+        if format.is_empty() || format == "public.utf8-plain-text" {
+            return Err("invalid custom clipboard format".into());
+        }
+        if !item.setData_forType(
+            &NSData::with_bytes(bytes),
+            &NSString::from_str(pasteboard_format(format)),
+        ) {
+            return Err(format!("cannot prepare clipboard format {format}"));
+        }
+    }
+    let item: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+        ProtocolObject::from_retained(item);
+    board.clearContents();
+    if board.writeObjects(&NSArray::from_retained_slice(&[item])) {
+        Ok(())
+    } else {
+        Err("system clipboard rejected the item".into())
+    }
+}
+
+fn pasteboard_format(format: &str) -> &str {
+    if format == nsh_core::clipboard::HTML_FORMAT {
+        "public.html"
+    } else {
+        format
+    }
+}
+
 /// Encoded image `bytes` (a TIFF) encoded again as PNG.
 pub(crate) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
@@ -1797,7 +1969,7 @@ pub(crate) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
 /// `Clipboard.readFiles`: the local files' `file:` URLs on the pasteboard
 /// (one item each, as Finder copies them).
 fn read_clipboard_files(surface: &Rc<Surface>, id: u32) {
-    let pasteboard = NSPasteboard::generalPasteboard();
+    let pasteboard = pasteboard(surface);
     let kind = NSString::from_str("public.file-url");
     let files: Vec<String> = pasteboard
         .pasteboardItems()
@@ -1828,7 +2000,7 @@ pub(crate) fn open_url(url: &str) -> bool {
 }
 
 fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
-    let pasteboard = NSPasteboard::generalPasteboard();
+    let pasteboard = pasteboard(surface);
     // SAFETY: an immutable AppKit constant.
     let string = unsafe { NSPasteboardTypeString };
     // The types on offer: reading them is no paste (no privacy notice).
