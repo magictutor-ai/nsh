@@ -56,6 +56,27 @@ pub fn compile_module(
     source: &str,
     ui_sets: &[nsh_core::element::description::SetDescription],
 ) -> Result<String, String> {
+    compile_module_output(name, source, ui_sets, false)
+}
+
+// MagicTutor fork: 为诊断宿主提供带内联 source map 的单模块内存编译入口，便于 profiler 归档与反符号化；退场条件：上游 compile_module 支持输出内联 source map 后可移除。
+/// Compiles an in-memory module with an inline map and its original sources.
+/// Diagnostic hosts archive this exact output with their execution samples.
+/// Ordinary compilation keeps its existing output and does not embed sources.
+pub fn compile_module_with_source_map(
+    name: &str,
+    source: &str,
+    ui_sets: &[nsh_core::element::description::SetDescription],
+) -> Result<String, String> {
+    compile_module_output(name, source, ui_sets, true)
+}
+
+fn compile_module_output(
+    name: &str,
+    source: &str,
+    ui_sets: &[nsh_core::element::description::SetDescription],
+    with_map: bool,
+) -> Result<String, String> {
     let path = std::path::Path::new(name);
     let source_type = oxc::span::SourceType::from_path(path).map_err(|e| e.to_string())?;
     let modules = compile::NativeModules::new(ui_sets);
@@ -73,7 +94,17 @@ pub fn compile_module(
     for d in &compiled.destructured {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", d.line, d.column, d.message());
     }
-    Ok(compiled.code)
+    if !with_map {
+        return Ok(compiled.code);
+    }
+    // Keep the compiler's existing map with the exact executed module. Hosts
+    // compiling in-memory modules need this just as bundling hosts do.
+    use base64::Engine as _;
+    let map = base64::engine::general_purpose::STANDARD.encode(compiled.map.to_json_string());
+    Ok(format!(
+        "{}\n//# sourceMappingURL=data:application/json;base64,{map}\n",
+        compiled.code
+    ))
 }
 
 #[cfg(test)]

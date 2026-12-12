@@ -1,6 +1,7 @@
 //! Stamps the CLI with its source revision, release channel and (for a
 //! nightly) build date without
 //! changing crate versions.
+
 use std::{
     env, fs,
     path::{Path, PathBuf},

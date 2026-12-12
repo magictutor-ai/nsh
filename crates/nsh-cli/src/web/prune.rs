@@ -213,6 +213,9 @@ struct Module<'a> {
     code_start: usize,
     /// Each defined function's body (without its size), in the input.
     bodies: Vec<Range<usize>>,
+    // MagicTutor fork: 追踪 wasm-ld 未产出 code relocation 的紧凑直接调用，防止裁剪/拆包时误删或漏重映射被调函数；退场条件：上游 prune 支持无重定位直接调用后可移除。
+    /// Direct calls that wasm-ld emitted without a code relocation, by body.
+    unrelocated_calls: Vec<Vec<(Range<usize>, u32)>>,
     data_start: usize,
     segments: Vec<Segment>,
     symbols: Vec<Symbol>,
@@ -358,6 +361,18 @@ impl<'a> Module<'a> {
                 Payload::CodeSectionEntry(body) => {
                     let range = body.range();
                     module.bodies.push(range.start as usize..range.end as usize);
+                    // MagicTutor fork: 扫描函数体内的 Call/ReturnCall 指令，记录后续可能无 relocation 的直接调用；退场条件：上游 prune 支持无重定位直接调用后可移除。
+                    let mut calls = Vec::new();
+                    let mut ops = body.get_operators_reader()?;
+                    while !ops.eof() {
+                        let start = ops.original_position() as usize + 1;
+                        if let Operator::Call { function_index }
+                        | Operator::ReturnCall { function_index } = ops.read()?
+                        {
+                            calls.push((start..ops.original_position() as usize, function_index));
+                        }
+                    }
+                    module.unrelocated_calls.push(calls);
                 }
                 Payload::DataSection(reader) => {
                     module.data_start = reader.range().start as usize;
@@ -482,6 +497,17 @@ impl<'a> Module<'a> {
         );
         module.code_relocs.sort_by_key(|entry| entry.offset);
         module.data_relocs.sort_by_key(|reloc| reloc.address);
+        // MagicTutor fork: 剔除已有 code_relocs 覆盖的调用，仅保留无重定位的直接调用；退场条件：上游 prune 支持无重定位直接调用后可移除。
+        for calls in &mut module.unrelocated_calls {
+            calls.retain(|(operand, _)| {
+                module
+                    .code_relocs
+                    .binary_search_by_key(&(operand.start - module.code_start), |entry| {
+                        entry.offset as usize
+                    })
+                    .is_err()
+            });
+        }
         Ok(module)
     }
 
@@ -614,6 +640,12 @@ impl<'a> Module<'a> {
                 let Some(defined) = func.checked_sub(self.imported_funcs) else {
                     continue;
                 };
+                // MagicTutor fork: 将无重定位直接调用的目标函数纳入可达性标记；退场条件：上游 prune 支持无重定位直接调用后可移除。
+                funcs.extend(
+                    self.unrelocated_calls[defined as usize]
+                        .iter()
+                        .map(|(_, callee)| *callee),
+                );
                 entries = &self.code_relocs[body_relocs[defined as usize].clone()];
                 data_entries = &[];
             } else if let Some(range @ (_, start, end, _)) = ranges.pop() {

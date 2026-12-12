@@ -68,6 +68,8 @@ nsh-core.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 nsh-js = { workspace = true, optional = true, features = ["zlib", "crypto"] }
 serde_json.workspace = true
+# MagicTutor fork: compile_module_with_source_map 需要将源码映射编码为内联 data URL；退场条件：上游 compile_module 支持内联 source map 选项后可移除。
+base64.workspace = true
 log.workspace = true
 # The app's translations and the language data it ships (nsh.json `locales`).
 nsh-i18n = { workspace = true, features = ["build"], optional = true }

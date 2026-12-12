@@ -783,6 +783,21 @@ fn body(
         );
         patch_funcs(module, &mut bytes[at..at + extent], entry, index)?;
     }
+    // MagicTutor fork: 逆序重映射无重定位直接调用的紧凑 LEB 操作数，避免修改前面指令的偏移；退场条件：上游 split 支持无重定位直接调用重映射后可移除。
+    // Compact indices may change LEB width. Work backwards so earlier byte
+    // offsets still refer to the original body, including its relocations.
+    let mut operand = Vec::new();
+    for (at, func) in module.unrelocated_calls[defined].iter().rev() {
+        let mapped = index(*func)?;
+        if mapped != *func {
+            operand.clear();
+            put_uleb(&mut operand, mapped.into());
+            bytes.splice(
+                at.start - range.start..at.end - range.start,
+                operand.iter().copied(),
+            );
+        }
+    }
     Ok(bytes)
 }
 
@@ -1017,6 +1032,15 @@ impl Plan {
         for reloc in &module.data_relocs {
             if bytes[(reloc.address - base) as usize] == owner {
                 note(&reloc.entry)?;
+            }
+        }
+        // MagicTutor fork: 跨模块的无重定位直接调用同样需要生成 side module 导入；退场条件：上游 split 支持无重定位直接调用后可移除。
+        for &func in &own {
+            let defined = (func - module.imported_funcs) as usize;
+            for &(_, callee) in &module.unrelocated_calls[defined] {
+                if funcs[callee as usize] != owner {
+                    wanted[callee as usize] = true;
+                }
             }
         }
         let mut imports = Vec::new();
@@ -1475,7 +1499,7 @@ mod tests {
                     && (name.contains("9imagesize9blob_size")
                         || name.contains("9imagesize10image_type")
                         || name.contains("9imagesize7formats")))
-                    .then_some(name)
+                .then_some(name)
             })
             .collect();
         assert!(

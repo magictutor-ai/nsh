@@ -201,6 +201,20 @@ pub(crate) fn init(
             ));
         }
     }
+    // MagicTutor fork: 使用源码仓初始化模板时同步附加源码根的 Cargo [patch] 配置；退场条件：上游 init 原生继承源码仓 [patch] 后可移除。
+    if let Some(source) = nsh_source.as_deref() {
+        let patches = nsh_cargo::WorkspacePatches::read(source)?;
+        for (name, contents) in &mut files {
+            if *name == "Cargo.toml" {
+                *contents = patches.append_to(contents)?;
+            }
+        }
+        for (name, contents) in &mut named {
+            if name.ends_with("/Cargo.toml") {
+                *contents = patches.append_to(contents)?;
+            }
+        }
+    }
     files.push((
         "nsh.json",
         format!("{}\n", serde_json::to_string_pretty(&config)?),

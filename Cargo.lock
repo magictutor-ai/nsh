@@ -3581,6 +3581,7 @@ name = "nsh-bundler"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "dunce",
  "imagesize",
  "log",
@@ -3607,6 +3608,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-cargo"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "nsh-cli"
 version = "0.9.0"
 dependencies = [
@@ -3625,6 +3635,7 @@ dependencies = [
  "notify",
  "nsh-base",
  "nsh-bundler",
+ "nsh-cargo",
  "nsh-core",
  "nsh-dev",
  "nsh-engine",
@@ -3644,6 +3655,7 @@ dependencies = [
  "sha2",
  "syntect",
  "tar",
+ "toml 0.8.23",
  "tungstenite 0.30.0",
  "ureq",
  "url",
@@ -3685,6 +3697,7 @@ dependencies = [
  "slab",
  "syn 2.0.119",
  "taffy",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "unicode-linebreak",
@@ -4060,6 +4073,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "unicode-bidi",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4151,6 +4165,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "ureq",
  "url",
@@ -7452,6 +7467,19 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

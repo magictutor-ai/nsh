@@ -335,6 +335,8 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        // MagicTutor fork: 适配 BundleOptions::library 字段，应用构建默认为 false；退场条件：上游 bundler 原生提供库模式开关。
+        library: false,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.

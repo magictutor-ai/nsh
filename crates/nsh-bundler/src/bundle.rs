@@ -20,6 +20,11 @@ use crate::{app_dir::app_dir, compile, compile::strip_ansi, plugin};
 pub struct BundleOptions {
     /// Entry module (usually `App.tsx`).
     pub entry: PathBuf,
+    // MagicTutor fork: 允许以库模式打包导出模块，跳过注入会覆盖宿主全局设置的 appInfo/i18n/theme/appearance/statusBar；退场条件：上游 BundleOptions 原生支持 library 模式后可移除。
+    /// Bundle an exported library without configuring the host's appInfo,
+    /// translations, theme, appearance or status bar when it is imported.
+    /// The host owns those process-wide settings. Defaults to false.
+    pub library: bool,
     /// Minify the output (release builds).
     pub minify: bool,
     /// A development build, as `appInfo()` reports it.
@@ -743,7 +748,17 @@ async fn bundle_impl(
     // Canonical: `cwd` is, and so is each directory above it.
     let app = app_dir(&cwd);
     let watch_root = app.clone();
-    let tailwind = tailwind_setup(&app, options.development, &options.app)?;
+    let mut tailwind = tailwind_setup(&app, options.development, &options.app)?;
+    // MagicTutor fork: library 模式下清空宿主级 appInfo/i18n/theme/appearance/statusBar 注入，避免子库覆盖宿主配置；退场条件：上游 BundleOptions 原生支持 library 模式后可移除。
+    if options.library {
+        let setup = Arc::get_mut(&mut tailwind).expect("newly created theme setup");
+        setup.app.clear();
+        setup.i18n = None;
+        setup.json = None;
+        setup.ui = None;
+        setup.appearance = None;
+        setup.status_bar = None;
+    }
     let capabilities = capabilities(&app)?;
     let links = app_links(&app)?;
     // The entry's own `nsh.json` (beside it, or the one above that names

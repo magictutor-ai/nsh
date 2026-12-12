@@ -7,3 +7,6 @@ out/
 /target-*
 /.claude/worktrees
 /crates/gpui/target
+
+# Python development tool guards.
+__pycache__/

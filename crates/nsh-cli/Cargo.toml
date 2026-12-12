@@ -17,6 +17,8 @@ name = "nsh"
 path = "src/main.rs"
 
 [dependencies]
+# MagicTutor fork: 接入 nsh-cargo 与 toml，用于在 init 与 rust_app 生成工作区时传递 Cargo patch；退场条件：上游原生透传工作区 patch 后可移除。
+nsh-cargo.workspace = true
 dunce.workspace = true
 semver.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }
@@ -57,6 +59,7 @@ image.workspace = true
 wasmparser.workspace = true
 # `--asset-url`: checked as an http(s) URL, its origin allowed to `connect-src`.
 url.workspace = true
+toml.workspace = true
 
 [build-dependencies]
 serde_json.workspace = true

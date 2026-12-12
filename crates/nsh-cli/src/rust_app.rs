@@ -54,7 +54,7 @@
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -660,6 +660,9 @@ pub(crate) struct RustApp {
     /// (`"dependencies"`), then those the crates depend on through Cargo
     /// ([`cargo_nshm`]): each is a UI set of its own, after nsh's.
     crates: Vec<AppCrate>,
+    // MagicTutor fork: 记录应用所属的 Cargo workspace 根，用于生成 .nsh/rust 时合并宿主与源码仓 [patch]；退场条件：上游自动透传应用 workspace [patch] 后可移除。
+    /// Cargo root identities resolved with the app; manifests stay live facts.
+    patch_roots: Vec<PathBuf>,
     /// The directories of the app's Rust code: the crates' and those of the
     /// local crates they depend on by path ([`path_dependencies`]), watched
     /// in development.
@@ -670,6 +673,9 @@ pub(crate) struct RustApp {
     /// A Rust app (`nsh.json` `"root"`, the entry is `nsh.json`): what its
     /// runners mount, with no JS.
     root: Option<RootConfig>,
+    // MagicTutor fork: 允许 nsh.json 通过 headlessTestContext 指定无窗口测试运行器的引擎上下文工厂；退场条件：上游 nsh test 原生支持自定义应用上下文工厂后可移除。
+    /// An optional context factory in the first Rust crate for headless tests.
+    headless_test_context: Option<String>,
     /// Its crates ask for another version of nsh: they build from manifests
     /// in the workspace ([`write_retargeted`]), its own left as they are.
     retargeted: bool,
@@ -1585,6 +1591,9 @@ fn checkout_version(dir: &Path) -> anyhow::Result<String> {
 pub(crate) struct RootConfig {
     /// Its path in the app's crate (`App`, `shell::Gallery`).
     component: String,
+    // MagicTutor fork: 允许纯 Rust 根在 nsh.json 中配置 rootContext 工厂以注入默认引擎上下文；退场条件：上游 RootConfig 支持 rootContext 后可移除。
+    /// The Rust function that creates the root's default engine context.
+    context: Option<String>,
     /// The theme's JSON file (`nsh.json` `"theme"`: a file, or its content
     /// written to the workspace), compiled into the runners.
     theme: Option<PathBuf>,
@@ -1651,10 +1660,12 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         workspace: dir.join(".nsh/rust"),
         nsh,
         crates: Vec::new(),
+        patch_roots: Vec::new(),
         watched,
         // A TSX app packaged from flags alone has no manifest of its own.
         watch_ignored: Vec::new(),
         root: None,
+        headless_test_context: None,
         retargeted: false,
         unify: true,
         modules: Vec::new(),
@@ -1730,7 +1741,15 @@ pub(crate) fn of(
         crates = with_found(named, &installed, found)?;
     }
     let own: Vec<AppCrate> = crates.iter().filter(|c| !c.is_fetched()).cloned().collect();
-    let watched = watched(&own, nsh.source());
+    // MagicTutor fork: 收集应用 Cargo workspace 根并将其 Cargo.toml 加入 watch 列表，使 [patch] 变更能触发重建；退场条件：上游原生同步应用 workspace [patch] 后可移除。
+    let patch_roots = RustApp::application_roots(&own)?;
+    let mut watched = watched(&own, nsh.source());
+    for root in &patch_roots {
+        let manifest = root.join("Cargo.toml");
+        if !watched.contains(&manifest) {
+            watched.push(manifest);
+        }
+    }
     let watch_ignored = crate::dev::ignored_dirs(
         &config
             .get("watch")
@@ -1784,13 +1803,26 @@ pub(crate) fn of(
     } else {
         None
     };
+    // MagicTutor fork: 解析 nsh.json 的 headlessTestContext 工厂路径；退场条件：上游支持无窗口测试上下文工厂后可移除。
+    let headless_test_context = config
+        .get("headlessTestContext")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| is_rust_path(path))
+                .map(str::to_owned)
+                .context("nsh.json: \"headlessTestContext\" is a Rust function path in the first app crate")
+        })
+        .transpose()?;
     let app = RustApp {
         workspace,
         nsh,
         crates,
+        patch_roots,
         watched,
         watch_ignored,
         root,
+        headless_test_context,
         retargeted,
         unify,
         modules: module_patches,
@@ -2776,15 +2808,20 @@ fn root_config(
         .context("nsh.json: \"root\" is the path of the app's root component in its crate")?
         .trim()
         .to_owned();
-    let ident = |s: &str| {
-        s.chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-    };
-    if !component.split("::").all(ident) {
+    if !is_rust_path(&component) {
         bail!("nsh.json: \"root\": {component:?} is not a Rust path (`App`, `shell::Gallery`)");
     }
+    // MagicTutor fork: 解析 nsh.json 的 rootContext 工厂路径，用于向 Rust 根注入默认引擎上下文；退场条件：上游 RootConfig 支持 rootContext 后可移除。
+    let context = config
+        .get("rootContext")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| is_rust_path(path))
+                .map(str::to_owned)
+                .context("nsh.json: \"rootContext\" is a Rust function path in the first app crate")
+        })
+        .transpose()?;
     let theme = match config.get("theme") {
         None => None,
         Some(serde_json::Value::String(file)) => Some(
@@ -2912,6 +2949,7 @@ fn root_config(
     let app_info = app_info_json(dir, config, package, android_id.as_deref())?;
     Ok(RootConfig {
         component,
+        context,
         theme,
         appearance,
         app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
@@ -3088,7 +3126,7 @@ fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
 /// resolved checkout, keeping the repository URL for generated patches and
 /// the locked revision for [`check_checkout`].
 fn resolve_git_dependencies(
-    dependencies: &mut [serde_json::Value],
+    dependencies: &mut Vec<serde_json::Value>,
     metadata: &serde_json::Value,
     package: &str,
 ) -> anyhow::Result<()> {
@@ -3103,6 +3141,20 @@ fn resolve_git_dependencies(
         .as_array()
         .and_then(|nodes| nodes.iter().find(|node| node["id"] == app["id"]))
         .context("cargo metadata app dependencies")?;
+    // MagicTutor fork: 过滤未在当前解析图中启用的 optional 依赖，避免未启用的声明触发伪依赖源冲突；退场条件：上游 resolve_git_dependencies 忽略未启用 optional 依赖后可移除。
+    dependencies.retain(|dep| {
+        if dep["optional"].as_bool() != Some(true) {
+            return true;
+        }
+        let name = dep["rename"]
+            .as_str()
+            .or(dep["name"].as_str())
+            .unwrap_or_default()
+            .replace('-', "_");
+        node["deps"]
+            .as_array()
+            .is_some_and(|deps| deps.iter().any(|edge| edge["name"] == name))
+    });
     for dep in dependencies {
         // An edge's `name` is how the app's code names the dependency: its
         // rename, else the package's library name, which need not be the
@@ -3128,19 +3180,22 @@ fn resolve_git_dependencies(
         else {
             continue;
         };
-        if let Some(source) = resolved["source"]
+        // MagicTutor fork: 优先读取 resolved["source"]（含锁定 commit），仅当被本地 [patch] 重定向为 path（resolved["source"] 为空）时回退读取 dep["source"]；退场条件：上游支持保留被本地 patch 的 Git 依赖源后可移除。
+        let source = resolved["source"]
             .as_str()
             .and_then(|s| s.strip_prefix("git+"))
-        {
+            .or_else(|| dep["source"].as_str().and_then(|s| s.strip_prefix("git+")))
+            .map(str::to_owned);
+        if let Some(source) = source {
             // `git+<url>?<query>#<commit>`: the commit Cargo locked.
             let (source, revision) = match source.rsplit_once('#') {
                 Some((source, revision))
                     if revision.len() == 40
                         && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
                 {
-                    (source, Some(revision))
+                    (source, Some(revision.to_owned()))
                 }
-                _ => (source, None),
+                _ => (source.as_str(), None),
             };
             let url = source.split('?').next().context("Git repository URL")?;
             let path = Path::new(
@@ -3625,8 +3680,16 @@ impl RustApp {
     /// Watches the app's Rust code with `watcher`.
     fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
         for dir in &self.watched {
+            // MagicTutor fork: watched 列表中包含单个 Cargo.toml 文件，需按文件/目录区分 NonRecursive 与 Recursive；退场条件：上游 watch_with 支持单文件监视后可移除。
             watcher
-                .watch(dir, notify::RecursiveMode::Recursive)
+                .watch(
+                    dir,
+                    if dir.is_file() {
+                        notify::RecursiveMode::NonRecursive
+                    } else {
+                        notify::RecursiveMode::Recursive
+                    },
+                )
                 .with_context(|| format!("watch {}", dir.display()))?;
         }
         Ok(())
@@ -3754,7 +3817,8 @@ impl RustApp {
                 text
             }
         };
-        let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        let (sets, mut splits) =
+            read_description_with_optional_root(&text, &self.crates, &what, self.root.is_some())?;
         for (split, krate) in splits.iter_mut().zip(&self.crates) {
             split.foreign = self.shared
                 || !krate.is_listed()
@@ -4216,6 +4280,12 @@ incremental = false
             "\n// Without the entry: not split.\n\
              #[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
         ));
+        // MagicTutor fork: 纯 Rust 根 crate 允许省略 #[native_module]，在 describe 中自动剔除空根集；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+        let omit_empty_root_set = if self.root.is_some() {
+            "    if sets.first().is_some_and(|root| root().specifier().is_none()) {\n        sets.remove(0);\n        splits.remove(0);\n    }\n"
+        } else {
+            ""
+        };
         write(
             &ws.join("describe/main.rs"),
             &format!(
@@ -4223,7 +4293,10 @@ incremental = false
                  //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
                  //! is made both ways, and its parts kept only when it registers the same.\n\n\
                  fn main() {{\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+                 let mut sets: Vec<fn() -> nsh_core::element::Registry> = vec![{}];\n    \
+                 let mut splits: Vec<fn() -> Option<nsh_core::element::description::Split>> = vec![{}];\n\
+                 {omit_empty_root_set}    \
+                 println!(\"{{}}\", nsh_core::element::description::describe_split(&sets, &splits));\n}}\n{}{split_fns}{HACK_USE}",
                 calls.join(", "),
                 splits.join(", "),
                 self.app_sets("")
@@ -4255,14 +4328,26 @@ incremental = false
             Some(root) => ("Some(app_root)", self.root_fn("", root)),
             None => ("None", String::new()),
         };
+        // MagicTutor fork: 配置了 headlessTestContext 时改调 runner_with_context 为无窗口测试注入独立应用上下文；退场条件：上游 nsh test 原生支持自定义上下文工厂后可移除。
+        let sets = self.sets();
+        let runner = match &self.headless_test_context {
+            Some(factory) => {
+                let krate = self
+                    .crates
+                    .first()
+                    .context("a test context needs a Rust crate")?
+                    .name();
+                format!("runner_with_context({sets}, {make_root}, {krate}::{factory})")
+            }
+            None => format!("runner({sets}, {make_root})"),
+        };
         write(
             &ws.join("test/main.rs"),
             &format!(
                 "//! The app's headless runner (`nsh test`): its test files and the apps\n\
                  //! they open, with `nsh/base` and the app's Rust components.\n\n\
                  fn main() -> std::process::ExitCode {{\n    \
-                 nsh_testing::runner({}, {make_root})\n}}\n{}{root_fn}{HACK_USE}",
-                self.sets(),
+                 nsh_testing::{runner}\n}}\n{}{root_fn}{HACK_USE}",
                 self.app_sets(""),
             ),
         )
@@ -4927,7 +5012,43 @@ opt-level = \"s\"
             manifest.push_str(&format!("\n[patch.crates-io]\n{crates_io}"));
         }
         manifest.push_str(&git_patches);
-        write(&path, &manifest)
+        // MagicTutor fork: 合并应用工作区与 nsh 源码仓的 Cargo [patch]（如本地 quickjs-jit-sys）写入生成的工作区 Cargo.toml；退场条件：上游自动透传工作区级 [patch] 后可移除。
+        let mut patches = nsh_cargo::WorkspacePatches::default();
+        for root in &self.patch_roots {
+            patches.merge(nsh_cargo::WorkspacePatches::read(root)?)?;
+        }
+        if let Some(source) = self.nsh.source() {
+            patches = patches.with_defaults(nsh_cargo::WorkspacePatches::read(source)?);
+        }
+        write(&path, &patches.append_to(&manifest)?)
+    }
+
+    // MagicTutor fork: 通过 cargo metadata 解析应用 crate 所属真实 workspace 根，用于读取应用级 [patch]；退场条件：上游原生同步应用 workspace [patch] 后可移除。
+    /// Explicit app roots override source defaults; each real Cargo root is
+    /// resolved by Cargo, including workspace members outside its directory.
+    fn application_roots(crates: &[AppCrate]) -> anyhow::Result<Vec<PathBuf>> {
+        let mut roots = BTreeSet::new();
+        for app in crates {
+            let output = app
+                .cargo("metadata")
+                .args(["--no-deps", "--format-version", "1"])
+                .output()
+                .context("read application workspace patches")?;
+            if !output.status.success() {
+                bail!(
+                    "cannot read application workspace patches: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let root = PathBuf::from(
+                metadata["workspace_root"]
+                    .as_str()
+                    .context("application workspace root")?,
+            );
+            roots.insert(dunce::canonicalize(root)?);
+        }
+        Ok(roots.into_iter().collect())
     }
 
     /// Writes the crate `<ws>/tui-host`: the terminal development host with
@@ -5243,12 +5364,13 @@ opt-level = \"s\"
                 .and_then(|identity| identity.id.clone());
             self.prepare_ios_link_in(&dir, kind, triple, package_id.as_deref(), &meta)?;
         }
+        let configured_target = self.target_dir()?;
         cmd.arg("build")
             .arg("--manifest-path")
             .arg(workspace.join("Cargo.toml"))
             .args(["-p", package])
             .args(extra)
-            .env("CARGO_TARGET_DIR", self.target_dir()?);
+            .env("CARGO_TARGET_DIR", &configured_target);
         if let Some(triple) = triple {
             cmd.args(["--target", triple]);
             if triple == "wasm32-unknown-unknown" {
@@ -5294,7 +5416,12 @@ opt-level = \"s\"
             path.push(artifact);
             path
         };
-        let path = place(self.target_dir()?);
+        // MagicTutor fork: Cargo wrapper 可能覆写目标目录，优先采用 Cargo 实际报告的 target_directory，避免命中旧目录里的陈旧二进制；退场条件：上游优先采用 cargo_target_directory_at 返回的实际目录后可移除。
+        let target = reported_target_or(
+            cargo_target_directory_at(workspace, Some(&configured_target)),
+            configured_target,
+        );
+        let path = place(target);
         // A cargo that keeps its own target directory (a wrapper ignoring
         // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
         // the generated workspace's own `target` (a cargo that always uses
@@ -5785,7 +5912,11 @@ impl RustApp {
     /// crate without the entry fails to build with a message saying what to
     /// add rather than "cannot find function", on the line of that crate.
     fn app_sets(&self, cfg: &str) -> String {
-        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>())
+        set_fns_with_root(
+            cfg,
+            &self.crates.iter().collect::<Vec<_>>(),
+            self.root.is_some(),
+        )
     }
 
     /// `app_components()`, for the generated code of the platform `key`
@@ -5844,28 +5975,58 @@ fn components_platform(dir: &str) -> Option<&'static str> {
 /// [`RustApp::app_sets`] for `crates`: a function per crate, and nsh's
 /// stand-in, or nothing for no crate.
 fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
+    set_fns_with_root(cfg, crates, false)
+}
+
+// MagicTutor fork: 允许纯 Rust 根的首个 crate 在未声明 #[native_module] 时回落为空 Registry，避免强制暴露无意义的 JS 模块；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+fn set_fns_with_root(cfg: &str, crates: &[&AppCrate], optional_root_set: bool) -> String {
     if crates.is_empty() {
         return String::new();
     }
     let mut code = String::new();
-    for krate in crates {
+    for (index, krate) in crates.iter().enumerate() {
+        let root_crate = index == 0 && optional_root_set;
         code.push_str(&format!(
             "\n/// The UI set of the crate {}: the entry `#[native_module(\"…\")]` makes in it.\n\
-             {cfg}fn {}() -> nsh_core::element::Registry {{\n    \
-             #[allow(unused_imports)]\n    use {}::*;\n    \
-             {ENTRY}() // the crate {} ({})\n}}\n",
+             {cfg}fn {}() -> nsh_core::element::Registry {{\n",
             krate.package,
             set_fn(krate),
+        ));
+        let indent = if root_crate {
+            code.push_str(&format!(
+                "    #[allow(dead_code)]\n    fn {ENTRY}() -> nsh_core::element::Registry {{\n        \
+                 nsh_core::element::Registry::new()\n    }}\n    {{\n"
+            ));
+            "        "
+        } else {
+            "    "
+        };
+        code.push_str(&format!(
+            "{indent}#[allow(unused_imports)]\n{indent}use {}::*;\n\
+             {indent}{ENTRY}() // the crate {} ({})\n",
             krate.name(),
             krate.package,
             krate.origin(),
         ));
+        if root_crate {
+            code.push_str("    }\n");
+        }
+        code.push_str("}\n");
     }
     code.push_str(&format!(
         "\n// Without the entry: nsh's stand-in, which fails the build saying what to add.\n\
          {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {ENTRY};\n"
     ));
     code
+}
+
+// MagicTutor fork: 复用 Rust 路径校验逻辑，用于校验 root、rootContext 与 headlessTestContext；退场条件：上游合并路径校验函数后可移除。
+fn is_rust_path(path: &str) -> bool {
+    path.split("::").all(|part| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 /// The parts of `krate`'s UI set, as `described` (the app's sets) has
@@ -5900,6 +6061,10 @@ fn root_fn(cfg: &str, krate: &str, root: &RootConfig) -> String {
         "nsh_core::element::Root::of::<{krate}::{}>()",
         root.component
     );
+    // MagicTutor fork: 将 nsh.json 中的 rootContext 工厂绑定到 Root::engine_context；退场条件：上游 RootConfig 原生支持 rootContext 后可移除。
+    if let Some(context) = &root.context {
+        make.push_str(&format!("\n        .engine_context({krate}::{context})"));
+    }
     if let Some(theme) = &root.theme {
         make.push_str(&format!(
             "\n        .tokens(\n            nsh_base::Theme::from_json(include_str!({:?}))\n                \
@@ -5985,10 +6150,20 @@ fn stamp(program: &Path) -> anyhow::Result<String> {
 /// of their describe program: a description of this nsh's format and
 /// version, one set per crate, each imported by a specifier of its own;
 /// and how each is split ([`SetSplit`], of the crates' own sets).
+#[cfg(test)]
 fn read_description(
     text: &str,
     crates: &[AppCrate],
     what: &str,
+) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
+    read_description_with_optional_root(text, crates, what, false)
+}
+
+fn read_description_with_optional_root(
+    text: &str,
+    crates: &[AppCrate],
+    what: &str,
+    optional_root_set: bool,
 ) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
     let description = Description::from_json(text)
         .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
@@ -5998,7 +6173,13 @@ fn read_description(
             description.nsh
         );
     }
-    if description.sets.len() != crates.len() {
+    // MagicTutor fork: 纯 Rust 根省略 #[native_module] 时允许描述结果比 crate 数少 1；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+    let described_crates = if optional_root_set && description.sets.len() + 1 == crates.len() {
+        &crates[1..]
+    } else {
+        crates
+    };
+    if description.sets.len() != described_crates.len() {
         bail!(
             "the description of {what} has {} UI sets for {} crates",
             description.sets.len(),
@@ -6020,7 +6201,7 @@ fn read_description(
             }
         })
         .collect();
-    check_specifiers(crates, &description.sets, &splits)?;
+    check_specifiers(described_crates, &description.sets, &splits)?;
     Ok((description.sets, splits))
 }
 
@@ -6136,7 +6317,16 @@ fn install_stripped(
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new(cargo())
+    cargo_target_directory_at(workspace, None)
+}
+
+// MagicTutor fork: 在携带指定 CARGO_TARGET_DIR 的环境中查询 Cargo 实际输出的 target_directory，避免包装器改写目录后命中陈旧产物；退场条件：上游 cargo_target_directory 支持传入目标目录探测后可移除。
+fn cargo_target_directory_at(workspace: &Path, target: Option<&Path>) -> Option<PathBuf> {
+    let mut command = Command::new(cargo());
+    if let Some(target) = target {
+        command.env("CARGO_TARGET_DIR", target);
+    }
+    let out = command
         .args([
             "metadata",
             "--format-version",
@@ -6151,6 +6341,12 @@ pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
         .filter(|out| out.status.success())?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     json.get("target_directory")?.as_str().map(PathBuf::from)
+}
+
+// MagicTutor fork: 优先采用 Cargo 实际报告的 target_directory，仅在查询失败时回退到请求目录；退场条件：上游统一采用权威 target_directory 后可移除。
+/// The actual build directory wins over a request the cargo wrapper ignored.
+fn reported_target_or(reported: Option<PathBuf>, configured: PathBuf) -> PathBuf {
+    reported.unwrap_or(configured)
 }
 
 /// The `cargo` to run: Cargo's own when it runs `nsh`, else the one on
@@ -7601,6 +7797,8 @@ mod tests {
                 ..Default::default()
             },
             shared: false,
+            headless_test_context: None,
+            patch_roots: Vec::new(),
         }
     }
 
@@ -7982,6 +8180,7 @@ mod tests {
                 .join(format!("nsh-rust-android-{package}-{}", std::process::id()));
             let root = RootConfig {
                 component: "App".into(),
+                context: None,
                 theme: None,
                 appearance: None,
                 app_id: None,
@@ -8285,6 +8484,7 @@ mod tests {
             "app_native",
             &super::RootConfig {
                 component: "App".into(),
+                context: None,
                 theme: Some("/app/theme.json".into()),
                 appearance: Some("dark".into()),
                 app_id: Some("com.example.app".into()),
@@ -8470,6 +8670,7 @@ mod tests {
             &[("app-native", dir.join("native"))],
             Some(super::RootConfig {
                 component: "App".into(),
+                context: None,
                 theme: None,
                 appearance: None,
                 app_id: None,
@@ -9946,6 +10147,7 @@ panic = \"abort\"
             ],
             Some(super::RootConfig {
                 component: "shell::Home".into(),
+                context: None,
                 theme: None,
                 appearance: None,
                 app_id: None,
@@ -10023,12 +10225,14 @@ panic = \"abort\"
             };
             assert!(code.contains(sets), "{dir}: no {sets:?} in\n{code}");
             // Each crate's entry in its own function; one stand-in.
-            for (name, package) in [("app_charts", "charts"), ("app_app_storage", "app-storage")] {
-                let set = format!(
-                    "fn set_{name}() -> nsh_core::element::Registry {{\n    #[allow(unused_imports)]\n    use {name}::*;\n    __nsh_native_module() // the crate {package} (nsh.json \"rust\")\n}}"
-                );
-                assert!(code.contains(&set), "{dir}: no {set:?} in\n{code}");
-            }
+            let charts_set = if dir != "describe" {
+                "fn set_app_charts() -> nsh_core::element::Registry {\n    #[allow(dead_code)]\n    fn __nsh_native_module() -> nsh_core::element::Registry {\n        nsh_core::element::Registry::new()\n    }\n    {\n        #[allow(unused_imports)]\n        use app_charts::*;\n        __nsh_native_module() // the crate charts (nsh.json \"rust\")\n    }\n}"
+            } else {
+                "fn set_app_charts() -> nsh_core::element::Registry {\n    #[allow(unused_imports)]\n    use app_charts::*;\n    __nsh_native_module() // the crate charts (nsh.json \"rust\")\n}"
+            };
+            assert!(code.contains(charts_set), "{dir}: no {charts_set:?} in\n{code}");
+            let storage_set = "fn set_app_app_storage() -> nsh_core::element::Registry {\n    #[allow(unused_imports)]\n    use app_app_storage::*;\n    __nsh_native_module() // the crate app-storage (nsh.json \"rust\")\n}";
+            assert!(code.contains(storage_set), "{dir}: no {storage_set:?} in\n{code}");
             assert_eq!(
                 code.matches("no_native_module as __nsh_native_module;")
                     .count(),
@@ -10123,7 +10327,8 @@ panic = \"abort\"
         // Each set made whole and of its parts, which are kept when they
         // register the same.
         assert!(
-            describe.contains("describe_split(&[set_app_charts, set_app_app_storage], &[split_app_charts, split_app_app_storage])"),
+            describe.contains("let mut sets: Vec<fn() -> nsh_core::element::Registry> = vec![set_app_charts, set_app_app_storage];")
+                && describe.contains("describe_split(&sets, &splits)"),
             "{describe}"
         );
         assert!(

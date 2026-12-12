@@ -262,12 +262,20 @@ pub(crate) struct AppConfig {
     /// The app's Rust crate: its builds are the app's own (`rust_app.rs`).
     #[serde(default, rename = "rust")]
     _rust: Option<serde_json::Value>,
+    // MagicTutor fork: 声明 headlessTestContext 字段以免 nsh.json 校验将其报为未知键；退场条件：上游 nsh.json 支持无窗口测试上下文工厂后可移除。
+    /// Read by `rust_app.rs` for the generated headless runner.
+    #[serde(default, rename = "headlessTestContext")]
+    _headless_test_context: Option<serde_json::Value>,
     /// The app's nshm, resolved and linked by `nshm/`.
     #[serde(default, rename = "dependencies")]
     _dependencies: Option<serde_json::Value>,
     /// A Rust app's root component in its crate (`rust_app::RootConfig`).
     #[serde(default, rename = "root")]
     _root: Option<serde_json::Value>,
+    // MagicTutor fork: 声明 rootContext 字段以免 nsh.json 校验将其报为未知键；退场条件：上游 nsh.json 支持 Rust 根默认引擎上下文工厂后可移除。
+    /// A Rust root's default engine context factory (`rust_app::RootConfig`).
+    #[serde(default, rename = "rootContext")]
+    _root_context: Option<serde_json::Value>,
     /// What the web's packages add to the page (`web.rs`).
     #[serde(default)]
     pub(crate) web: WebConfig,
