@@ -90,6 +90,16 @@ pub(super) fn trace_back(mut p: Painter, points: &[Point<Points>], curve: Curve)
     p
 }
 
+fn runs<'a>(
+    points: &'a [Point<Points>],
+    breaks: &'a [usize],
+) -> impl Iterator<Item = &'a [Point<Points>]> {
+    std::iter::once(0)
+        .chain(breaks.iter().copied())
+        .zip(breaks.iter().copied().chain(std::iter::once(points.len())))
+        .map(|(start, end)| &points[start..end])
+}
+
 /// The props of [`Line`].
 #[derive(Debug, Clone, PartialEq, Props)]
 #[props(generic)]
@@ -112,6 +122,10 @@ pub struct LineProps {
     /// curve, as `gpui-base`'s), `"linear"` or `"stepAfter"`.
     #[prop(default)]
     pub curve: Prop<Curve>,
+    // MagicTutor fork: 支持 connect_gaps=false 时在缺失数据点处断开折线为多段独立曲线；退场条件：上游 Line 原生支持 connect_gaps。
+    /// Connect across missing points. Set false to draw separate runs on either side.
+    #[prop(default = true)]
+    pub connect_gaps: Prop<bool>,
     /// A dot on every point (`gpui-base`'s `dot`): the `dot` part.
     #[prop(default)]
     pub dot: Prop<bool>,
@@ -148,7 +162,8 @@ pub struct LineProps {
 /// A series of a [`Plot`](super::Plot) drawn as a line through its points
 /// (`gpui-base`'s `Line`): one point per row with a value, placed by the
 /// plot's scales, the rows without one skipped (as `gpui-base` skips
-/// them), a smooth curve unless `curve` says otherwise. It strokes with its
+/// them), a smooth curve unless `curve` says otherwise. When `connectGaps` is false,
+/// missing rows split the line into separate runs. It strokes with its
 /// paint properties (`stroke-*` classes, `strokeWidth`, `strokeDasharray`;
 /// inherited from the plot as CSS inherits them), `currentColor` where none
 /// is set (with `color`, its category's color of the plot's `colorScale`
@@ -160,6 +175,13 @@ pub struct LineProps {
 pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let plot = PlotContext::of("Line");
     let curve = props.curve;
+    let breaks = move |series: Series| {
+        if props.connect_gaps.get() {
+            Default::default()
+        } else {
+            series.breaks.get()
+        }
+    };
     let hover_dot = HoverDot {
         class: props.hover_dot_class,
         style: props.hover_dot_style,
@@ -187,10 +209,13 @@ pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 };
                 let height = plot.size.get().height.0;
                 STROKE_ROOM
-                    + series
-                        .points
-                        .with(|ps| reach(ps, curve.get(), height))
-                        .ceil()
+                    + series.points.with(|points| {
+                        let curve = curve.get();
+                        runs(points, &breaks(series))
+                            .map(|run| reach(run, curve, height))
+                            .fold(0.0, f32::max)
+                            .ceil()
+                    })
             },
             move |p, bleed| {
                 let p = p
@@ -204,12 +229,17 @@ pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     return p;
                 };
                 let points = series.points.get();
-                let Some(first) = points.first() else {
+                if points.is_empty() {
                     return p;
-                };
+                }
+                let breaks = breaks(series);
+                let curve = curve.get();
                 let p = plot.clip(p, bleed).begin_path();
                 plot.traced(p, true, Some(series.scale.get()), |p| {
-                    trace(p.move_to(first.x, first.y), &points, curve.get())
+                    runs(&points, &breaks).fold(p, |p, run| {
+                        let first = run[0];
+                        trace(p.move_to(first.x, first.y), run, curve)
+                    })
                 })
                 .stroke()
             },

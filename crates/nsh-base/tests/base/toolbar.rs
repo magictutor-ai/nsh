@@ -160,6 +160,71 @@ fn Formatting() -> impl IntoElement {
         .child(text(move || format!("align:{}", align.get())))
 }
 
+/// A toolbar whose middle button is the current value. Tab may enter at
+/// that selected item rather than treating an unrelated first command as
+/// the only possible focus target.
+#[component]
+fn SelectedEntry() -> impl IntoElement {
+    let pressed = signal(SharedString::from("none"));
+    view()
+        .child(
+            toolbar()
+                .focus_selected(true)
+                .child(
+                    button()
+                        .accessibility_label("First")
+                        .on_press(move || pressed.set("First".into()))
+                        .child(text("First")),
+                )
+                .child(
+                    button()
+                        .selected(true)
+                        .accessibility_label("Selected")
+                        .on_press(move || pressed.set("Selected".into()))
+                        .child(text("Selected")),
+                ),
+        )
+        .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
+#[component]
+fn PreferredEntry() -> impl IntoElement {
+    let pressed = signal(SharedString::from("none"));
+    view()
+        .child(
+            toolbar()
+                .focus_selected(true)
+                .child(
+                    button()
+                        .selected(true)
+                        .accessibility_label("Selected")
+                        .on_press(move || pressed.set("Selected".into()))
+                        .child(text("Selected")),
+                )
+                .child(
+                    button()
+                        .toolbar_focus_entry(true)
+                        .disabled(true)
+                        .accessibility_label("Unavailable")
+                        .child(text("Unavailable")),
+                )
+                .child(
+                    button()
+                        .toolbar_focus_entry(true)
+                        .accessibility_label("Entry")
+                        .on_press(move || pressed.set("Entry".into()))
+                        .child(text("Entry")),
+                ),
+        )
+        .child(
+            button()
+                .accessibility_label("After")
+                .on_press(move || pressed.set("After".into()))
+                .child(text("After")),
+        )
+        .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
 /// Tab from Before into the toolbar.
 fn enter(app: &mut Headless) {
     app.press_key("tab").unwrap();
@@ -200,6 +265,28 @@ fn tab_enters_at_the_first_enabled_item_and_leaves_in_one_step() {
     app.press_key("right").unwrap();
     app.press_key("tab").unwrap();
     press_focused(&mut app, "After");
+}
+
+#[test]
+fn tab_enters_at_the_selected_item_when_the_toolbar_requests_it() {
+    let mut app = start::<SelectedEntry>();
+    app.press_key("tab").unwrap();
+    press_focused(&mut app, "Selected");
+}
+
+#[test]
+fn preferred_toolbar_entry_has_its_own_focus_and_selection() {
+    let mut app = start::<PreferredEntry>();
+    assert_eq!(app.screen().selected("label:Entry"), Ok(false));
+    assert_eq!(app.screen().selected("label:Selected"), Ok(true));
+    app.press_key("tab").unwrap();
+    press_focused(&mut app, "Entry");
+    assert_eq!(app.screen().selected("label:Entry"), Ok(false));
+    app.press_key("left").unwrap();
+    app.press_key("tab").unwrap();
+    press_focused(&mut app, "After");
+    app.press_key("shift+tab").unwrap();
+    press_focused(&mut app, "Selected");
 }
 
 #[test]
@@ -507,6 +594,41 @@ fn a_button_as_a_popups_trigger_opens_it_and_is_one_item() {
     app.press_key("left").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:pressed:P,P,Z,A").unwrap();
+}
+
+/// A button that opens a nested surface can opt into taking the toolbar's
+/// keyboard entry and focus on a pointer press.
+#[component]
+fn FocusOnPressButton() -> impl IntoElement {
+    let around = element_ref();
+    let second = element_ref();
+    let focused = signal(false);
+    around.on_focus_in(move || focused.set(true));
+    view()
+        .child(
+            view().element_ref(&around).child(
+                toolbar().child(button().child(text("First"))).child(
+                    button()
+                        .element_ref(&second)
+                        .focus_on_press(true)
+                        .child(text("Second")),
+                ),
+            ),
+        )
+        .child(text(move || {
+            if focused.get() {
+                "Second focused"
+            } else {
+                "Second unfocused"
+            }
+        }))
+}
+
+#[test]
+fn a_focus_on_press_button_enters_the_toolbar_for_the_surface_it_opens() {
+    let mut app = start::<FocusOnPressButton>();
+    app.press("text:Second").unwrap();
+    app.wait_for("text:Second focused").unwrap();
 }
 
 /// A toolbar of three buttons the app keeps in a keyed list, and a view

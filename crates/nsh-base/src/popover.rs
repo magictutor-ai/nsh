@@ -75,6 +75,10 @@ pub struct PopoverProps {
     /// What opens it: pressing it toggles the popover, and the popover is
     /// placed against it.
     pub trigger: Prop<Option<Slot>>,
+    /// A pointer press on the trigger makes it the toolbar's keyboard
+    /// entry and focuses it, so a closed popover returns the focus to it.
+    #[prop(default)]
+    pub focus_trigger_on_press: Prop<bool>,
     /// The content, made on each opening.
     #[prop(lazy)]
     pub children: Prop<Children>,
@@ -189,7 +193,13 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                 .on_press(move || {
                     change(!open.get_untracked(), OpenChangeReason::TriggerPress);
                 });
-            bar_trigger(around.clone(), trigger, anchor)
+            // MagicTutor fork: 透传 focus_trigger_on_press 至 bar_trigger，使指针点击触发器时同步设为工具栏焦点入口；退场条件：上游 Popover/bar_trigger 原生支持 focus_trigger_on_press。
+            bar_trigger(
+                around.clone(),
+                trigger,
+                anchor,
+                props.focus_trigger_on_press.get_untracked(),
+            )
         }))
         .child(when(
             move || presence.mounted(),
@@ -222,6 +232,8 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
+                    // MagicTutor fork: 退出动画期间冻结弹层位置，防止关闭触发锚点布局重排导致浮层跳动；退场条件：上游 Overlay 退出期间原生保持位置。
+                    .hold_position(move || presence.ending())
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })

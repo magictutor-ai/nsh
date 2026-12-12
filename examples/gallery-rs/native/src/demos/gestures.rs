@@ -168,7 +168,9 @@ fn Transformable() -> impl IntoElement {
                             drag.set(e.translation.x.0.hypot(e.translation.y.0).round());
                         })
                         .on_pinch_end(move |e: &GestureEvent| pinched.set(e.value))
-                        .on_rotation_end(move |e: &GestureEvent<Radians>| turned.set(e.value.0))
+                        .on_rotation_end(move |e: &GestureEvent<Radians>| {
+                            turned.set(e.value.to_degrees())
+                        })
                         .bind_translate_x(&x)
                         .bind_translate_y(&y)
                         .bind_scale(&scale)

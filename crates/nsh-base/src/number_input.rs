@@ -72,6 +72,8 @@ pub struct NumberInputProps {
     /// The style of the decrement button, over `decrementButtonClass`.
     #[prop(default)]
     pub decrement_button_style: Prop<Style>,
+    /// Stable identifier of the decrement pointer control.
+    pub decrement_button_test_id: Prop<Option<SharedString>>,
     /// The content of the decrement button: a minus sign, an icon.
     pub decrement_button: Prop<Option<Slot>>,
     /// The Tailwind classes of the increment button; as the decrement's,
@@ -80,6 +82,8 @@ pub struct NumberInputProps {
     /// The style of the increment button, over `incrementButtonClass`.
     #[prop(default)]
     pub increment_button_style: Prop<Style>,
+    /// Stable identifier of the increment pointer control.
+    pub increment_button_test_id: Prop<Option<SharedString>>,
     /// The content of the increment button: a plus sign, an icon.
     pub increment_button: Prop<Option<Slot>>,
     /// The Tailwind classes of the column that holds both buttons with
@@ -378,7 +382,8 @@ impl Ctl {
 #[component(methods = NumberInputApi)]
 pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl IntoElement {
     let initial = props.value.get_untracked().filter(|v| v.is_finite());
-    let controlled = initial.is_some();
+    // MagicTutor fork: 区分绑定响应式 Prop 与初始 None（支持受控清空态）并为增减按钮暴露稳定 test_id；退场条件：上游 NumberInput 使用 Prop::is_bound 判断受控态并提供按钮 test_id。
+    let controlled = props.value.is_bound() || initial.is_some();
     let start = if controlled {
         initial
     } else {
@@ -470,19 +475,22 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
     // software keyboard comes up on a press). Screen readers step the field
     // itself, so the buttons are hidden from them.
     let button = move |nudge: Nudge| {
-        let (class, style, content) = match nudge {
+        let (class, style, content, test_id) = match nudge {
             Nudge::Up => (
                 props.increment_button_class,
                 props.increment_button_style,
                 props.increment_button,
+                props.increment_button_test_id,
             ),
             _ => (
                 props.decrement_button_class,
                 props.decrement_button_style,
                 props.decrement_button,
+                props.decrement_button_test_id,
             ),
         };
         view()
+            .test_id_with(test_id)
             .focusable(false)
             .accessibility_elements_hidden(true)
             .disabled(move || !ctl.can_step(nudge))

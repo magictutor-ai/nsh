@@ -324,6 +324,8 @@ pub struct EmojiPickerProps {
     /// highlight.
     #[prop(default = true)]
     pub searchable: Prop<bool>,
+    /// The search field's test identifier, independent of the query.
+    pub search_test_id: Prop<Option<SharedString>>,
     /// The search field's placeholder.
     pub placeholder: Prop<Option<SharedString>>,
     /// The search field takes the keyboard focus once shown (`Input`'s
@@ -369,6 +371,9 @@ pub struct EmojiPickerProps {
     /// too (`fontSize`), which the emoji inherits.
     #[prop(default)]
     pub item_style: Prop<TextPartStyle>,
+    /// A prefix for each cell's stable identifier: the section and base
+    /// emoji follow it, independent of the display name, skin tone or row.
+    pub item_id_prefix: Prop<Option<SharedString>>,
     /// The classes of each group's header.
     pub group_class: Prop<Option<SharedString>>,
     /// The inline style of each group's header, over its classes: its text
@@ -853,6 +858,7 @@ struct Parts {
     row_style: Prop<Style>,
     item_class: Prop<Option<SharedString>>,
     item_style: Prop<TextPartStyle>,
+    item_id_prefix: Prop<Option<SharedString>>,
     group_class: Prop<Option<SharedString>>,
     group_style: Prop<TextPartStyle>,
     group_labels: Prop<EmojiGroupLabels>,
@@ -1212,6 +1218,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
                 .child(props.search_prefix.place(|e| e))
                 .child(
                     input()
+                        .test_id_with(props.search_test_id)
                         .element_ref(&field)
                         .value(move || query_of(props.query, own_query))
                         .placeholder(move || {
@@ -1257,6 +1264,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
         row_style: props.row_style,
         item_class: props.item_class,
         item_style: props.item_style,
+        item_id_prefix: props.item_id_prefix,
         group_class: props.group_class,
         group_style: props.group_style,
         group_labels: props.group_labels,
@@ -1370,6 +1378,12 @@ fn cells_row(p: Picker, entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         Some(Row::Cells { start, len, .. }) => (start as usize, len as usize),
         _ => (0, 0),
     });
+    let section = computed(move || match entry.get() {
+        Some(Row::Cells { section, .. }) => p
+            .shown
+            .with(|s| s.0.sections.get(section as usize).map(|&(group, _)| group)),
+        _ => None,
+    });
     view()
         .flex_row()
         .app_class(parts.row_class)
@@ -1383,14 +1397,20 @@ fn cells_row(p: Picker, entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         .child(dynamic(move || {
             let columns = parts.columns.get().max(1) as usize;
             (0..columns)
-                .map(|column| cell(p, span, column, parts))
+                .map(|column| cell(p, span, section, column, parts))
                 .collect::<Vec<_>>()
         }))
         .into_element()
 }
 
 /// Cell `column` of a row spanning cells `span`.
-fn cell(p: Picker, span: Memo<(usize, usize)>, column: usize, parts: Parts) -> AnyElement {
+fn cell(
+    p: Picker,
+    span: Memo<(usize, usize)>,
+    section: Memo<Option<EmojiGroupId>>,
+    column: usize,
+    parts: Parts,
+) -> AnyElement {
     let at = computed(move || {
         let (start, len) = span.get();
         (column < len).then_some(start + column)
@@ -1419,6 +1439,33 @@ fn cell(p: Picker, span: Memo<(usize, usize)>, column: usize, parts: Parts) -> A
         .role(AccessibilityRole::Option)
         .focusable(false)
         .label(label)
+        // MagicTutor fork: 按范围与码点为表情单元格暴露稳定 test_id 并同步选中无障碍态，供 CUA 自动化精确定位；退场条件：上游 EmojiPicker 原生支持 item_id_prefix/search_test_id 与选中态。
+        .when(parts.item_id_prefix.with_untracked(Option::is_some), |v| {
+            v.test_id_with(move || {
+                let (Some(prefix), Some(emoji)) = (parts.item_id_prefix.get(), emoji.get()) else {
+                    return None;
+                };
+                let base = catalog().and_then(|catalog| catalog.emoji.get(emoji as usize))?;
+                let scope = if p.searching.get() {
+                    "search"
+                } else if section.get() == Some(EmojiGroupId::Recent) {
+                    "recent"
+                } else {
+                    "group"
+                };
+                let codepoints = base
+                    .emoji
+                    .chars()
+                    .map(|ch| format!("{:x}", u32::from(ch)))
+                    .collect::<Vec<_>>()
+                    .join("-");
+                Some(format!("{prefix}-{scope}-{codepoints}").into())
+            })
+        })
+        .accessibility_state(move || AccessibilityState {
+            selected: highlighted.get(),
+            ..Default::default()
+        })
         .accessibility_elements_hidden(absent)
         .style_when(absent, |s| s.invisible())
         .project_focused(highlighted)

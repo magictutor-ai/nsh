@@ -12,13 +12,14 @@
 use std::time::Duration;
 
 use nsh_core::{
-    NodeId, ScrollbarSetting,
+    AccessibilityActionDef, AccessibilityValue, NodeId, ScrollbarSetting,
     element::{
         AnyValue, BuiltInScrollbar, ElementRef, JsHost, JsIn, JsOwned, JsValue, ModuleCx, NodeRef,
         PropError, ScrollEvent, ScrollbarThemeValue, Style, TsTypes, from_json,
         set_builtin_scrollbars,
     },
     geometry::{Along, Axis},
+    keymap::{Key, Keystroke},
     prelude::*,
     time::{Instant, now},
 };
@@ -275,6 +276,8 @@ struct Ctl {
     over_track: Signal<bool>,
     /// The pointer is over the thumb.
     over_thumb: Signal<bool>,
+    // MagicTutor fork: 追踪滚动条键盘聚焦态，使聚焦期间保持可见并支持方向键/翻页与无障碍增减动作；退场条件：上游 Scrollbar 原生支持键盘与 AX Scrollbar 交互。
+    focused: Signal<bool>,
     drag: Signal<Option<Drag>>,
     /// When the bar hides, unless activity comes first: one timer runs at a
     /// time and waits again while activity has moved this on (scrolling
@@ -367,6 +370,44 @@ impl Ctl {
         self.metrics.set(Some(ScrollEvent { offset: to, ..now }));
     }
 
+    // MagicTutor fork: 滚动条键盘导航（方向键/PageUp/PageDown/Home/End）与 AX increment/decrement 支持；退场条件：上游 Scrollbar 原生支持键盘与 AX 操作。
+    fn keyboard_capture(self) -> KeyCapture {
+        let axis = match self.axis {
+            Axis::Vertical => [Key::Up, Key::Down],
+            Axis::Horizontal => [Key::Left, Key::Right],
+        };
+        KeyCapture::keys(
+            axis.into_iter()
+                .chain([Key::Home, Key::End, Key::PageUp, Key::PageDown])
+                .map(|key| Keystroke {
+                    key,
+                    modifiers: Default::default(),
+                }),
+        )
+    }
+
+    fn move_by_key(self, name: &str) {
+        let Some((viewport, _, offset)) = untracked(|| self.along()) else {
+            return;
+        };
+        let max = untracked(|| self.range());
+        let to = match (self.axis, name) {
+            (_, "decrement") | (Axis::Vertical, "ArrowUp") | (Axis::Horizontal, "ArrowLeft") => {
+                offset - 40.0
+            }
+            (_, "increment") | (Axis::Vertical, "ArrowDown") | (Axis::Horizontal, "ArrowRight") => {
+                offset + 40.0
+            }
+            (_, "PageUp") => offset - viewport,
+            (_, "PageDown") => offset + viewport,
+            (_, "Home") => 0.0,
+            (_, "End") => max,
+            _ => return,
+        };
+        self.scroll_to(to.clamp(0.0, max));
+        self.touch();
+    }
+
     /// Something kept the bar shown: it hides `motion.idle` after the last.
     fn touch(self) {
         if !self.active.get_untracked() {
@@ -406,6 +447,7 @@ impl Ctl {
         // The pointer reaches a hidden bar only where hover shows it
         // (`pointer_events` below).
         self.mode.get() == ScrollbarMode::Always
+            || self.focused.get()
             || self.drag.get().is_some()
             || self.over_track.get()
             || self.active.get()
@@ -558,6 +600,7 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
         active: signal(false),
         over_track: signal(false),
         over_thumb: signal(false),
+        focused: signal(false),
         drag: signal(None),
         deadline: stored(None),
         opacity: animated_value(0.0),
@@ -616,6 +659,20 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
     // The track's thickness across the axis: how far a sliding entrance
     // starts off its edge.
     let thickness = animated_value(0.0);
+    // MagicTutor fork: 有命名且可滚动的滚动条作为独立无障碍 Scrollbar 控件暴露，支持点击聚焦、AX Value/Actions 与键盘翻页；退场条件：上游 Scrollbar 原生提供完整无障碍与键盘支持。
+    let is_control = move || {
+        ctl.scrolls()
+            && props
+                .accessibility_label
+                .get()
+                .is_some_and(|label| !label.trim().is_empty())
+    };
+    let track = element_ref();
+    let focus = move || {
+        if untracked(is_control) {
+            track.focus();
+        }
+    };
     let thumb = view()
         .flex_1()
         .on_mouse_enter(move |_: &MouseEvent| ctl.over_thumb.set(true))
@@ -623,7 +680,10 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
         .claim_touches(TouchClaim::on_start().ask(|request: &ClaimRequest| request.claim()))
         // A scroll view around it does not take the drag over.
         .keep_touches(true)
-        .on_responder_grant(move |_: &ResponderEvent| ctl.press_thumb())
+        .on_responder_grant(move |_: &ResponderEvent| {
+            focus();
+            ctl.press_thumb();
+        })
         .on_responder_move(move |e: &ResponderEvent| ctl.drag_by(e.gesture.delta.along(axis).0))
         .on_responder_release(move |_: &ResponderEvent| ctl.release())
         .on_responder_terminate(move |_: &ResponderEvent| ctl.release())
@@ -665,7 +725,13 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
             ctl.rail.set(frame.size.along(axis).0);
         })
         .child(holder);
+    let capture = ctl.keyboard_capture();
+    let action = |name: &str| AccessibilityActionDef {
+        name: name.into(),
+        label: None,
+    };
     view()
+        .element_ref(&track)
         .group()
         // The slide in and out stays inside the track, as `gpui-base`'s
         // bar does inside its scroll area.
@@ -674,7 +740,44 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
             Axis::Vertical => v.flex_col(),
             Axis::Horizontal => v.flex_row(),
         })
+        .accessible(is_control)
+        .accessibility_elements_hidden(move || !is_control())
+        .focusable(is_control)
+        .role(AccessibilityRole::Scrollbar)
         .optional_label(move || props.accessibility_label.get())
+        .accessibility_value(move || {
+            if !is_control() {
+                return None;
+            }
+            let (_, _, offset) = ctl.along()?;
+            let max = ctl.range();
+            Some(AccessibilityValue {
+                min: Some(0.0),
+                max: Some(max),
+                now: Some(offset.clamp(0.0, max)),
+                text: None,
+            })
+        })
+        .accessibility_actions(vec![action("increment"), action("decrement")])
+        .on_accessibility_action(move |name: &str| {
+            if untracked(is_control) {
+                ctl.move_by_key(name);
+            }
+        })
+        .capture_keys(move || {
+            if is_control() {
+                capture.clone()
+            } else {
+                KeyCapture::None
+            }
+        })
+        .on_key_down(move |event: &KeyEvent| {
+            if event.default_prevented && untracked(is_control) {
+                ctl.move_by_key(event.key.as_str());
+            }
+        })
+        .on_focus(move || ctl.focused.set(true))
+        .on_blur(move || ctl.focused.set(false))
         .on_layout(move |frame: &Bounds<Points>| {
             let across = match axis {
                 Axis::Vertical => frame.size.width,
@@ -686,7 +789,10 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
         .on_mouse_leave(move |_: &MouseEvent| ctl.hover_track(false))
         .claim_touches(TouchClaim::on_start().ask(|request: &ClaimRequest| request.claim()))
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| ctl.press_track(e.location))
+        .on_responder_grant(move |e: &ResponderEvent| {
+            focus();
+            ctl.press_track(e.location);
+        })
         .on_responder_move(move |e: &ResponderEvent| ctl.drag_by(e.gesture.delta.along(axis).0))
         .on_responder_release(move |_: &ResponderEvent| ctl.release())
         .on_responder_terminate(move |_: &ResponderEvent| ctl.release())

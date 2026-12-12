@@ -66,7 +66,13 @@ pub(crate) enum Pattern {
     /// column) the previous and next item, Home and End the first and
     /// last; the other pair is left to the items (a menu's trigger opens
     /// it with Down). Tab comes back to the item the focus last left.
-    Toolbar(Axis),
+    // MagicTutor fork: 扩展 Pattern::Toolbar 支持 focus_selected（单值工具栏优先从已选中/按下项进入键盘焦点）；退场条件：上游 Roving 原生支持 Toolbar focus_selected。
+    Toolbar {
+        axis: Axis,
+        /// Enter at a selected or pressed item when no item holds or last
+        /// held the keyboard focus.
+        focus_selected: bool,
+    },
 }
 
 /// A group's keys: each keystroke, whether a held key repeats it, and where
@@ -124,6 +130,8 @@ struct Item {
     node: ElementRef,
     /// Selected or checked.
     current: Option<Memo<bool>>,
+    // MagicTutor fork: 允许工具栏内按钮声明自身为首选键盘焦点入口（toolbar_focus_entry）；退场条件：上游 Roving 原生支持显式入口项。
+    toolbar_focus_entry: Option<Memo<bool>>,
     disabled: Memo<bool>,
     /// Whether it is the stop: what its view reads.
     is_stop: Signal<bool>,
@@ -141,6 +149,12 @@ impl Item {
     /// Whether the item is current (selected or checked), false once disposed.
     fn is_current(&self) -> bool {
         self.current.is_some_and(|c| c.try_get().unwrap_or(false))
+    }
+
+    /// Whether the item asks to be the toolbar's initial keyboard entry.
+    fn is_toolbar_focus_entry(&self) -> bool {
+        self.toolbar_focus_entry
+            .is_some_and(|entry| entry.try_get().unwrap_or(false))
     }
 }
 
@@ -169,7 +183,14 @@ impl Roving {
         let changed = signal(0u64);
         let focus = signal(None::<u64>);
         let last = signal(None::<u64>);
-        let toolbar = matches!(pattern, Pattern::Toolbar(_));
+        let toolbar = matches!(pattern, Pattern::Toolbar { .. });
+        let focus_selected = matches!(
+            pattern,
+            Pattern::Toolbar {
+                focus_selected: true,
+                ..
+            }
+        );
         let stop = {
             let items = items.clone();
             computed(move || {
@@ -186,6 +207,19 @@ impl Roving {
                         && enabled(key)
                     {
                         return Some(key);
+                    }
+                    // MagicTutor fork: 工具栏尚无历史焦点时，优先落到声明了 toolbar_focus_entry 的首个可用项，其次在 focus_selected 模式下落到当前选中项；退场条件：上游 Roving 原生支持该优先级。
+                    if let Some(item) = items
+                        .iter()
+                        .find(|i| i.is_toolbar_focus_entry() && !i.is_disabled())
+                    {
+                        return Some(item.key);
+                    }
+                    if focus_selected
+                        && let Some(item) =
+                            items.iter().find(|i| i.is_current() && !i.is_disabled())
+                    {
+                        return Some(item.key);
                     }
                 } else if let Some(item) = items.iter().find(|i| i.is_current() && !i.is_disabled())
                 {
@@ -276,10 +310,16 @@ impl Roving {
         let keys = match pattern {
             Pattern::Tabs(Some(Axis::Horizontal))
             | Pattern::Toggles(Some(Axis::Horizontal))
-            | Pattern::Toolbar(Axis::Horizontal) => ROW_KEYS,
+            | Pattern::Toolbar {
+                axis: Axis::Horizontal,
+                ..
+            } => ROW_KEYS,
             Pattern::Tabs(Some(Axis::Vertical))
             | Pattern::Toggles(Some(Axis::Vertical))
-            | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
+            | Pattern::Toolbar {
+                axis: Axis::Vertical,
+                ..
+            } => COLUMN_KEYS,
             Pattern::Tabs(None) | Pattern::Toggles(None) => TAB_KEYS,
             Pattern::Radios(None) => RADIO_KEYS,
             Pattern::Radios(Some(Axis::Horizontal)) => RADIO_ROW_KEYS,
@@ -302,6 +342,7 @@ impl Roving {
         self.register_memos(
             node,
             Some(computed(move || current.get())),
+            None,
             computed(move || disabled.get()),
             activate,
         )
@@ -311,6 +352,7 @@ impl Roving {
         &self,
         node: ElementRef,
         current: Option<Memo<bool>>,
+        toolbar_focus_entry: Option<Memo<bool>>,
         disabled: Memo<bool>,
         activate: impl Fn() + 'static,
     ) -> Member {
@@ -321,6 +363,7 @@ impl Roving {
             key,
             node,
             current,
+            toolbar_focus_entry,
             disabled,
             is_stop,
             activate: Rc::new(activate),
@@ -418,6 +461,15 @@ impl Member {
             self.focus.try_set(Some(self.key));
             self.last.try_set(Some(self.key));
         });
+    }
+
+    // MagicTutor fork: 指针按下时将该项设为工具栏焦点入口并主动聚焦，以便关闭嵌套浮层/抽屉后焦点准确回到原触发按钮；退场条件：上游 Roving 原生支持 focus_on_press。
+    /// Makes this item the toolbar's keyboard entry, then focuses it. An
+    /// item that opens a nested surface chooses this on press so that the
+    /// surface can return focus to the same control.
+    fn enter(&self, node: &ElementRef) {
+        self.focused();
+        node.focus();
     }
 
     /// The keyboard focus left the item (unless a key already moved it to
@@ -534,20 +586,73 @@ pub(crate) fn nested_bar(outer: Bar, disabled: Prop<bool>) -> Bar {
 /// stops of the keyboard focus, disabled with the bar too. Returns the view
 /// and its `disabled`, the item's own with the bar's. `current` makes it
 /// where Tab enters a toggle group on its own (a pressed toggle).
+// MagicTutor fork: 扩展 bar_item/bar_item_with_entry/bar_item_with_ref/bar_trigger 支持 focus_on_press、toolbar_focus_entry 与外部 ElementRef 复用；退场条件：上游 Roving 原生提供这些注册参数。
 pub(crate) fn bar_item<V: Interactive>(
     view: V,
     current: Option<Prop<bool>>,
     disabled: Prop<bool>,
+    focus_on_press: bool,
+) -> (V, Prop<bool>) {
+    bar_item_with_entry(view, current, disabled, focus_on_press, Prop::new(false))
+}
+
+pub(crate) fn bar_item_with_entry<V: Interactive>(
+    view: V,
+    current: Option<Prop<bool>>,
+    disabled: Prop<bool>,
+    focus_on_press: bool,
+    toolbar_focus_entry: Prop<bool>,
 ) -> (V, Prop<bool>) {
     let Some(bar) = bar() else {
         return (view, disabled);
     };
+    bar_item_with_node(
+        view,
+        current,
+        disabled,
+        focus_on_press,
+        Some(toolbar_focus_entry),
+        &element_ref(),
+        bar,
+    )
+}
+
+/// An item that needs the same ref for its own work and the toolbar's focus.
+pub(crate) fn bar_item_with_ref<V: Interactive>(
+    view: V,
+    disabled: Prop<bool>,
+    node: &ElementRef,
+) -> (V, Prop<bool>) {
+    let Some(bar) = bar() else {
+        return (view.element_ref(node), disabled);
+    };
+    bar_item_with_node(view, None, disabled, false, None, node, bar)
+}
+
+fn bar_item_with_node<V: Interactive>(
+    view: V,
+    current: Option<Prop<bool>>,
+    disabled: Prop<bool>,
+    focus_on_press: bool,
+    toolbar_focus_entry: Option<Prop<bool>>,
+    node: &ElementRef,
+    bar: Bar,
+) -> (V, Prop<bool>) {
     let all = bar.disabled;
     let disabled = computed(move || disabled.get() || all.try_get().unwrap_or(true));
     let current = current.map(|c| computed(move || c.get()));
-    let node = element_ref();
-    let item = bar.roving.register_memos(node, current, disabled, || {});
-    (member(view, &node, Some(item)), disabled.into())
+    let entry = toolbar_focus_entry.map(|e| computed(move || e.get()));
+    let item = bar
+        .roving
+        .register_memos(*node, current, entry, disabled, || {});
+    let view = member(view, node, Some(item));
+    let view = if focus_on_press {
+        let node = *node;
+        view.on_press(move || item.enter(&node))
+    } else {
+        view
+    };
+    (view, disabled.into())
 }
 
 /// Puts a popup's trigger in the bar around the popup, when there is one:
@@ -555,11 +660,21 @@ pub(crate) fn bar_item<V: Interactive>(
 /// its `trigger` slot) is one of the bar's items, whose node is the ref the
 /// popup anchors to, disabled with the bar. Read `bar` where the popup is
 /// made: the trigger's slot is placed in a region of the popup's own.
-pub(crate) fn bar_trigger<V: Interactive>(bar: Option<Bar>, view: V, node: ElementRef) -> V {
+pub(crate) fn bar_trigger<V: Interactive>(
+    bar: Option<Bar>,
+    view: V,
+    node: ElementRef,
+    focus_on_press: bool,
+) -> V {
     let Some(bar) = bar else {
         return view;
     };
     let disabled = bar.disabled;
-    let item = bar.roving.register_memos(node, None, disabled, || {});
-    member(view, &node, Some(item)).disabled(move || disabled.try_get().unwrap_or(true))
+    let item = bar.roving.register_memos(node, None, None, disabled, || {});
+    let view = member(view, &node, Some(item)).disabled(move || disabled.try_get().unwrap_or(true));
+    if focus_on_press {
+        view.on_press(move || item.enter(&node))
+    } else {
+        view
+    }
 }

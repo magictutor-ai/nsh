@@ -1101,6 +1101,9 @@ pub(crate) struct Parts {
     pub(crate) frame: DropdownFrame,
     pub(crate) list_class: Prop<Option<SharedString>>,
     pub(crate) list_style: Prop<Style>,
+    pub(crate) highlight_class: Prop<Option<SharedString>>,
+    pub(crate) highlight_style: Prop<Style>,
+    pub(crate) item_test_id_prefix: Prop<Option<SharedString>>,
     pub(crate) item_class: Prop<Option<SharedString>>,
     pub(crate) item_style: Prop<TextPartStyle>,
     pub(crate) group_class: Prop<Option<SharedString>>,
@@ -1263,6 +1266,83 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 .fold(Points::ZERO, Points::max)
         })
     };
+    // MagicTutor fork: 小列表（<=100 项）启用弹簧跟随高亮背景与交错入场动效，并暴露稳定项 test_id 前缀；退场条件：上游 Listbox 原生支持 highlight_class/highlight_style 与 item_test_id_prefix。
+    let h_class = parts.highlight_class;
+    let h_style = parts.highlight_style;
+    let use_highlight = !is_terminal()
+        && (h_class.with_untracked(Option::is_some)
+            || h_style.with_untracked(|s| *s != Style::default()))
+        && lb.items.with_untracked(|items| items.len() <= 100);
+    let body = if use_highlight {
+        let highlight = view()
+            .absolute()
+            .left_0()
+            .right_0()
+            .pointer_events(PointerEvents::None)
+            .accessibility_elements_hidden(true)
+            .follow(move || lb.active_row())
+            .style_when(move || lb.active_row().is_none(), |s| s.hidden())
+            .follow_transition(move || {
+                (!reduce_motion()).then_some(nsh_core::element::LayoutTransition::spring(
+                    nsh_core::element::Spring {
+                        stiffness: 350.0,
+                        damping: 35.0,
+                        ..nsh_core::element::Spring::default()
+                    },
+                ))
+            })
+            .app_class(h_class)
+            .inline_style(h_style);
+        let hooks_col = hooks.clone();
+        view()
+            .relative()
+            .flex_col()
+            .child(highlight)
+            .child(each(
+                move || {
+                    lb.shown.with(|s| {
+                        let total = s.rows.len();
+                        (0..total)
+                            .zip(s.keys.iter().cloned())
+                            .map(|(idx, key)| (idx, key, total))
+                            .collect::<Vec<_>>()
+                    })
+                },
+                |(_, key, _)| key.clone(),
+                move |item, _| {
+                    let (idx, total) = item.with_untracked(|(idx, _, total)| (*idx, *total));
+                    let row = row_at(lb, parts, hooks_col.clone(), move || {
+                        item.with(|(idx, _, _)| *idx)
+                    });
+                    if reduce_motion() {
+                        return row;
+                    }
+                    let step_ms = if total > 10 {
+                        33.0 * (10.0_f32 / total as f32).sqrt()
+                    } else {
+                        33.0
+                    };
+                    let enter = animated_value(0.0);
+                    let _ = enter.timing_with(
+                        1.0,
+                        nsh_core::element::Timing {
+                            duration_ms: 300.0,
+                            delay_ms: idx as f32 * step_ms,
+                            easing: Easing::Bezier(0.22, 1.0, 0.36, 1.0),
+                            frame_rate: None,
+                        },
+                    );
+                    view()
+                        .bind_opacity(&enter)
+                        .bind_translate_x(&enter.interpolate(&[0.0, 1.0], &[8.0, 0.0]))
+                        .child(row)
+                        .into_element()
+                },
+            ))
+            .into_element()
+    } else {
+        rows.into_element()
+    };
     let list = scroll()
         .role(AccessibilityRole::Listbox)
         .element_ref(&lb.listbox)
@@ -1275,7 +1355,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         .when(is_terminal(), |v| v.min_w(move || Length::from(widest())))
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
-        .child(rows);
+        .child(body);
     let empty = when(
         move || lb.shown.with(|s| s.rows.is_empty()),
         move || parts.empty.place(|e| e),
@@ -1309,7 +1389,16 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
 
 /// The row the list shows at `at`: a section's header or an item.
 fn row(lb: Listbox, parts: Parts, hooks: Hooks, at: Position) -> AnyElement {
-    let entry = computed(move || lb.shown.with(|s| s.rows.get(at.index()).cloned()));
+    row_at(lb, parts, hooks, move || at.index())
+}
+
+fn row_at(
+    lb: Listbox,
+    parts: Parts,
+    hooks: Hooks,
+    index: impl Fn() -> usize + 'static,
+) -> AnyElement {
+    let entry = computed(move || lb.shown.with(|s| s.rows.get(index()).cloned()));
     let header = computed(move || matches!(entry.get(), Some(Row::Header { .. })));
     dynamic(move || {
         if header.get() {
@@ -1418,6 +1507,14 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
     let custom = computed(move || !terminal && parts.render_item.with(Option::is_some));
     view()
         .role(AccessibilityRole::Option)
+        .test_id_with(move || {
+            let prefix = parts.item_test_id_prefix.get()?;
+            item.with(|entry| {
+                entry
+                    .as_ref()
+                    .map(|entry| format!("{prefix}{}", entry.value).into())
+            })
+        })
         .focusable(false)
         .disabled(disabled)
         .label(move || item.with(|i| i.as_ref().map(|i| i.title.clone()).unwrap_or_default()))

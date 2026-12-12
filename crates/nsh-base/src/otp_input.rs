@@ -344,7 +344,8 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             props.length.get_untracked() as usize,
             props.validation_type.get_untracked(),
         );
-        if next != shown {
+        let edited = next != shown;
+        if edited {
             typed.replace(next.clone());
             echoes.with(|echoes| {
                 if echoes.len() == ECHOES {
@@ -352,21 +353,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 }
                 echoes.push(next.clone());
             });
-            if code.controlled.get_untracked().is_none() {
-                code.own.set(next.clone().into());
-            }
-            if focused.get_untracked() {
-                blink.start(BLINK_PAUSE);
-            }
-            cx.emit(OtpInputEvent::Change(next.clone().into()));
-            if next.chars().count() == props.length.get_untracked() as usize {
-                cx.emit(OtpInputEvent::Complete(OtpInputCompleteEvent {
-                    value: next.clone().into(),
-                }));
-            }
         }
         if next == text {
-            field.set(next);
+            field.set(next.clone());
         } else if next != before {
             // The binding's last value differs: setting it sends it.
             field.set(next.clone());
@@ -376,11 +365,29 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             // changed nothing): the field's text goes there first, then
             // back, in a run of its own, so the field gets the code.
             field.set(text.to_owned());
+            let corrected = next.clone();
             let task = spawn(async move {
-                field.set(next.clone());
-                field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                field.set(corrected.clone());
+                field_ref.set_selection(utf16_len(&corrected), utf16_len(&corrected));
             });
             correction.replace(Some(task));
+        }
+        // MagicTutor fork: 先同步原生输入域状态再派发 Change/Complete 事件，避免 Rust 监听器同步清空受控验证码时被旧文本覆盖；退场条件：上游 OtpInput 调整为先更新原生 field 再 emit。
+        // Publish after the native field is up to date. In Rust a listener
+        // can clear its controlled code immediately (e.g. before PIN confirmation).
+        if edited {
+            if code.controlled.get_untracked().is_none() {
+                code.own.set(next.clone().into());
+            }
+            if focused.get_untracked() {
+                blink.start(BLINK_PAUSE);
+            }
+            cx.emit(OtpInputEvent::Change(next.clone().into()));
+            if next.chars().count() == props.length.get_untracked() as usize {
+                cx.emit(OtpInputEvent::Complete(OtpInputCompleteEvent {
+                    value: next.into(),
+                }));
+            }
         }
     };
 

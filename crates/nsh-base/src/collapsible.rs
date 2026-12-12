@@ -6,9 +6,23 @@
 use std::time::Duration;
 
 use nsh_core::{
-    element::{LayoutTransition, Spring},
+    element::{LayoutCurve, LayoutTransition, Spring, Timing},
     prelude::*,
 };
+
+fn timing_to_layout_transition(timing: Timing) -> LayoutTransition {
+    let curve = match timing.easing {
+        Easing::Linear => LayoutCurve::Linear,
+        Easing::EaseIn => LayoutCurve::EaseIn,
+        Easing::EaseOut => LayoutCurve::EaseOut,
+        Easing::EaseInOut => LayoutCurve::EaseInEaseOut,
+        Easing::Bezier(x1, y1, x2, y2) => LayoutCurve::bezier(x1, y1, x2, y2),
+        _ => LayoutCurve::EaseInEaseOut,
+    };
+    let mut t = LayoutTransition::new(curve, timing.duration_ms);
+    t.delay_ms = timing.delay_ms;
+    t
+}
 
 /// The reveal: the frames that the region's change moves in the commit
 /// that opens or closes it (its own, its content's, and what follows it)
@@ -48,6 +62,11 @@ pub struct CollapsibleProps {
     /// `spring_control`). Read when `open` changes; used only with
     /// `reveal`, and not with reduced motion.
     pub reveal_spring: Prop<Option<Spring>>,
+    // MagicTutor fork: 支持基于 Timing 曲线的折叠展开/收起布局动画（优先于 reveal_spring），对齐折叠面板动效规范；退场条件：上游 CollapsibleProps 原生支持 reveal_timing。
+    /// Timed easing curve for the reveal (`{ duration, easing, delay }`, as
+    /// `AnimatedValue.timing`'s). Overrides `reveal_spring` when `Some`;
+    /// used only with `reveal`, and not with reduced motion.
+    pub reveal_timing: Prop<Option<Timing>>,
     /// What expands: placed after the children while `open`, out of the
     /// tree otherwise. It is made once and kept, so what is inside keeps
     /// its state (an input's text, a scroll position) from one opening to
@@ -73,10 +92,11 @@ pub struct CollapsibleProps {
 pub fn Collapsible(props: CollapsibleProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let (open, reveal) = (props.open, props.reveal);
     let region = element_ref();
-    let mounted = follow_open(
+    let mounted = follow_open_with(
         open.into_reactive(),
         reveal.into_reactive(),
         props.reveal_spring.into_reactive(),
+        props.reveal_timing.into_reactive(),
         region,
     );
     let content = move || props.content.place(|content| content);
@@ -113,6 +133,16 @@ pub(crate) fn follow_open(
     spring: Reactive<Option<Spring>>,
     region: ElementRef,
 ) -> Signal<bool> {
+    follow_open_with(open, reveal, spring, Reactive::Static(None), region)
+}
+
+fn follow_open_with(
+    open: Reactive<bool>,
+    reveal: Reactive<bool>,
+    spring: Reactive<Option<Spring>>,
+    timing: Reactive<Option<Timing>>,
+    region: ElementRef,
+) -> Signal<bool> {
     let initial = untracked(|| open.get());
     // The content is in the tree: while open, and while a reveal closes.
     let mounted = signal(initial);
@@ -128,7 +158,10 @@ pub(crate) fn follow_open(
             let current = generation.get().wrapping_add(1);
             generation.replace(current);
             let animated = reveal.get() && !reduce_motion();
-            let motion = reveal_motion(spring.get());
+            let motion = timing
+                .get()
+                .map(timing_to_layout_transition)
+                .unwrap_or_else(|| reveal_motion(spring.get()));
             if animated {
                 region.animate_layout(motion);
             }

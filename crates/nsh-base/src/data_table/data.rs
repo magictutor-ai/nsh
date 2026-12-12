@@ -111,6 +111,7 @@ fn format_number(n: f64) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct DataTableRows {
     len: usize,
+    keys: Vec<SharedString>,
     /// Columns by the field of object rows they hold.
     named: Vec<Vec<Cell>>,
     names: FxHashMap<String, usize>,
@@ -138,6 +139,25 @@ impl DataTableRows {
             values.into_iter().map(|v| Cell::Text(v.as_ref().into())),
         );
         self
+    }
+
+    // MagicTutor fork: 支持零拷贝共享单元格文本 shared_texts 与稳定业务行键 row_keys（用于 cell:{row}:{key} test_id）；退场条件：上游 DataTableRows 原生支持 shared_texts 与 row_keys。
+    /// Already shared text, for a Rust app that keeps formatted cells across
+    /// live updates.
+    pub fn shared_texts(mut self, key: &str, values: impl IntoIterator<Item = Arc<str>>) -> Self {
+        self.set_column(key, values.into_iter().map(Cell::Text));
+        self
+    }
+
+    /// In order, optional stable domain identities for these data rows. They
+    /// follow the data when a recycled visual cell changes what it shows.
+    pub fn row_keys(mut self, keys: impl IntoIterator<Item = SharedString>) -> Self {
+        self.keys = keys.into_iter().take(self.len).collect();
+        self
+    }
+
+    pub(crate) fn row_key(&self, row: usize) -> Option<SharedString> {
+        self.keys.get(row).cloned()
     }
 
     /// The field `key` of the rows: `values` in order, a number each,
@@ -262,6 +282,7 @@ impl DataTableRows {
 impl PartialEq for DataTableRows {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len
+            && self.keys == other.keys
             && self.named == other.named
             && self.indexed == other.indexed
             && self.names == other.names

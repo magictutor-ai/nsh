@@ -473,6 +473,10 @@ pub struct TreeProps {
     /// The inline style of the list, over its classes.
     #[prop(default)]
     pub list_style: Prop<Style>,
+    // MagicTutor fork: 为虚拟化树节点暴露按 item.id 派生的稳定 test_id 前缀，重排或滚动回收后身份不变；退场条件：上游 TreeProps 原生支持 item_id_prefix。
+    /// Optional prefix for row test ids. A mounted row uses the item's own
+    /// id, so virtualization and reordering keep its identity.
+    pub item_id_prefix: Prop<Option<SharedString>>,
     /// The classes of each item's row: `selected:` while it is selected,
     /// `aria-expanded:` while it is expanded, `focus:` while the tree has
     /// the keyboard focus and the keys act on it (the selected row; the
@@ -677,6 +681,7 @@ struct TreeModel {
     /// The node whose row takes the screen reader's focus once it shows:
     /// a node that shows, cleared when the items change.
     a11y: Signal<Option<usize>>,
+    item_id_prefix: Prop<Option<SharedString>>,
     item_class: Prop<Option<SharedString>>,
     item_style: Prop<TextPartStyle>,
     render_item: Prop<Option<Renderer<TreeEntry>>>,
@@ -1027,6 +1032,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         focused,
         disabled: props.disabled,
         a11y,
+        item_id_prefix: props.item_id_prefix,
         item_class: props.item_class,
         item_style: props.item_style,
         render_item: props.render_item,
@@ -1132,6 +1138,16 @@ fn row(m: TreeModel, at: Position) -> AnyElement {
     let terminal = is_terminal();
     view()
         .role(AccessibilityRole::TreeItem)
+        .test_id_with(move || {
+            m.item_id_prefix.with(|prefix| {
+                prefix.as_ref().and_then(|prefix| {
+                    entry.with(|row| {
+                        row.as_ref()
+                            .map(|row| format!("{prefix}-{}", row.id).into())
+                    })
+                })
+            })
+        })
         .focusable(false)
         .disabled(disabled)
         .label(label)

@@ -2,7 +2,7 @@
 
 use nsh_core::{AccessibilityState, element::Style, prelude::*};
 
-use crate::roving::bar_item;
+use crate::roving::bar_item_with_entry;
 
 /// The props of [`Button`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -16,6 +16,10 @@ pub struct ButtonProps {
     /// The app owns the value and styles it.
     #[prop(default)]
     pub selected: Prop<bool>,
+    /// Prefer this button as the keyboard entry of its Toolbar before any
+    /// item has had focus.
+    #[prop(default)]
+    pub toolbar_focus_entry: Prop<bool>,
     /// The style while `selected` (and not disabled), as `selected:`
     /// classes.
     #[prop(default)]
@@ -25,6 +29,10 @@ pub struct ButtonProps {
     /// refuse them.
     #[prop(default)]
     pub busy: Prop<bool>,
+    /// Marks the button disabled for assistive technologies without blocking
+    /// keyboard focus (for interactive-disabled buttons with a tooltip reason).
+    #[prop(default)]
+    pub accessibility_disabled: Prop<bool>,
     /// Expanded or collapsed (ARIA's `aria-expanded`), for a button that
     /// opens something: `Some(true)` while what it opens is shown. `None`
     /// (the default): it opens nothing, and screen readers say neither.
@@ -39,6 +47,11 @@ pub struct ButtonProps {
     /// What activating the button does, for screen readers, as a view's
     /// `accessibilityHint`.
     pub accessibility_hint: Prop<Option<SharedString>>,
+    // MagicTutor fork: 补充无障碍附加说明与直挂式 tooltip 槽位，支持禁用原因提示与零额外包装节点提示框；退场条件：上游 ButtonProps 原生支持 accessibility_description 与 tooltip。
+    /// Extra description for assistive technologies (e.g. why a button is disabled).
+    pub accessibility_description: Prop<Option<SharedString>>,
+    /// Optional tooltip attached directly to the button's root view.
+    pub tooltip: Prop<Option<Slot>>,
     /// What it is for screen readers (default `"button"`: a link, a tab, a
     /// menu item, ...).
     pub role: Prop<Option<AccessibilityRole>>,
@@ -50,15 +63,42 @@ pub struct ButtonProps {
     pub hit_slop: Prop<EdgeInsets>,
     /// The content.
     pub children: Prop<Children>,
+    /// A pointer press makes this item the toolbar's keyboard entry and focuses it.
+    #[prop(default)]
+    pub focus_on_press: Prop<bool>,
+}
+
+/// Coordinates of the pointer press that begins a [`Button`] gesture.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct ButtonPressEvent {
+    /// Horizontal position in the button, in points.
+    pub x: f32,
+    /// Vertical position in the button, in points.
+    pub y: f32,
+    /// Horizontal position in the root surface, in points.
+    pub page_x: f32,
+    /// Vertical position in the root surface, in points.
+    pub page_y: f32,
+}
+
+/// The input information known when a button activates.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct ButtonActivationEvent {
+    /// A pointer payload was reported by the backend.
+    pub pointer: bool,
 }
 
 /// The events of a [`Button`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ButtonEvent {
+    /// The button activated, with its input metadata.
+    Activate(ButtonActivationEvent),
     /// The button was pressed.
     Press,
     /// A press went down on it (for the app's own press feedback).
     PressDown,
+    /// The native press-down coordinates, for pointer-driven gestures.
+    PressStart(ButtonPressEvent),
     /// The press ended: released, moved away or cancelled.
     PressUp,
 }
@@ -77,22 +117,45 @@ pub enum ButtonEvent {
 /// toolbar at, disabled with the toolbar too.
 #[component]
 pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
-    let (view, disabled) = bar_item(view(), None, props.disabled);
-    view.disabled(disabled)
+    // MagicTutor fork: 接入 bar_item_with_entry（支持 selected/focus_on_press/toolbar_focus_entry）、accessibility_description、accessibility_disabled、Activate/PressStart 事件及直挂式 tooltip；退场条件：上游 Button 原生提供这些能力。
+    let (view, disabled) = bar_item_with_entry(
+        view(),
+        Some(props.selected),
+        props.disabled,
+        props.focus_on_press.get_untracked(),
+        props.toolbar_focus_entry,
+    );
+    let mut root = view
+        .disabled(disabled)
         .role(move || props.role.get().unwrap_or(AccessibilityRole::Button))
         .optional_label(props.accessibility_label)
         .optional_hint(props.accessibility_hint)
+        .optional_accessibility_description(props.accessibility_description)
         .accessibility_state(move || AccessibilityState {
             selected: props.selected.get(),
             busy: props.busy.get(),
             expanded: props.expanded.get(),
             has_popup: props.has_popup.get(),
+            disabled: props.accessibility_disabled.get(),
             ..AccessibilityState::default()
         })
         .selected_style(props.selected_style)
         .hit_slop(props.hit_slop)
-        .on_press(move |_: &()| cx.emit(ButtonEvent::Press))
-        .on_press_down(move |_: &()| cx.emit(ButtonEvent::PressDown))
+        .on_press(move |event: &nsh_core::PressEvent| {
+            cx.emit(ButtonEvent::Activate(ButtonActivationEvent {
+                pointer: event.clicks > 0,
+            }));
+            cx.emit(ButtonEvent::Press);
+        })
+        .on_press_down(move |event: &nsh_core::PressEvent| {
+            cx.emit(ButtonEvent::PressDown);
+            cx.emit(ButtonEvent::PressStart(ButtonPressEvent {
+                x: event.position.x.0,
+                y: event.position.y.0,
+                page_x: event.page_position.x.0,
+                page_y: event.page_position.y.0,
+            }));
+        })
         .on_press_up(move |_: &()| cx.emit(ButtonEvent::PressUp))
         // A string (`<Button>Apply</Button>`) goes in a text, where it
         // shows; anything else (a `Text`, an icon) as it is.
@@ -102,5 +165,9 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
             } else {
                 child.into_element()
             }
-        })
+        });
+    if let Some(tip) = props.tooltip.get_untracked() {
+        nsh_core::element::__hint_tooltip(root.node(), tip.element().into_element());
+    }
+    root
 }

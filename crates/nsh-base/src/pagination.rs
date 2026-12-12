@@ -170,6 +170,10 @@ pub struct PaginationProps {
     /// What screen readers say for Next, and its content without
     /// `renderItem`.
     pub next_accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 暴露分页按钮稳定 test_id 前缀、隐藏不可见页码/省略号无障碍节点并支持 compact 无页码分支；退场条件：上游 Pagination 原生支持 item_id_prefix 与紧凑分支优化。
+    /// An optional prefix for stable ids on Previous, Next and numbered
+    /// page buttons. A recycled button's id changes with its page number.
+    pub item_id_prefix: Prop<Option<SharedString>>,
     /// The classes of each item: `selected:` on the current page,
     /// `disabled:` while it takes no press, `focus-visible:` with the
     /// keyboard on it.
@@ -333,6 +337,14 @@ fn step(pager: Pager, previous: bool, cx: Scope<PaginationEvent>) -> AnyElement 
         .role(AccessibilityRole::Button)
         .disabled(move || disabled.get())
         .optional_label(label)
+        .test_id_with(move || {
+            props.item_id_prefix.with(|prefix| {
+                prefix.as_ref().map(|prefix| {
+                    let suffix = if previous { "previous" } else { "next" };
+                    format!("{prefix}-{suffix}").into()
+                })
+            })
+        })
         .when(!is_terminal(), |v| {
             v.app_class(props.item_class)
                 .inline_style(move || props.item_style.get())
@@ -392,6 +404,17 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
     let page = view()
         .role(AccessibilityRole::Button)
         .disabled(props.disabled)
+        .accessibility_elements_hidden(move || !page_shown.get())
+        .focusable(move || page_shown.get() && !props.disabled.get())
+        .test_id_with(move || {
+            props.item_id_prefix.with(|prefix| {
+                prefix.as_ref().and_then(|prefix| {
+                    number
+                        .get()
+                        .map(|page| format!("{prefix}-page-{page}").into())
+                })
+            })
+        })
         .accessibility_state(move || {
             let current = current.get();
             AccessibilityState {
@@ -460,6 +483,7 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             )
         })
         .style_when(move || !ellipsis_shown.get(), |s| s.hidden())
+        .accessibility_elements_hidden(move || !ellipsis_shown.get())
         .child(content(
             pager,
             format!("ellipsis-{at}").into(),
@@ -511,10 +535,13 @@ pub fn Pagination(props: PaginationProps, cx: Scope<PaginationEvent>) -> impl In
             }
         });
     });
-    // Made again only when the number of places changes: a page change
-    // changes what the places show.
+    // A compact pager has no numbered buttons. Otherwise a page change
+    // only changes what the existing places show.
     let count = computed(move || places(visible.get()));
     let pages = dynamic(move || {
+        if props.compact.get() {
+            return Vec::new();
+        }
         (0..count.get())
             .flat_map(|at| place(pager, at, cx))
             .collect::<Vec<_>>()

@@ -92,6 +92,11 @@ pub enum TooltipEvent {
     Open,
     /// It is gone (also when the app hid it), after its exit.
     Close,
+    // MagicTutor fork: 派发 TooltipEvent::Placement（最终展开方向、锚点中心偏移与气泡副轴尺寸），供带箭头气泡精确对齐箭头位置；退场条件：上游 Tooltip 原生派发 Placement 事件。
+    /// The resolved side of the anchor, the anchor center offset along the
+    /// bubble's cross axis, and the bubble's cross-axis extent.
+    #[args(placement, arrow_offset, extent)]
+    Placement(Placement, f32, f32),
 }
 
 /// The longest a timer waits: 2^31 - 1 milliseconds (about 24.8 days),
@@ -194,6 +199,20 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         .pointer_events(PointerEvents::None)
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
+        .on_position(move |pos: &OverlayPosition| {
+            let (offset, extent) = match pos.placement {
+                Placement::Top | Placement::Bottom => (
+                    (pos.anchor.origin.x.0 + pos.anchor.size.width.0 * 0.5) - pos.bounds.origin.x.0,
+                    pos.bounds.size.width.0,
+                ),
+                Placement::Left | Placement::Right => (
+                    (pos.anchor.origin.y.0 + pos.anchor.size.height.0 * 0.5)
+                        - pos.bounds.origin.y.0,
+                    pos.bounds.size.height.0,
+                ),
+            };
+            cx.emit(TooltipEvent::Placement(pos.placement, offset, extent));
+        })
         .child(props.children)
 }
 
@@ -228,6 +247,20 @@ fn terminal_tooltip(
         .focusable(false)
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
+        .on_position(move |pos: &OverlayPosition| {
+            let (offset, extent) = match pos.placement {
+                Placement::Top | Placement::Bottom => (
+                    (pos.anchor.origin.x.0 + pos.anchor.size.width.0 * 0.5) - pos.bounds.origin.x.0,
+                    pos.bounds.size.width.0,
+                ),
+                Placement::Left | Placement::Right => (
+                    (pos.anchor.origin.y.0 + pos.anchor.size.height.0 * 0.5)
+                        - pos.bounds.origin.y.0,
+                    pos.bounds.size.height.0,
+                ),
+            };
+            cx.emit(TooltipEvent::Placement(pos.placement, offset, extent));
+        })
         .child(props.children)
 }
 

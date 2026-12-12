@@ -328,6 +328,14 @@ pub struct SelectProps {
     /// The inline style of the list, over its classes.
     #[prop(default)]
     pub list_style: Prop<Style>,
+    // MagicTutor fork: 透传下拉列表弹簧跟随高亮样式、选项 test_id 前缀与清空按钮 test_id，供 CUA 定位与统一列表动效；退场条件：上游 SelectProps 原生支持这些属性。
+    /// The classes of the sliding highlight behind the active row.
+    pub highlight_class: Prop<Option<SharedString>>,
+    /// The inline style of the sliding highlight behind the active row.
+    #[prop(default)]
+    pub highlight_style: Prop<Style>,
+    /// Optional prefix for the stable identifier of each option, followed by its value.
+    pub item_test_id_prefix: Prop<Option<SharedString>>,
     /// The classes of each item's row: `focus:` while highlighted (the keys
     /// or the pointer are on it), `selected:` while chosen, `disabled:`
     /// while it cannot be; with `group`, its content follows them
@@ -360,6 +368,8 @@ pub struct SelectProps {
     pub clear_button: Prop<Option<Slot>>,
     /// What screen readers call the clear button (the app's words).
     pub clear_button_accessibility_label: Prop<Option<SharedString>>,
+    /// The identifier of the clear-selection button.
+    pub clear_button_test_id: Prop<Option<SharedString>>,
     /// What opens the list when pressed: the app's element, which the
     /// list is placed against. It is the combobox screen readers hear:
     /// the select sets its role, label, value, `expanded`, `hasPopup` and
@@ -699,6 +709,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
         list_class: props.list_class,
         list_style: props.list_style,
+        highlight_class: props.highlight_class,
+        highlight_style: props.highlight_style,
+        item_test_id_prefix: props.item_test_id_prefix,
         item_class: props.item_class,
         item_style: props.item_style,
         group_class: props.group_class,
@@ -898,6 +911,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             view()
                 .role(AccessibilityRole::Button)
                 .optional_label(props.clear_button_accessibility_label)
+                .test_id_with(props.clear_button_test_id)
                 .focusable(false)
                 .disabled(props.disabled)
                 .on_press(clear_press)

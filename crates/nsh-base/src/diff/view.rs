@@ -443,6 +443,14 @@ fn gutter_row(
                 for (number, side) in numbers.into_iter().zip(sides) {
                     let label = number.map(|n| n.to_string()).unwrap_or_default();
                     let pressed = number.and(side).map(|side| (press_dv.clone(), side));
+                    // MagicTutor fork: 为 Diff 行号列暴露 diff-line:{side}:{number} 稳定 test_id，供 CUA 自动化精确定位；退场条件：上游 DiffView 原生暴露行号 test_id。
+                    let identity = number.zip(side).map(|(number, side)| {
+                        let side = match side {
+                            DiffSide::Old => "old",
+                            DiffSide::New => "new",
+                        };
+                        format!("diff-line:{side}:{number}")
+                    });
                     let mut list = vec![DiffViewPart::LineNumber];
                     match tint {
                         Tint::Added => list.push(DiffViewPart::LineNumberAdded),
@@ -451,6 +459,7 @@ fn gutter_row(
                     }
                     first = first.child(parts(
                         text(label)
+                            .when_some(identity, |text, id| text.test_id(&id))
                             .w(Length::from(number_width()))
                             .ml(px(PAD))
                             .text_right()

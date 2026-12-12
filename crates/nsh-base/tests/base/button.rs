@@ -50,12 +50,19 @@ fn hit_slop(seen: &Seen, id: NodeId) -> EdgeInsets {
 #[component]
 fn Buttons() -> impl IntoElement {
     let presses = signal(0u32);
+    let started = signal(false);
     let wide = signal(false);
     view()
         .child(
             button()
+                .test_id("cu-close-button")
                 .hit_slop(EdgeInsets::all(px(12.0)))
                 .accessibility_label("Close")
+                .on_press_start(move |event: &nsh_base::ButtonPressEvent| {
+                    assert!(event.x.is_finite() && event.y.is_finite());
+                    assert!(event.page_x.is_finite() && event.page_y.is_finite());
+                    started.set(true);
+                })
                 .on_press(move || presses.update(|n| *n += 1))
                 .child(text("×")),
         )
@@ -77,6 +84,7 @@ fn Buttons() -> impl IntoElement {
                 .child(text("Widen")),
         )
         .child(text(move || format!("presses:{}", presses.get())))
+        .child(text(move || format!("started:{}", started.get())))
 }
 
 fn target(app: &Headless, selector: &str) -> NodeId {
@@ -84,6 +92,47 @@ fn target(app: &Headless, selector: &str) -> NodeId {
         .press_target(selector)
         .unwrap()
         .unwrap_or_else(|| panic!("no pressable {selector}"))
+}
+
+#[test]
+fn generated_button_id_names_the_pressable_root_without_a_wrapper() {
+    let (mut app, _) = start::<Buttons>();
+    assert_eq!(
+        target(&app, "id:cu-close-button"),
+        target(&app, "label:Close")
+    );
+    app.press("id:cu-close-button").unwrap();
+    app.wait_for("text:presses:1").unwrap();
+    app.wait_for("text:started:true").unwrap();
+}
+
+#[component]
+fn ActivationSources() -> impl IntoElement {
+    let sources = signal(Vec::<bool>::new());
+    view()
+        .child(
+            button()
+                .accessibility_label("Activate")
+                .on_activate(move |event: &nsh_base::ButtonActivationEvent| {
+                    sources.update(|sources| sources.push(event.pointer))
+                })
+                .child(text("Activate")),
+        )
+        .child(text(move || format!("sources:{:?}", sources.get())))
+}
+
+#[test]
+fn activation_distinguishes_pointer_from_keyboard() {
+    let mut config = EngineConfig::new(Root::of::<ActivationSources>());
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Activate").unwrap();
+    app.press("label:Activate").unwrap();
+    app.wait_for("text:sources:[true]").unwrap();
+    app.press_key("Tab").unwrap();
+    app.press_key("Return").unwrap();
+    app.wait_for("text:sources:[true, false]").unwrap();
 }
 
 #[test]

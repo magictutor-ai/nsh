@@ -1634,6 +1634,11 @@ tap id:lock
 prop id:undo focusable true
 tap id:select
 expect Pressed: select
+# One button is the preferred focus entry and the other is selected.
+prop id:selected focusable false
+prop id:selected accessibilityState selected=true
+prop id:focus-entry focusable true
+covers [props] Button.toolbarFocusEntry
 covers [nsh/base] Toolbar
 covers [nsh/base] ToolbarGroup
 covers [nsh/base] ToolbarSeparator

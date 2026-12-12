@@ -440,6 +440,11 @@ impl PopupPresence {
         self.mounted.get()
     }
 
+    // MagicTutor fork: 暴露弹层是否处于退出动画阶段，供各浮层组件在退出期间冻结位置；退场条件：上游 PopupPresence 原生暴露 ending()。
+    pub(crate) fn ending(self) -> bool {
+        self.status.get() == Status::Ending
+    }
+
     /// [`Self::mounted`], untracked.
     pub(crate) fn mounted_untracked(self) -> bool {
         self.mounted.get_untracked()
@@ -1028,6 +1033,10 @@ pub(crate) fn dropdown(
             .when_some(cover, |p, cover| {
                 p.cover(&cover.view, move || cover.on.get() && cover.shown.get())
             })
+            // MagicTutor fork: 下拉关闭时选中态或状态变化可能引起背后布局重排，退出动画期间冻结弹层原点；退场条件：上游 dropdown 原生冻结退出位置。
+            // A selection or state change on close can resize or shift layout
+            // behind the popup. Always freeze its placed origin while exiting.
+            .hold_position(move || popup.ending())
             // Never past the room on its side: its rows scroll. Until
             // the core says where it went, the window bounds it, so the
             // first layout already gives the rows a viewport to

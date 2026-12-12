@@ -16,14 +16,14 @@ use nsh_core::{
     JsonValue,
     element::{
         NativeEvent,
-        desktop::{MenuItem as DesktopMenuItem, popup_menu},
+        desktop::{MenuItem as DesktopMenuItem, popup_menu_below},
         native,
     },
     platform::{MENU_BUTTON_COMPONENT, Os},
     prelude::*,
 };
 
-use crate::roving::bar_item;
+use crate::roving::bar_item_with_ref;
 
 /// One item of a [`MenuButton`]'s menu: an action, a submenu (with
 /// `items`), or a section shown in place (`items` with `inline`).
@@ -199,7 +199,9 @@ pub enum MenuButtonEvent {
 /// content shows and opens nothing, and the app uses `Menu`.
 #[component]
 pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl IntoElement {
-    let (view, disabled) = bar_item(view(), None, props.disabled);
+    // MagicTutor fork: macOS 下使用 bar_item_with_ref 绑定锚点并调用 popup_menu_below 在按钮下方弹出原生菜单，避免在指针处漂浮弹出；退场条件：上游 MenuButton 原生支持按锚点弹出桌面系统菜单。
+    let anchor = element_ref();
+    let (view, disabled) = bar_item_with_ref(view(), props.disabled, &anchor);
     let items = props.items;
     if matches!(os(), Os::Ios | Os::Android) {
         // The content is the app's; the system's button covers it and is
@@ -250,7 +252,7 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
                 let select = move |id: SharedString| cx.emit(MenuButtonEvent::Select(id));
                 let menu = items.with_untracked(|items| desktop_items(items, select));
                 // The answer only says it closed: the choice is the item's.
-                drop(popup_menu(menu));
+                drop(popup_menu_below(menu, &anchor, px(6.0)));
             }
         })
         .child(props.children)

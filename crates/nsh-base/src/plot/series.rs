@@ -162,6 +162,9 @@ pub(super) fn paint_of(color: Option<Hsla>, initial: SvgPaint) -> SvgPaint {
 #[derive(Clone, Copy)]
 pub(super) struct Series {
     pub(super) points: Memo<Arc<[Point<Points>]>>,
+    /// Indices in the compact points where a valid run follows a missing row.
+    // MagicTutor fork: 记录缺失数据点后的分段索引 breaks，供 Line::connect_gaps=false 分段绘制；退场条件：上游 Series 原生维护缺失断点索引。
+    pub(super) breaks: Memo<Arc<[usize]>>,
     /// The bottom edge's points, one at each of `points`' x; empty without
     /// a `low` accessor.
     pub(super) lows: Memo<Arc<[Point<Points>]>>,
@@ -176,6 +179,7 @@ pub(super) struct Series {
 struct Edges {
     top: Arc<[Point<Points>]>,
     bottom: Arc<[Point<Points>]>,
+    breaks: Arc<[usize]>,
 }
 
 impl Series {
@@ -218,6 +222,8 @@ impl Series {
             }
             let mut top = Vec::with_capacity(ys.len());
             let mut bottom = Vec::with_capacity(lows.as_ref().map_or(0, |_| ys.len()));
+            let mut breaks = Vec::new();
+            let mut previous_row = None;
             for (i, (&x, &v)) in xs.iter().zip(ys.iter()).enumerate() {
                 let Some(y) = y_map.tick(v).filter(|_| x.is_finite()) else {
                     continue;
@@ -228,17 +234,23 @@ impl Series {
                     };
                     bottom.push(point(px(x), px(y0)));
                 }
+                if previous_row.is_some_and(|previous| i != previous + 1) {
+                    breaks.push(top.len());
+                }
+                previous_row = Some(i);
                 top.push(point(px(x), px(y)));
             }
             Edges {
                 top: top.into(),
                 bottom: bottom.into(),
+                breaks: breaks.into(),
             }
         });
         let points = computed(move || edges.with(|e| e.top.clone()));
         let lows = computed(move || edges.with(|e| e.bottom.clone()));
         Self {
             points,
+            breaks: computed(move || edges.with(|e| e.breaks.clone())),
             lows,
             ys,
             low_values,

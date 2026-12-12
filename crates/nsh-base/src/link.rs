@@ -101,7 +101,8 @@ pub enum LinkEvent {
 /// opens on its own (a Cmd- or Ctrl-click), outside `openWith`.
 #[component]
 pub fn Link(props: LinkProps, cx: Scope<LinkEvent>) -> impl IntoElement {
-    let (view, disabled) = bar_item(view(), None, props.disabled);
+    // MagicTutor fork: 适配 roving::bar_item 新增的 focus_on_press 参数（链接默认 false）；退场条件：上游 bar_item 原生支持 focus_on_press。
+    let (view, disabled) = bar_item(view(), None, props.disabled, false);
     view.disabled(disabled)
         .style_when(move || !disabled.get(), |s| s.cursor(Cursor::Pointer))
         .role(AccessibilityRole::Link)

@@ -59,6 +59,9 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 为终端隐藏键盘/IME 输入节点暴露稳定 test_id，供 CUA 自动化聚焦与输入验证；退场条件：上游 TerminalProps 原生支持 input_test_id。
+    /// Stable test identity of the terminal's keyboard and IME input.
+    pub input_test_id: Prop<Option<SharedString>>,
     /// The Tailwind classes of the cursor, a box one cell wide over the
     /// cell it is at (its color, shape: `bg-foreground/60`, `w-0.5`).
     pub cursor_class: Prop<Option<SharedString>>,
@@ -999,6 +1002,9 @@ fn sink(
     };
     input()
         .element_ref(&term.sink)
+        .when_some(props.input_test_id.get_untracked(), |input, id| {
+            input.test_id(&id)
+        })
         .absolute()
         .left(move || Length::from(place.get().x))
         .top(move || Length::from(place.get().y))

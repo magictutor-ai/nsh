@@ -255,6 +255,11 @@ pub struct AvatarGroupProps {
     /// content ("5 more people" for a "+5"); without it they read the
     /// content.
     pub overflow_accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 支持内置 +N 溢出计数徽章及本地化无障碍模板（{count}），无需宿主每次手写 overflow 槽位；退场条件：上游 AvatarGroup 原生支持 overflow_count_label。
+    /// Enables the built-in `+N` overflow when no `overflow` slot is set.
+    /// Supply a localized accessibility label with `{count}` where the
+    /// number of undisplayed people belongs.
+    pub overflow_count_label: Prop<Option<SharedString>>,
     /// What stands for the people not shown, the count of them ("+5"; in
     /// `gpui-component` a "⋯" avatar, `ellipsis`), after the avatars while
     /// more than they are in the group; the app writes it, as it knows the
@@ -290,7 +295,11 @@ pub fn AvatarGroup(props: AvatarGroupProps, _cx: Scope<NoEvent>) -> impl IntoEle
             .get()
             .map_or_else(|| children.get(), |t| t as usize)
     });
-    let more = computed(move || total.get() > shown.get() && props.overflow.get().is_some());
+    let hidden = computed(move || total.get().saturating_sub(shown.get()));
+    let more = move || {
+        hidden.get() > 0
+            && (props.overflow.get().is_some() || props.overflow_count_label.get().is_some())
+    };
 
     view()
         .role(AccessibilityRole::Group)
@@ -303,12 +312,30 @@ pub fn AvatarGroup(props: AvatarGroupProps, _cx: Scope<NoEvent>) -> impl IntoEle
             when(move || at.index() < limit(), move || child)
         })
         .child(when(more, move || {
+            let label = computed(move || {
+                props.overflow_accessibility_label.get().or_else(|| {
+                    props.overflow_count_label.get().and_then(|template| {
+                        props.overflow.get().is_none().then(|| {
+                            SharedString::from(
+                                template.replace("{count}", &hidden.get().to_string()),
+                            )
+                        })
+                    })
+                })
+            });
             view()
-                .accessible(move || props.overflow_accessibility_label.get().is_some())
-                .optional_label(props.overflow_accessibility_label)
+                .accessible(move || label.get().is_some())
+                .optional_label(label)
                 .app_class(props.overflow_class)
                 .inline_style(props.overflow_style)
                 .child(props.overflow.place(|content| content))
+                .child(when(
+                    move || props.overflow.get().is_none(),
+                    move || {
+                        text(move || format!("+{}", hidden.get()))
+                            .accessibility_elements_hidden(true)
+                    },
+                ))
         }))
 }
 

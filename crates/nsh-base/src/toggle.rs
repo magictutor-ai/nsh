@@ -33,6 +33,9 @@ pub struct ToggleProps {
     /// it, with no change to its layout or look.
     #[prop(default)]
     pub hit_slop: Prop<EdgeInsets>,
+    // MagicTutor fork: 支持在 Toggle 根节点直接挂载 tooltip 提示，避免额外包一层容器破坏工具栏布局；退场条件：上游 ToggleProps 原生支持 tooltip。
+    /// Optional tooltip attached directly to the toggle's root view.
+    pub tooltip: Prop<Option<Slot>>,
     /// The content: the app's icon or label, whose `group-aria-pressed:`
     /// classes follow the toggle under `group` in its `class`, and which
     /// screen readers say.
@@ -74,8 +77,9 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
     let pressed = props.pressed;
     // The toolbar pattern: an arrow key only moves the focus, so moving to
     // a toggle presses nothing.
-    let (view, disabled) = bar_item(view(), Some(pressed), props.disabled);
-    view.disabled(disabled)
+    let (view, disabled) = bar_item(view(), Some(pressed), props.disabled, false);
+    let mut root = view
+        .disabled(disabled)
         .role(AccessibilityRole::Button)
         .optional_label(props.accessibility_label)
         .accessibility_state(move || AccessibilityState {
@@ -91,7 +95,12 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
         .on_press(move |_: &()| cx.emit(ToggleEvent::Change(!pressed.get_untracked())))
         .on_press_down(move |_: &()| cx.emit(ToggleEvent::PressDown))
         .on_press_up(move |_: &()| cx.emit(ToggleEvent::PressUp))
-        .child(props.children)
+        .child(props.children);
+    // MagicTutor fork: 绑定直挂式 tooltip；退场条件：上游 Toggle 原生支持 tooltip。
+    if let Some(tip) = props.tooltip.get_untracked() {
+        nsh_core::element::__hint_tooltip(root.node(), tip.element().into_element());
+    }
+    root
 }
 
 /// The props of [`ToggleGroup`].
@@ -109,6 +118,9 @@ pub struct ToggleGroupProps {
     /// the arrow keys have nothing to move to.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    // MagicTutor fork: 为 ToggleGroup 暴露 accessibility_label，满足分段开关组无障碍语义；退场条件：上游 ToggleGroupProps 原生支持 accessibility_label。
+    /// What screen readers call the group ("Text alignment", "View switcher").
+    pub accessibility_label: Prop<Option<SharedString>>,
     /// The toggles of the group, and whatever the app lays out between
     /// them (a separator).
     pub children: Prop<Children>,
@@ -156,6 +168,7 @@ pub fn ToggleGroup(props: ToggleGroupProps, _cx: Scope<NoEvent>) -> impl IntoEle
     provide_bar(bar);
     view()
         .role(role)
+        .optional_label(props.accessibility_label)
         .when_some(orientation, |v, axis| {
             v.accessibility_orientation(Some(axis))
         })

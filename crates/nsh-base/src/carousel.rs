@@ -1210,7 +1210,9 @@ fn control(props: CarouselControlProps, forward: bool) -> View {
     let base = view()
         .role(AccessibilityRole::Button)
         .optional_label(props.accessibility_label)
-        .disabled(move || none.get());
+        .disabled(move || none.get())
+        // MagicTutor fork: 禁用态的轮播前进/后退按钮退出键盘 Tab 停靠，避免焦点落入不可交互控件；退场条件：上游 disabled 控件自动取消 focusable。
+        .focusable(move || !none.get());
     match ctl {
         Some(ctl) => {
             let focused = ctl.keep_focus(none);

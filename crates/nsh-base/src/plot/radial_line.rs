@@ -76,6 +76,7 @@ struct Spoke {
 /// plot's size is not part of it, so a resize moves nothing.
 #[derive(Debug, Clone, PartialEq)]
 struct Polar {
+    row_count: usize,
     spokes: Shared<[Spoke]>,
     domain: Option<[f64; 2]>,
     inner: Radius,
@@ -109,6 +110,7 @@ impl Pose for Polar {
             })
             .collect();
         Polar {
+            row_count: to.row_count,
             spokes,
             domain: lerp_domain(self.domain, to.domain, t),
             inner: self.inner.lerp(to.inner, t),
@@ -138,6 +140,7 @@ impl Polar {
             None => Vec::new(),
         };
         Frame {
+            row_count: self.row_count,
             center: ring.center,
             inner: ring.inner,
             outer: ring.outer,
@@ -158,6 +161,7 @@ struct Vertex {
 /// from): its center, its radii and its vertices.
 #[derive(Debug, Clone, PartialEq)]
 struct Frame {
+    row_count: usize,
     center: Point<Points>,
     inner: f32,
     outer: f32,
@@ -214,6 +218,7 @@ impl Frame {
     /// radius at its angle, so it grows out as its neighbours move.
     fn toward(&self, to: &Frame) -> Frame {
         Frame {
+            row_count: to.row_count,
             center: to.center,
             inner: self.inner,
             outer: self.outer,
@@ -229,14 +234,6 @@ impl Frame {
                 })
                 .collect(),
         }
-    }
-
-    /// Its vertices' points, `radius` out (each vertex's own without).
-    fn points(&self, radius: Option<f32>) -> Vec<[f32; 2]> {
-        self.vertices
-            .iter()
-            .map(|v| polar(self.center, v.angle, radius.unwrap_or(v.radius)))
-            .collect()
     }
 }
 
@@ -330,29 +327,45 @@ impl Outline {
     /// The outline of `frame`; `hole`: its area keeps clear of the inner
     /// radius (an edge there, traced back through the rows' angles with
     /// the same curve), else it closes to the center.
-    fn of(frame: &Frame, curve: Curve, closed: bool, hole: bool) -> Self {
-        let outer = frame.points(None);
-        let mut line = Vec::new();
-        trace(&mut line, &outer, curve, closed, false);
-        let mut area = line.clone();
-        if outer.len() > 1 {
-            let mut inner = frame.points(Some(frame.inner));
-            inner.reverse();
-            match (closed && outer.len() > 2, hole) {
-                // A ring: the inner loop the other way round.
-                (true, true) => trace(&mut area, &inner, curve, true, false),
+    fn of(frame: &Frame, curve: Curve, closed: bool, hole: bool, connect_gaps: bool) -> Self {
+        let mut outline = Self::default();
+        let close = closed && (connect_gaps || frame.vertices.len() == frame.row_count);
+        let runs = frame
+            .vertices
+            .chunk_by(|a, b| connect_gaps || a.row + 1 == b.row);
+        for run in runs {
+            let outer: Vec<_> = run
+                .iter()
+                .map(|v| polar(frame.center, v.angle, v.radius))
+                .collect();
+            let start = outline.line.len();
+            trace(&mut outline.line, &outer, curve, close, false);
+            outline.area.extend_from_slice(&outline.line[start..]);
+            if outer.len() < 2 {
+                continue;
+            }
+            let inner = || {
+                run.iter()
+                    .rev()
+                    .map(|v| polar(frame.center, v.angle, frame.inner))
+                    .collect::<Vec<_>>()
+            };
+            match (close && outer.len() > 2, hole) {
+                (true, true) => trace(&mut outline.area, &inner(), curve, true, false),
                 (true, false) => {}
                 (false, true) => {
-                    trace(&mut area, &inner, curve, false, true);
-                    area.push(Seg::Close);
+                    trace(&mut outline.area, &inner(), curve, false, true);
+                    outline.area.push(Seg::Close);
                 }
                 (false, false) => {
-                    area.push(Seg::Line([frame.center.x.0, frame.center.y.0]));
-                    area.push(Seg::Close);
+                    outline
+                        .area
+                        .push(Seg::Line([frame.center.x.0, frame.center.y.0]));
+                    outline.area.push(Seg::Close);
                 }
             }
         }
-        Outline { line, area }
+        outline
     }
 
     /// How far it reaches past the edges of a plot of `size` (a vertex out
@@ -439,6 +452,10 @@ pub struct RadialLineProps {
     /// `"natural"` (a smooth curve) or `"stepAfter"`.
     #[prop(default = Curve::Linear)]
     pub curve: Prop<Curve>,
+    // MagicTutor fork: 支持极坐标折线图在缺失行处断开曲线并记录 row_count 判断闭合条件；退场条件：上游 RadialLine 原生支持 connect_gaps。
+    /// Connect across missing rows. Set false to draw separate open runs where a gap exists.
+    #[prop(default = true)]
+    pub connect_gaps: Prop<bool>,
     /// It goes back from its last point to its first (`RadialLine::closed`,
     /// d3's `curveLinearClosed`, and `curveCardinalClosed` for a smooth
     /// one): a radar's polygon. False by default.
@@ -494,7 +511,7 @@ pub fn RadialLine(props: RadialLineProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     let Some(plot) = plot else {
         return layer();
     };
-    let (curve, closed) = (props.curve, props.closed);
+    let (curve, closed, connect_gaps) = (props.curve, props.closed, props.connect_gaps);
     let (start, end) = (props.start_angle, props.end_angle);
     let (inner, outer) = (props.inner_radius, props.outer_radius);
     let radius = props.radius;
@@ -528,6 +545,7 @@ pub fn RadialLine(props: RadialLineProps, _cx: Scope<NoEvent>) -> impl IntoEleme
             _ => Shared::from([]),
         };
         Polar {
+            row_count: len,
             spokes,
             domain: domain.get(),
             inner: Radius::of(inner.get()),
@@ -573,13 +591,14 @@ pub fn RadialLine(props: RadialLineProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         let (curve, closed) = (curve.get(), closed.get());
         let from = moving(&rest);
         let hole = rest.inner > 0.0 || from.as_ref().is_some_and(|(f, _)| f.inner > 0.0);
-        let to = Outline::of(&rest, curve, closed, hole);
-        let from = from.map(|(f, t)| (Outline::of(&f, curve, closed, hole), t));
+        let connect = connect_gaps.get();
+        let to = Outline::of(&rest, curve, closed, hole, connect);
+        let from = from.map(|(f, t)| (Outline::of(&f, curve, closed, hole, connect), t));
         (to, from)
     };
     let at_rest = computed(move || {
         let (curve, closed) = (curve.get(), closed.get());
-        rest.with(|f| Outline::of(f, curve, closed, f.inner > 0.0))
+        rest.with(|f| Outline::of(f, curve, closed, f.inner > 0.0, connect_gaps.get()))
     });
     let bleed = move || STROKE_ROOM + at_rest.with(|o| o.reach(plot.size.get())).ceil();
     let (background_class, background_style) = (props.background_class, props.background_style);
@@ -938,6 +957,7 @@ mod tests {
     /// 10 out, as `gpui-base`'s test of `RadialLine::points`.
     fn square(inner: f32) -> Frame {
         Frame {
+            row_count: 4,
             center: point(px(50.0), px(50.0)),
             inner,
             outer: 40.0,
@@ -971,7 +991,7 @@ mod tests {
     #[test]
     fn a_closed_line_is_a_polygon() {
         let f = square(0.0);
-        let o = Outline::of(&f, Curve::Linear, true, false);
+        let o = Outline::of(&f, Curve::Linear, true, false, true);
         let pts: Vec<[f32; 2]> = o
             .line
             .iter()
@@ -991,10 +1011,10 @@ mod tests {
         assert_eq!(o.line.last(), Some(&Seg::Close));
         assert_eq!(o.area, o.line);
         // A hole: the inner loop the other way round, after the outer one.
-        let ring = Outline::of(&square(5.0), Curve::Linear, true, true);
+        let ring = Outline::of(&square(5.0), Curve::Linear, true, true, true);
         assert_eq!(ring.area.len(), 2 * o.line.len());
         // Open: down to the center and back.
-        let open = Outline::of(&f, Curve::Linear, false, false);
+        let open = Outline::of(&f, Curve::Linear, false, false, true);
         assert_eq!(open.line.len(), 4);
         assert_eq!(open.area[4..], [Seg::Line([50.0, 50.0]), Seg::Close]);
     }
@@ -1002,7 +1022,7 @@ mod tests {
     /// A smooth closed line: a cubic per row, the last back to the first.
     #[test]
     fn a_smooth_closed_line_wraps_its_tangents() {
-        let o = Outline::of(&square(0.0), Curve::Natural, true, false);
+        let o = Outline::of(&square(0.0), Curve::Natural, true, false, true);
         let cubics: Vec<_> = o
             .line
             .iter()

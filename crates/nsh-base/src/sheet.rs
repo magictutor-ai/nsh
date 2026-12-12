@@ -46,6 +46,10 @@ pub struct SheetProps {
     /// top and bottom, as tall at the left and right.
     #[prop(default)]
     pub side: Prop<Placement>,
+    /// Attach to the containing view, using that view's bounds for the
+    /// panel and backdrop. The rest of the window remains interactive.
+    #[prop(default)]
+    pub contained: Prop<bool>,
     /// Escape and the Android back button close it (default true); either
     /// way `onCancel` hears them.
     #[prop(default = true)]
@@ -101,6 +105,8 @@ pub struct SheetProps {
     pub grabber_style: Prop<Style>,
     /// Decoration inside the grabber, separate from its touch and accessibility frame.
     pub grabber_content: Prop<Option<Slot>>,
+    /// Stable identity of the grabber.
+    pub grabber_test_id: Prop<Option<SharedString>>,
     /// What screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What shows at the bottom of the panel, after the content (an input
@@ -279,6 +285,88 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     when(motion.shown, move || {
         // Placed in a toolbar, its content is still no part of it.
         leave_bar();
+        // MagicTutor fork: contained 模式下将抽屉与遮罩限制在父容器边界内（.absolute().inset_0()）并支持容器内 Escape 关闭，避免模态遮挡窗口其余工作区；退场条件：上游 Sheet 原生支持 contained 容器内抽屉。
+        if props.contained.get_untracked() {
+            let backdrop = view()
+                .absolute()
+                .inset_0()
+                .bind_opacity(&dragged_fade)
+                .focusable(false)
+                .accessibility_elements_hidden(true)
+                .app_class(props.backdrop_class)
+                .inline_style(props.backdrop_style)
+                .on_press(move || {
+                    cx.emit(SheetEvent::Cancel);
+                    if props.close_on_backdrop_press.get_untracked() {
+                        change(false, OpenChangeReason::BackdropPress);
+                    }
+                });
+            let mut panel = view()
+                .absolute()
+                .style_with(move |s| match props.side.get() {
+                    Placement::Bottom => s.left_0().right_0().bottom_0(),
+                    Placement::Top => s.left_0().right_0().top_0(),
+                    Placement::Left => s.top_0().bottom_0().left_0(),
+                    Placement::Right => s.top_0().bottom_0().right_0(),
+                })
+                .app_class(props.popup_class)
+                .inline_style(props.popup_style)
+                .bind_translate_x(&motion.x)
+                .on_layout(move |frame: &Bounds<Points>| {
+                    panel_height.replace(frame.size.height.max(Points(1.0)));
+                    height.set(frame.size.height.0.max(1.0));
+                    motion.laid_out(frame.size);
+                })
+                .child(props.children);
+            panel = panel
+                .pan_values(None, Some(&motion.drag_y))
+                .pan_enabled(move || swipe() && open.get() && motion.settled.get())
+                .pan_scroll_handoff(swipe)
+                .on_pan_start(|_: &PanEvent| dismiss_keyboard())
+                .on_pan_end(move |e: &PanEvent| {
+                    if !open.get_untracked() {
+                        return;
+                    }
+                    let distance = e.value_y.unwrap_or(0.0).max(0.0);
+                    let dismiss = !e.cancelled
+                        && distance > 0.0
+                        && (distance >= panel_height.get().0 * 0.3 || e.velocity_y >= 800.0);
+                    if props.close_on_swipe.get_untracked()
+                        && props.side.get_untracked() == Placement::Bottom
+                        && dismiss
+                    {
+                        cx.emit(SheetEvent::Cancel);
+                        change(false, OpenChangeReason::Swipe);
+                    }
+                    if open.get_untracked() {
+                        motion.come_in();
+                    }
+                })
+                .bind_translate_y(&dragged_y);
+            let escape = nsh_core::keymap::Keystroke {
+                key: nsh_core::keymap::Key::Escape,
+                modifiers: Default::default(),
+            };
+            return vec![
+                view()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .role(AccessibilityRole::Dialog)
+                    .optional_label(move || props.accessibility_label.get())
+                    .capture_keys(KeyCapture::keys([escape]))
+                    .on_key_down(move |event: &KeyEvent| {
+                        if event.key.as_str() == "Escape" && !event.repeat {
+                            cx.emit(SheetEvent::Cancel);
+                            if props.close_on_escape.get_untracked() {
+                                change(false, OpenChangeReason::Cancel);
+                            }
+                        }
+                    })
+                    .children(vec![backdrop.into_element(), panel.into_element()])
+                    .into_element(),
+            ];
+        }
         // The backdrop and the panel, bound to the translation and fade of
         // a sheet with detents or without: whether it has some changes
         // which, and makes them again.
@@ -472,6 +560,7 @@ struct Detents {
     grabber_style: Prop<Style>,
     grabber_content: Prop<Option<Slot>>,
     grabber_label: Prop<Option<SharedString>>,
+    grabber_test_id: Prop<Option<SharedString>>,
     cx: Scope<SheetEvent>,
     motion: SheetMotion,
     /// Its own detent, while `detent` is not set.
@@ -545,6 +634,7 @@ impl Detents {
             grabber_style: props.grabber_style,
             grabber_content: props.grabber_content,
             grabber_label: props.grabber_accessibility_label,
+            grabber_test_id: props.grabber_test_id,
             cx,
             motion,
             own,
@@ -871,6 +961,7 @@ impl Detents {
     /// The grabber: the app's look, a handle screen readers adjust.
     fn grabber(self) -> impl IntoElement {
         view()
+            .test_id_with(self.grabber_test_id)
             .app_class(self.grabber_class)
             .inline_style(self.grabber_style)
             .accessible(true)

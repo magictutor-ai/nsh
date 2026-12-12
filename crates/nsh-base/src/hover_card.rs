@@ -273,6 +273,8 @@ pub fn HoverCard(props: HoverCardProps, cx: Scope<HoverCardEvent>) -> impl IntoE
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
+                    // MagicTutor fork: 退出动画期间冻结悬浮卡片位置，避免锚点布局变化造成视觉跳动；退场条件：上游 Overlay 退出期间原生保持位置。
+                    .hold_position(move || presence.ending())
                     .when(desktop, |card| {
                         card.on_mouse_enter(move |_: &MouseEvent| {
                             over.with(|o| o.card = true);

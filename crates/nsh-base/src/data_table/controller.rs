@@ -1175,6 +1175,12 @@ impl Dt {
         });
     }
 
+    // MagicTutor fork: 点击单元格/表头/右键菜单时显式将原生键盘焦点移至表格 hit 层，确保方向键与快捷键立即生效；退场条件：上游 DataTable 点击交互原生调用 self.hit.focus()。
+    pub(crate) fn focus_keyboard(&self) {
+        self.hit.focus();
+        self.set_focus(true);
+    }
+
     pub(crate) fn set_focus(&self, focused: bool) {
         if self.focused.get_untracked() != focused {
             self.focused.set(focused);
@@ -1710,7 +1716,7 @@ impl Dt {
     /// cells do not select. Shift or the secondary modifier selects only
     /// when `selectOnModifierPress`; the press is reported either way.
     fn press_hit(&self, hit: Hit, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.focus_keyboard();
         let cleared_active = self.st.borrow_mut().active.take().is_some();
         let Some(row) = hit.row else {
             if cleared_active {
@@ -1802,7 +1808,7 @@ impl Dt {
     /// Marks what `hit` names as the menu's and tells the app
     /// (`onContextMenu`).
     fn open_context_menu(&self, hit: Hit, page: Point<Points>) {
-        self.set_focus(true);
+        self.focus_keyboard();
         let column = hit.column.filter(|_| !hit.header);
         // Where rows select and cells do not, the row is the menu's, as
         // gpui-component marks it.
@@ -1882,7 +1888,7 @@ impl Dt {
     /// (`selectOnModifierPress`). Sorting is the sort button's. The press
     /// is reported either way (`onColumnPress`).
     pub(crate) fn header_press(&self, def: usize, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.focus_keyboard();
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
             && self.selects_on(modifiers)

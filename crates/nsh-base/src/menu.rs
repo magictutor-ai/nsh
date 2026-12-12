@@ -110,6 +110,16 @@ const SLOP: f32 = 10.0;
 /// a scroll); the system asks for it a moment after a takeover.
 const PREVIEW_LINGER: Duration = Duration::from_secs(1);
 
+// MagicTutor fork: 提供 MenuGroup 互斥菜单组，确保同组内打开新菜单时先关闭已打开菜单，并透传 JS 绑定；退场条件：上游 Menu/ContextMenu 原生支持互斥组。
+mod group;
+mod js;
+pub(crate) use js::MenuGroup as MenuGroupClass;
+
+type MenuChange = Rc<dyn Fn(bool, OpenChangeReason)>;
+
+use group::grouped_change;
+pub use group::{MenuGroup, SubmenuAim};
+
 /// What a menu's items reach through context.
 #[derive(Clone)]
 struct MenuContext {
@@ -124,6 +134,8 @@ struct MenuContext {
     /// Desktops: the submenu of this level that is open, of the ones that
     /// keep their own state.
     open_sub: Signal<Option<u32>>,
+    // MagicTutor fork: 每层菜单持有指针斜向走廊追踪器 SubmenuAim，防止鼠标斜向移入子菜单时经过兄弟行导致子菜单提前关闭；退场条件：上游 Menu 原生实现斜向安全三角走廊。
+    aim: SubmenuAim,
     /// Desktops: this level's popup is open (the menu's, or the
     /// submenu's while every level around it is), which its submenus'
     /// follow: they close with it, each with its own exit.
@@ -1871,6 +1883,7 @@ fn surface(
         path,
         level: 0,
         open_sub,
+        aim: SubmenuAim::new(),
         open: computed(move || open.get()),
         next: stored(1),
         looks: parts.looks(),
@@ -2150,6 +2163,8 @@ fn surface(
                 .offset(parts.offset)
                 .margin(parts.margin)
                 .role(AccessibilityRole::Menu)
+                // MagicTutor fork: 菜单退出动画期间冻结弹层位置，防止关闭触发外部布局变更时弹层跳动；退场条件：上游 Overlay 退出期间原生保持位置。
+                .hold_position(move || presence.ending())
                 // Never past the room on its side: its items scroll. Until
                 // the core says where it went, the window bounds it.
                 .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
@@ -2177,6 +2192,10 @@ fn surface(
 /// The props of [`Menu`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct MenuProps {
+    // MagicTutor fork: 菜单互斥组属性；退场条件：上游 MenuProps 原生支持互斥组。
+    /// Menus with the same group stay mutually exclusive: opening this
+    /// menu closes the group's open menu first.
+    pub group: Prop<Option<MenuGroup>>,
     /// Open (controlled): the app owns the value and changes it in
     /// `onOpenChange`. Without it the menu keeps its own state.
     pub open: Prop<Option<bool>>,
@@ -2251,6 +2270,10 @@ pub struct MenuProps {
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
+    /// A pointer press on the trigger makes it the toolbar's keyboard
+    /// entry and focuses it, so a closed menu returns the focus to it.
+    #[prop(default)]
+    pub focus_trigger_on_press: Prop<bool>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
     /// made on each opening.
     #[prop(lazy)]
@@ -2360,7 +2383,8 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     // there.
     let keyed = stored(None::<Keyed>);
     let why = Why::new();
-    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
+    // MagicTutor fork: 接入 MenuGroup 互斥状态协调；退场条件：上游 Menu 原生支持互斥组。
+    let change = grouped_change(props.group, move |next, reason| {
         if !next {
             keyed.replace(None);
         }
@@ -2474,7 +2498,13 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
                         me(true, OpenChangeReason::Hover);
                     }
                 });
-            bar_trigger(around.clone(), trigger, anchor)
+            // MagicTutor fork: 透传 focus_trigger_on_press 至 bar_trigger，使指针点击菜单触发器时同步更新工具栏焦点入口；退场条件：上游 Menu/bar_trigger 原生支持 focus_trigger_on_press。
+            bar_trigger(
+                around.clone(),
+                trigger,
+                anchor,
+                props.focus_trigger_on_press.get_untracked(),
+            )
         }))
         .child(presented(
             open,
@@ -2490,6 +2520,10 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
 /// The props of [`ContextMenu`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ContextMenuProps {
+    // MagicTutor fork: 右键菜单互斥组属性；退场条件：上游 ContextMenuProps 原生支持互斥组。
+    /// Menus with the same group stay mutually exclusive: opening this
+    /// menu closes the group's open menu first.
+    pub group: Prop<Option<MenuGroup>>,
     /// Open (controlled): the app owns the value and changes it in
     /// `onOpenChange`. Without it the menu keeps its own state. Set true
     /// by the app itself (a key of its own, a list with the focus asking
@@ -2637,7 +2671,8 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // first enabled item once they are there.
     let keyed = stored(None::<Keyed>);
     let why = Why::new();
-    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
+    // MagicTutor fork: 右键菜单接入 MenuGroup 互斥状态协调；退场条件：上游 ContextMenu 原生支持互斥组。
+    let change = grouped_change(props.group, move |next, reason| {
         if !next {
             keyed.replace(None);
         }
@@ -3129,7 +3164,29 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
         .filter(|m| !m.sheet)
         .map(|m| m.items.clone())
         .zip(key);
-    let (moved_over, left) = (pointer.clone(), pointer);
+    // MagicTutor fork: 菜单项的悬停与指针聚焦接入 SubmenuAim 走廊延迟，避免斜向移入子菜单时误关子菜单；退场条件：上游 MenuItem 原生支持子菜单斜向安全走廊。
+    let pointer_move = hover
+        .as_ref()
+        .filter(|m| !m.sheet)
+        .zip(pointer)
+        .map(|(m, (items, key))| {
+            let (aim, level, open) = (m.aim, m.this_level(), m.open);
+            let enter: Rc<dyn Fn()> = Rc::new(move || {
+                if open.get_untracked() {
+                    level.pointer_over_item();
+                }
+            });
+            let focus: Rc<dyn Fn()> = {
+                let (items, enter) = (items.clone(), enter.clone());
+                Rc::new(move || {
+                    enter();
+                    if open.get_untracked() && !disabled.get_untracked() {
+                        items.point(key, node);
+                    }
+                })
+            };
+            (aim, key, items, enter, focus)
+        });
     // In a submenu, Left on the item leaves it for its trigger.
     if let Some((leave, open)) = hover
         .as_ref()
@@ -3239,40 +3296,44 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
         .optional_label(props.accessibility_label)
         .optional_accessibility_description(props.accessibility_description)
         .on_focus(move || {
-            focused.set(true);
-            // The keyboard on another item of its level closes a submenu
-            // of the level the pointer opened.
-            // The pointer's focus leaves that to its hover, which lets it
-            // head for the submenu.
-            if let Some(m) = &moved
-                && !key.is_some_and(|key| m.items.pointed.get() == Some(key))
-            {
-                close_other_submenu(m.this_level(), None, OpenChangeReason::Focus);
+            // Focus can arrive after AppKit has dismissed the owning menu.
+            if let Some(m) = &moved {
+                if !m.aim.clear_if_live() {
+                    return;
+                }
+                if !key.is_some_and(|key| m.items.pointed.get() == Some(key)) {
+                    close_other_submenu(m.this_level(), None, OpenChangeReason::Focus);
+                }
             }
+            focused.set(true);
         })
         .on_blur(move || focused.set(false))
         .when(terminal, |v| v.flex_row())
         .when_some(sheet, |v, m| {
             v.style_when(move || !m.shown(), |s| s.hidden())
         })
-        // Over another item, a submenu of its level closes, unless the
-        // pointer is on its way to it.
-        .on_mouse_enter(move |_: &MouseEvent| {
-            if let Some(m) = &hover {
-                m.this_level().pointer_over_item();
-            }
-        })
-        .when_some(moved_over, |v, (items, key)| {
-            v.on_mouse_move(move |_: &MouseEvent| {
-                if !disabled.get_untracked() {
-                    items.point(key, node);
+        .when_some(pointer_move, |v, (aim, key, items, enter, focus)| {
+            v.on_mouse_enter(move |event: &MouseEvent| {
+                if !aim.defer(key, event.page_position, enter.clone()) {
+                    enter();
                 }
             })
-        })
-        .when_some(left, |v, (items, key)| {
-            v.on_mouse_leave(move |_: &MouseEvent| items.unpoint(key, node))
+            .on_mouse_move(move |event: &MouseEvent| {
+                if !aim.defer(key, event.page_position, focus.clone()) {
+                    focus();
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                aim.leave_row(key);
+                items.unpoint(key, node);
+            })
         })
         .on_press(move |e: &PressEvent| {
+            if let Some(m) = &chosen
+                && !m.aim.clear_if_live()
+            {
+                return;
+            }
             // A Return or Space typed ahead of a key move selects the item
             // the keys move to.
             if let (Some(m), Some(key)) = (&chosen, key)
@@ -3588,6 +3649,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         level: id,
         popup: presence.popup(),
         open_sub: signal(None),
+        aim: SubmenuAim::new(),
         open,
         leave: (!sheet).then(|| leave.clone()),
         ..menu.clone()
@@ -3695,6 +3757,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
     // that the pointer opened; its own stays as it is.
     let pointed = menu.items.pointed.clone();
     let focus_in = Rc::new(move || {
+        if !menu.aim.clear_if_live() {
+            return;
+        }
         focused.set(true);
         // The pointer's focus leaves that to its hover.
         if pointed.get() != Some(item_key) {
@@ -3802,7 +3867,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
     // focus, as over any item of its menu.
     let pointed = {
         let items = menu.items.clone();
-        Rc::new(move |_: &MouseEvent| {
+        Rc::new(move || {
             if !props.disabled.get_untracked() {
                 items.point(item_key, anchor);
             }
@@ -3830,7 +3895,29 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
             }
         })
     };
-    let pressed = open_by;
+    // MagicTutor fork: 子菜单触发器离开时启动 SubmenuAim 走廊，并在进入子菜单弹层或点击时清理，防止斜向滑向子菜单时提前关闭；退场条件：上游 Submenu 原生实现斜向安全走廊。
+    let aim = menu.aim;
+    let last_pointer = stored(None);
+    let popup_position = stored(None::<OverlayPosition>);
+    let enter: Rc<dyn Fn()> = {
+        let hovered = hovered.clone();
+        Rc::new(move || hovered(OpenChangeReason::Hover))
+    };
+    let move_pointer: Rc<dyn Fn()> = {
+        let (enter, pointed) = (enter.clone(), pointed.clone());
+        Rc::new(move || {
+            enter();
+            pointed();
+        })
+    };
+    let pressed = {
+        let open_by = open_by.clone();
+        Rc::new(move || {
+            if aim.clear_if_live() {
+                open_by(OpenChangeReason::TriggerPress);
+            }
+        })
+    };
     // Laid out, the trigger focuses what an opening from the keyboard asked
     // for, as an item does: the items are made after the opening, and a
     // menu whose items are all submenus has no other item to do it.
@@ -3853,16 +3940,17 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                 move || focus_in()
             })
             .on_blur(move || focused.set(false))
-            .on_mouse_enter(move |_: &MouseEvent| hovered(OpenChangeReason::Hover))
-            .on_mouse_move(move |e: &MouseEvent| pointed(e))
+            .on_mouse_enter(move |_: &MouseEvent| enter())
+            .on_mouse_move(move |_: &MouseEvent| pointed())
             .on_mouse_leave(move |e: &MouseEvent| unpointed(e))
-            .on_press(move || pressed(OpenChangeReason::TriggerPress))
+            .on_press(move || pressed())
             .child(props.trigger.place(|t| t.flex_grow(1.0)))
             .child(text(SUBMENU_ARROW).text_color(move || crate::theme::theme().muted_foreground))
             .into_element(),
         false => props.trigger.place(move |t| {
-            let (pointed, unpointed) = (pointed.clone(), unpointed.clone());
-            let (hovered, pressed) = (hovered.clone(), pressed.clone());
+            let (enter, move_pointer, pressed) =
+                (enter.clone(), move_pointer.clone(), pressed.clone());
+            let unpointed = unpointed.clone();
             let laid_out = laid_out.clone();
             t.element_ref(&anchor)
                 .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
@@ -3877,10 +3965,32 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                     move || focus_in()
                 })
                 .on_blur(move || focused.set(false))
-                .on_mouse_enter(move |_: &MouseEvent| hovered(OpenChangeReason::Hover))
-                .on_mouse_move(move |e: &MouseEvent| pointed(e))
-                .on_mouse_leave(move |e: &MouseEvent| unpointed(e))
-                .on_press(move || pressed(OpenChangeReason::TriggerPress))
+                .on_mouse_enter(move |event: &MouseEvent| {
+                    last_pointer.replace(Some(event.page_position));
+                    if sub_open.get_untracked() {
+                        aim.clear();
+                    }
+                    if !aim.defer(item_key, event.page_position, enter.clone()) {
+                        enter();
+                    }
+                })
+                .on_mouse_move(move |event: &MouseEvent| {
+                    last_pointer.replace(Some(event.page_position));
+                    if !aim.defer(item_key, event.page_position, move_pointer.clone()) {
+                        move_pointer();
+                    }
+                })
+                .on_mouse_leave(move |event: &MouseEvent| {
+                    aim.leave_row(item_key);
+                    if sub_open.get_untracked()
+                        && let (Some(origin), Some(position)) =
+                            (last_pointer.replace(None), popup_position.get())
+                    {
+                        aim.start(origin, position.bounds, position.placement);
+                    }
+                    unpointed(event);
+                })
+                .on_press(move || pressed())
         }),
     };
     let items = menu.items.clone();
@@ -3930,9 +4040,15 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                     .placement(Placement::Right)
                     .align(Align::Start)
                     .role(AccessibilityRole::Menu)
+                    // MagicTutor fork: 子菜单退出时冻结位置，并在定位后回写 popup_position、进入时清理 SubmenuAim；退场条件：上游 Submenu 原生支持退出定锚与斜向走廊。
+                    .hold_position(move || presence.ending())
                     // As the menu's: held to its room, its items scroll.
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-                    .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+                    .on_position(move |p: &OverlayPosition| {
+                        popup_position.replace(Some(*p));
+                        room.set(Some(p.available.height));
+                    })
+                    .on_mouse_enter(move |_: &MouseEvent| aim.clear())
                     .on_cancel(cancel.clone())
                     .child(items_scroll(&items, id, props.children))
             },

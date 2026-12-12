@@ -28,6 +28,10 @@ pub struct ToolbarProps {
     /// What screen readers call the toolbar ("Formatting"), when a page
     /// has more than one.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// Enter at the current selected or pressed item when the toolbar gets
+    /// the keyboard, unless the focus was already on, or last left, an item.
+    #[prop(default)]
+    pub focus_selected: Prop<bool>,
     /// The items (`Button`, `Toggle`, `Link`, a `ToggleGroup`, a `Menu` or
     /// a `Popover`, whose trigger is an item), their [`ToolbarGroup`]s and
     /// [`ToolbarSeparator`]s, and whatever else the app lays out among
@@ -60,8 +64,12 @@ pub struct ToolbarProps {
 #[component]
 pub fn Toolbar(props: ToolbarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
+    // MagicTutor fork: 透传 focus_selected 到 Pattern::Toolbar，使单值工具栏（如批注样式/颜色）Tab 进入时落在当前选中项；退场条件：上游 Toolbar 原生支持 focus_selected。
     provide_bar(Bar::new(
-        Roving::new(Pattern::Toolbar(axis)),
+        Roving::new(Pattern::Toolbar {
+            axis,
+            focus_selected: props.focus_selected.get_untracked(),
+        }),
         props.disabled,
         Some(axis),
     ));
@@ -81,6 +89,10 @@ pub struct ToolbarGroupProps {
     pub disabled: Prop<bool>,
     /// What screen readers call the group ("History", "Alignment").
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// Enter at the current selected or pressed item when the toolbar gets
+    /// the keyboard, unless the focus was already on, or last left, an item.
+    #[prop(default)]
+    pub focus_selected: Prop<bool>,
     /// The group's items, and whatever the app lays out among them.
     pub children: Prop<Children>,
 }

@@ -68,6 +68,14 @@ pub enum ColorFormat {
     Oklch,
 }
 
+// MagicTutor fork: 暴露与取色器事件一致的颜色格式化方法 format_color，供宿主颜色展示与输入框同步；退场条件：上游 ColorFormat 原生公开 format_color。
+impl ColorFormat {
+    /// Write a color in the same notation used by a picker's events.
+    pub fn format_color(self, color: Hsla) -> String {
+        Model::from_hsla(color).format(self)
+    }
+}
+
 /// The range of a channel as the user sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Spec {

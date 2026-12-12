@@ -5,6 +5,7 @@
 use nsh_core::{
     Cursor,
     element::Style,
+    element::desktop::set_live_resize,
     geometry::{Along, Axis, Edges, radians},
     prelude::*,
 };
@@ -140,6 +141,7 @@ pub(crate) fn band(
             let active = state.get_untracked().is_active();
             set(ResizeHandleState::Idle);
             if active {
+                set_live_resize(false);
                 drag(Drag::End(offset(e)));
             }
         }
@@ -202,6 +204,8 @@ pub(crate) fn band(
     let moved = drag;
     band.on_responder_grant(move |_: &ResponderEvent| {
         set(ResizeHandleState::Pressed);
+        // MagicTutor fork: 分栏手柄拖拽起止通知桌面宿主进入/退出 live_resize，抑制拖拽期间昂贵的重排与重绘抖动；退场条件：上游 ResizeHandle 原生触发 live_resize。
+        set_live_resize(true);
         started(Drag::Start);
     })
     .on_responder_move(move |e: &ResponderEvent| {
@@ -394,8 +398,8 @@ pub enum ResizeHandleEvent {
 /// (followed natively, in the core, for as long as the pointer is down,
 /// wherever it goes) and its progression (`ResizeHandleState`); what a
 /// drag resizes is the caller's, from `onDragMove`'s offset. Its look is
-/// the app's indicator, its children. Rust only: a drag reports every
-/// move.
+/// the app's indicator, its children. TSX uses the same native band
+/// through `nsh/base`.
 #[component]
 pub fn ResizeHandle(props: ResizeHandleProps, cx: Scope<ResizeHandleEvent>) -> impl IntoElement {
     let state = signal(ResizeHandleState::Idle);

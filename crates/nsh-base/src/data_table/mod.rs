@@ -122,6 +122,10 @@ pub struct DataTableColumn {
     /// (`onSortChange`; the app sorts its data and sets `sort`).
     #[prop(default)]
     pub sortable: bool,
+    // MagicTutor fork: 暴露列级排序无障碍名称 sort_label、自定义排序图标 render_sort_indicator 与 focus_keyboard 聚焦入口；退场条件：上游 DataTable 原生提供这些接口。
+    /// The accessible name of the sort action, in the current app language.
+    #[prop(skip_none)]
+    pub sort_label: Option<SharedString>,
     /// Where it stays while the other columns scroll under it: at the
     /// left (`true` or `"left"`), leading the others, or at the right
     /// (`"right"`), after them; fixed columns keep their order.
@@ -563,6 +567,9 @@ pub struct DataTableProps {
     pub render_cell: Prop<Option<Renderer<DataTableCell>>>,
     /// A title drawn by the app, across its cell.
     pub render_header_cell: Prop<Option<Renderer<DataTableHeaderCell>>>,
+    /// Draws the artwork inside a sortable title's existing sort button.
+    /// The button still handles sorting and accessibility.
+    pub render_sort_indicator: Prop<Option<Renderer<DataTableHeaderCell>>>,
     /// What shows when there are no rows.
     pub empty: Prop<Option<Slot>>,
     /// What shows over the rows while `loading`.
@@ -707,7 +714,7 @@ impl DataTableApi {
     /// Page Down, Tab, Escape and the copy shortcut act on it until another
     /// press or `blur`.
     pub fn focus(&self) {
-        self.dt.set_focus(true);
+        self.dt.focus_keyboard();
     }
 
     /// What the last context menu was asked for at (`onContextMenu`), marked

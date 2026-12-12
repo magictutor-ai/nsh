@@ -1250,11 +1250,19 @@ fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
     let custom = computed(move || parts.render_item.with(Option::is_some));
     view()
         .role(AccessibilityRole::Option)
+        // MagicTutor fork: 为命令面板选项暴露稳定 command-option-{id} test_id 并同步 selected 无障碍态，供 CUA 自动化精确定位与断言；退场条件：上游 Command 原生暴露选项 test_id 与 selected 态。
+        .test_id_with(move || {
+            item.with(|item| {
+                item.as_ref()
+                    .map(|item| SharedString::from(format!("command-option-{}", item.id)))
+            })
+        })
         .focusable(false)
         .disabled(disabled)
         .label(label)
         .accessibility_state(move || AccessibilityState {
             disabled: disabled.get(),
+            selected: highlighted.get(),
             checked: checked.get().then_some(Checked::True),
             ..AccessibilityState::default()
         })

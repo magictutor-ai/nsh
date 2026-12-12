@@ -647,6 +647,9 @@ pub struct CalendarProps {
     pub previous_accessibility_label: Prop<Option<SharedString>>,
     /// What screen readers say for Next.
     pub next_accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 暴露日历项稳定 test_id 前缀与非交互内容样式（支持多月消歧标签与居中按钮内容），供 CUA 定位与定制日历外观；退场条件：上游 Calendar 原生支持 item_test_id_prefix/item_content_style 及多月无障碍消歧。
+    /// Prefix for the stable identifiers of the calendar items.
+    pub item_test_id_prefix: Prop<Option<SharedString>>,
     /// The classes of the header: Previous, the toggles (or the months'
     /// titles), Next, in a row.
     pub header_class: Prop<Option<SharedString>>,
@@ -686,6 +689,8 @@ pub struct CalendarProps {
     /// too, which its number inherits.
     #[prop(default)]
     pub item_style: Prop<TextPartStyle>,
+    /// Optional style on the non-interactive content of each actionable item.
+    pub item_content_style: Prop<Option<Style>>,
     /// Draws each item's content (`gpui-base`'s item slot) from what the
     /// item is, never its state (the item's classes are): month and
     /// weekday names, today's mark, the range's band (`group-data-range-*:`).
@@ -778,6 +783,7 @@ pub(crate) struct Config {
     pub(crate) year_range: Prop<Option<YearRange>>,
     pub(crate) previous_accessibility_label: Prop<Option<SharedString>>,
     pub(crate) next_accessibility_label: Prop<Option<SharedString>>,
+    pub(crate) item_test_id_prefix: Prop<Option<SharedString>>,
     pub(crate) header_class: Prop<Option<SharedString>>,
     pub(crate) header_style: Prop<Style>,
     pub(crate) body_class: Prop<Option<SharedString>>,
@@ -788,6 +794,7 @@ pub(crate) struct Config {
     pub(crate) row_style: Prop<Style>,
     pub(crate) item_class: Prop<Option<SharedString>>,
     pub(crate) item_style: Prop<TextPartStyle>,
+    pub(crate) item_content_style: Prop<Option<Style>>,
     pub(crate) render_item: Prop<Option<Renderer<CalendarEntry>>>,
 }
 
@@ -1662,7 +1669,43 @@ fn item(
         disabled,
         role,
     } = states;
+    let item_id = key.clone();
+    let content = dynamic(move || {
+        if custom.get() {
+            let key = key.clone();
+            return dynamic(move || {
+                if !shown.is_none_or(|shown| shown.get()) {
+                    return None;
+                }
+                let render = config.render_item.get()?;
+                Some(render.render(key(), entry.get()))
+            });
+        }
+        let content = content.clone();
+        text(move || content()).into_element()
+    });
+    let content = if !grid.terminal
+        && role == AccessibilityRole::Button
+        && config.item_content_style.get_untracked().is_some()
+    {
+        view()
+            .items_center()
+            .justify_center()
+            .pointer_events(PointerEvents::None)
+            .inline_style(move || config.item_content_style.get().unwrap_or_default())
+            .child(content)
+            .into_element()
+    } else {
+        content.into_element()
+    };
     view()
+        .test_id_with(move || {
+            config.item_test_id_prefix.with(|prefix| {
+                prefix
+                    .as_ref()
+                    .map(|prefix| format!("{prefix}{}", item_id()).into())
+            })
+        })
         .role(role)
         .disabled(disabled)
         .accessibility_state(move || AccessibilityState {
@@ -1675,20 +1718,7 @@ fn item(
             v.app_class(config.item_class)
                 .inline_style(move || config.item_style.get())
         })
-        .child(dynamic(move || {
-            if custom.get() {
-                let key = key.clone();
-                return dynamic(move || {
-                    if !shown.is_none_or(|shown| shown.get()) {
-                        return None;
-                    }
-                    let render = config.render_item.get()?;
-                    Some(render.render(key(), entry.get()))
-                });
-            }
-            let content = content.clone();
-            text(move || content()).into_element()
-        }))
+        .child(content)
 }
 
 /// Previous or Next.
@@ -2210,13 +2240,24 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             me.focus();
         });
     });
-    // Screen readers hear the whole date (`gpui-base`'s `aria_label`).
+    // Screen readers hear the whole date. When two visible months draw the
+    // same date, only its own month uses the bare date as its label.
+    let accessibility_label = move || {
+        let day = date.get();
+        let first = grid.page.get();
+        let last = first + Months::new(grid.months());
+        if !own.get() && day >= first && day < last {
+            format!("{} ({})", label.get(), page.get().format("%Y-%m")).into()
+        } else {
+            label.get()
+        }
+    };
     item(
         grid,
         key,
         entry,
         states,
-        move || label.get(),
+        accessibility_label,
         Some(Rc::new(move || date.get().day().to_string().into())),
         shown,
     )
@@ -2316,6 +2357,7 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
         year_range: props.year_range,
         previous_accessibility_label: props.previous_accessibility_label,
         next_accessibility_label: props.next_accessibility_label,
+        item_test_id_prefix: props.item_test_id_prefix,
         header_class: props.header_class,
         header_style: props.header_style,
         body_class: props.body_class,
@@ -2326,6 +2368,7 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
         row_style: props.row_style,
         item_class: props.item_class,
         item_style: props.item_style,
+        item_content_style: props.item_content_style,
         render_item: props.render_item,
     };
     let grid = Grid::new(config, value);
@@ -2450,6 +2493,8 @@ mod tests {
             row_style: Prop::default(),
             item_class: Prop::default(),
             item_style: Prop::default(),
+            item_content_style: Prop::default(),
+            item_test_id_prefix: Prop::default(),
             render_item: Prop::default(),
         };
         let grid = Grid {

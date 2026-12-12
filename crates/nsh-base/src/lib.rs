@@ -141,7 +141,10 @@ pub use crate::{
         Avatar, AvatarElement, AvatarEvent, AvatarGroup, AvatarGroupElement, AvatarGroupProps,
         AvatarProps, AvatarStatus, avatar, avatar_group,
     },
-    button::{Button, ButtonElement, ButtonEvent, ButtonProps, button},
+    button::{
+        Button, ButtonActivationEvent, ButtonElement, ButtonEvent, ButtonPressEvent, ButtonProps,
+        button,
+    },
     calendar::{
         Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarMonth,
         CalendarProps, CalendarValue, Date, Matcher, YearRange, calendar,
@@ -187,10 +190,11 @@ pub use crate::{
     link::{Link, LinkElement, LinkEvent, LinkOpenWith, LinkProps, link},
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
-        MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
+        MenuEvent, MenuGroup, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
         MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
-        MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
-        SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
+        MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuAim, SubmenuElement,
+        SubmenuEvent, SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator,
+        submenu,
     },
     menu_bar::{MenuBar, MenuBarElement, MenuBarProps, menu_bar},
     menu_button::{
@@ -427,6 +431,8 @@ pub mod parts {
             .register::<Tabs>()
             .register::<Toggle>()
             .register::<ToggleGroup>()
+            // MagicTutor fork: 注册独立 ResizeHandle 组件以支持自由组合分栏手柄；退场条件：上游默认注册 ResizeHandle。
+            .register::<crate::ResizeHandle>()
             .register::<TitleBar>()
             .register::<Toolbar>()
             .register::<ToolbarGroup>()
@@ -439,6 +445,8 @@ pub mod parts {
     pub fn menu(registry: &mut Registry) {
         registry
             .register::<ContextMenu>()
+            // MagicTutor fork: 注册 MenuGroup JS 类供互斥菜单组在 JS/TS 侧直接构造与共享；退场条件：上游 Menu 原生支持互斥组。
+            .class::<crate::menu::MenuGroupClass>()
             .register::<Menu>()
             .register::<crate::MenuBar>()
             .register::<MenuButton>()

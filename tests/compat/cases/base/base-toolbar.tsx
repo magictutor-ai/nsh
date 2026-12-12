@@ -36,6 +36,10 @@ function App() {
         <Button testID="select" accessibilityLabel="Select" style={item} onPress={() => pressed.set("select")} />
         <Button testID="pen" accessibilityLabel="Pen" style={item} onPress={() => pressed.set("pen")} />
       </Toolbar>
+      <Toolbar focusSelected>
+        <Button testID="selected" selected style={item} />
+        <Button testID="focus-entry" toolbarFocusEntry style={item} />
+      </Toolbar>
       <Text>{`Pressed: ${pressed()}`}</Text>
       <Text>{`Bold: ${bold()}`}</Text>
       <View testID="lock" onPress={() => locked.set(!locked())} style={{ height: 20 }} />
