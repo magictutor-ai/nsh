@@ -40,7 +40,8 @@ pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// the current one in use for a while (`IOSurfaceIsInUse`), so a view that
 /// renders every display frame with three found none free one tick in three
 /// and ran at 40 fps on a 60 Hz display.
-const SLOTS: usize = 4;
+// MagicTutor fork: 从 4 提升至 6，避免 120Hz–240Hz 高频拖动/缩放与同帧同步提交时 IOSurface 池耗尽跳帧；退场条件：上游支持可配置缓冲池深度后可恢复。
+const SLOTS: usize = 6;
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
@@ -223,6 +224,24 @@ pub(crate) fn when_done(queue: &wgpu::Queue, f: impl FnOnce() + Send + 'static) 
     true
 }
 
+// MagicTutor fork: 用原生 Metal commandBuffer.waitUntilCompleted() 替代 wgpu_hal 内部 1ms thread::sleep 轮询，
+// 将同步帧锁等待耗时从 >=1ms 降至微秒级；退场条件：wgpu-hal Metal wait 改为事件/信号量等待后可移除。
+pub(crate) fn wait_until_completed(queue: &wgpu::Queue) -> bool {
+    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+
+    // SAFETY: 在同一串行 MTLCommandQueue 上提交空屏障 commandBuffer 并同步等待，
+    // Metal 保证 FIFO 完成顺序，返回时此前所有 wgpu 提交均已进入 Completed 状态。
+    let Some(hal) = (unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return false;
+    };
+    let Some(buffer) = hal.as_raw().commandBuffer() else {
+        return false;
+    };
+    buffer.commit();
+    buffer.waitUntilCompleted();
+    true
+}
+
 /// Whether `queue` is Metal's ([`when_done`] can tell).
 pub(crate) fn is_metal(queue: &wgpu::Queue) -> bool {
     // SAFETY: the raw queue is only looked at.
@@ -238,6 +257,19 @@ impl Submitted {
     pub(crate) fn after_submit(self, queue: &wgpu::Queue) {
         let flag = self.0;
         queue.on_submitted_work_done(move || flag.store(state::DONE, Ordering::Release));
+    }
+
+    // MagicTutor fork: 同帧多 GpuView 合批提交后共用单个 on_submitted_work_done 回调，减少 Metal 回调与队列同步开销；退场条件：上游支持同帧合批提交后可移除。
+    pub(crate) fn after_submit_batch(batch: Vec<Self>, queue: &wgpu::Queue) {
+        if batch.is_empty() {
+            return;
+        }
+        let flags: Vec<Arc<AtomicU8>> = batch.into_iter().map(|s| s.0).collect();
+        queue.on_submitted_work_done(move || {
+            for flag in flags {
+                flag.store(state::DONE, Ordering::Release);
+            }
+        });
     }
 }
 

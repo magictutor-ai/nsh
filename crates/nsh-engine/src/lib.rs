@@ -80,6 +80,37 @@ pub use nsh_core::{
 };
 #[cfg(feature = "js-core")]
 pub use nsh_js::BYTECODE_VERSION;
+// MagicTutor fork: 暴露 ScriptExtension 与 ScriptExtensionFactory，允许宿主在 JS 引擎线程内挂载调试/扩展命令并订阅运行时错误；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+/// Host-installed extension attached to a running JS engine thread.
+#[cfg(feature = "js-core")]
+pub trait ScriptExtension {
+    /// Handles a host JSON command on the engine thread.
+    fn command(&mut self, request: nsh_core::JsonValue) -> Result<nsh_core::JsonValue, String>;
+    /// Observes an uncaught exception or unhandled rejection reported by the JS runtime.
+    fn runtime_error(&mut self, _kind: &str, _message: &str) {}
+}
+
+/// Factory registered in [`EngineContext`] to construct a [`ScriptExtension`] once JS starts.
+#[cfg(feature = "js-core")]
+#[derive(Clone)]
+pub struct ScriptExtensionFactory(
+    pub  std::sync::Arc<
+        dyn Fn(std::rc::Rc<nsh_js::Host>) -> Result<Box<dyn ScriptExtension>, String> + Send + Sync,
+    >,
+);
+
+#[cfg(feature = "js-core")]
+impl ScriptExtensionFactory {
+    /// Wraps a thread-safe constructor closure for a [`ScriptExtension`].
+    pub fn new(
+        make: impl Fn(std::rc::Rc<nsh_js::Host>) -> Result<Box<dyn ScriptExtension>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(make))
+    }
+}
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
@@ -1513,6 +1544,16 @@ fn system_paths(
 }
 
 impl EngineConfig {
+    // MagicTutor fork: 在进入引擎线程前将 Rust 根声明的默认上下文合并为 EngineContext defaults；退场条件：上游 EngineConfig 自动读取 Root 默认上下文后可移除。
+    fn with_root_context(mut self) -> Self {
+        if let App::Rust(root) = &self.app
+            && let Some(defaults) = root.default_engine_context(data_dir(&self).as_deref())
+        {
+            self.context = self.context.with_defaults(defaults);
+        }
+        self
+    }
+
     /// `app` on a phone-sized surface (390 × 844 points, iOS's header
     /// heights) with nothing else: no network, assets, data directory or
     /// UI sets, the default environment and limits, the shared runtime.
@@ -1662,7 +1703,20 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
+    // MagicTutor fork: 支持向 JS 引擎线程派发 ScriptExtension 指令；退场条件：上游提供原生扩展消息通道后可移除。
+    #[cfg(feature = "js-core")]
+    Extension(
+        nsh_core::JsonValue,
+        Box<dyn FnOnce(Result<nsh_core::JsonValue, String>) + Send>,
+    ),
     Event(NodeId, EventKind, EventPayload),
+    // MagicTutor fork: 携带 InputTrace 标识的事件消息，用于在引擎线程打点端到端输入延迟；退场条件：上游原生提供输入链路追踪后可移除。
+    TracedEvent(
+        nsh_core::input_trace::InputTrace,
+        NodeId,
+        EventKind,
+        EventPayload,
+    ),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -1895,6 +1949,21 @@ impl EngineControl {
         let _ = self.tx.send(Message::Event(id, event, payload));
     }
 
+    // MagicTutor fork: 允许平台层派发携带 InputTrace 的输入事件，串联原生输入到引擎提交的端到端耗时；退场条件：上游 EngineControl 原生支持输入追踪后可移除。
+    /// Delivers a native event with an explicit performance probe identity.
+    pub fn dispatch_traced_event(
+        &self,
+        trace: nsh_core::input_trace::InputTrace,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+    ) {
+        self.downloads.dispatch(id, event, &payload);
+        let _ = self
+            .tx
+            .send(Message::TracedEvent(trace, id, event, payload));
+    }
+
     /// Reports the content offset of a scroll view or list, and how many
     /// scrolls the core asked for (`MountItem::ScrollBy` items and
     /// `Command::ScrollTo` commands for the view) were applied before it.
@@ -2076,6 +2145,21 @@ impl EngineControl {
     #[doc(hidden)]
     pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
+    }
+
+    // MagicTutor fork: 向 JS 引擎线程发送 ScriptExtension 控制命令并异步回调结果；退场条件：上游引擎原生支持 JS 扩展指令后可移除。
+    /// Sends a JSON command to the attached [`ScriptExtension`] on the engine thread.
+    #[cfg(feature = "js-core")]
+    pub fn extension_command(
+        &self,
+        request: nsh_core::JsonValue,
+        reply: impl FnOnce(Result<nsh_core::JsonValue, String>) + Send + 'static,
+    ) {
+        if let Err(error) = self.tx.send(Message::Extension(request, Box::new(reply))) {
+            if let Message::Extension(_, reply) = error.0 {
+                reply(Err("engine stopped".into()));
+            }
+        }
     }
 
     /// A press at `page` (root view coordinates) that view `id`'s native
@@ -2456,6 +2540,8 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     let (tx, rx) = messages;
     raise_thread_priority();
     config.context = app_context(&config);
+    // MagicTutor fork: 合并纯 Rust 根默认上下文后再进入引擎线程上下文；退场条件：上游在 app_context 内合并根默认上下文后可移除。
+    let config = config.with_root_context();
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
@@ -2598,6 +2684,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         setup(&control);
         let resources = LaunchResources::open(&config);
         config.context = app_context(&config);
+        // MagicTutor fork: 合并纯 Rust 根默认上下文后再进入本地引擎上下文；退场条件：上游在 app_context 内合并根默认上下文后可移除。
+        let config = config.with_root_context();
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
@@ -3200,6 +3288,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                         }),
                         host: Rc::new(host_bridge),
                         lazy_rows: config.content_culling,
+                        // MagicTutor fork: 从 EngineContext 读取宿主注册的 ScriptExtensionFactory 传入 JS 宿主；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+                        #[cfg(feature = "js-core")]
+                        extension: config.context.get::<ScriptExtensionFactory>(),
                     }
                 };
                 #[cfg(not(any(
@@ -4976,11 +5067,16 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         reserved_regions: env.reserved_regions,
         title_bar: env.title_bar,
         window_state: env.window_state,
+        // MagicTutor fork: 透传原生标题栏控件几何与 macOS 无障碍偏好（高对比度、降低透明度、无颜色区分）；退场条件：上游 Environment 原生包含上述字段后可移除。
+        title_bar_controls: env.title_bar_controls,
         keyboard_height: env.keyboard_height,
         keyboard_duration: env.keyboard_duration,
         dark: env.color_scheme == ColorScheme::Dark,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
+        increase_contrast: env.increase_contrast,
+        reduce_transparency: env.reduce_transparency,
+        differentiate_without_color: env.differentiate_without_color,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
         rtl: env.rtl,
@@ -5187,6 +5283,23 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
+        // MagicTutor fork: 处理宿主发往 ScriptExtension 的控制命令；退场条件：上游提供原生扩展指令通道后可移除。
+        #[cfg(feature = "js-core")]
+        Message::Extension(request, reply) => {
+            reply(
+                script
+                    .ok_or_else(|| "app has no JavaScript runtime".to_owned())
+                    .and_then(|script| script.extension_command(request)),
+            );
+        }
+        // MagicTutor fork: 在输入追踪上下文中处理带 InputTrace 的原生事件并记录引擎阶段耗时；退场条件：上游引擎原生支持输入追踪后可移除。
+        Message::TracedEvent(trace, id, event, payload) => {
+            trace.record("engine");
+            state.dispatch_mouse_moves(script);
+            return nsh_core::input_trace::with_input(trace, || {
+                handle(script, state, Message::Event(id, event, payload))
+            });
+        }
         Message::Event(id, event, mut payload) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners

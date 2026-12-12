@@ -509,6 +509,30 @@ impl FrameTarget {
         self.submit_on(queue, None, destination, encoder, Writes::default());
     }
 
+    // MagicTutor fork: 将 Surface 编码产物暂存给 gpu::run 统一单次 queue.submit，消除多视图同帧多次内核提交；退场条件：上游内置合批提交后可移除。
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn stage_surface_submit(
+        &mut self,
+        destination: Destination,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<
+        (wgpu::CommandBuffer, crate::shader_surfaces::Submitted),
+        (Destination, wgpu::CommandEncoder),
+    > {
+        match destination {
+            Destination::Surface(i) => {
+                self.serial += 1;
+                let submitted = self
+                    .surfaces
+                    .as_mut()
+                    .expect("surfaces")
+                    .submitting(i, self.serial);
+                Ok((encoder.finish(), submitted))
+            }
+            other => Err((other, encoder)),
+        }
+    }
+
     /// As [`Self::submit`], after writing `writes`. When using `send`, the
     /// destination is busy as soon as the frame is queued, before the
     /// submitting thread finishes the encoder and sends it to the GPU.

@@ -154,6 +154,10 @@ enum Command {
     Surfaces(NodeId, bool),
     Remove(NodeId),
     Frame,
+    // MagicTutor fork: 主线程在同一 CATransaction 内等待渲染线程完成提交并采集最新帧，消除 GpuView 与 CALayer 2 帧相位撕裂；附带发送时间戳用于 nsh::perf 阶段耗时诊断；退场条件：上游合入同步帧锁机制后可移除。
+    FrameSync(mpsc::SyncSender<()>, std::time::Duration, Instant),
+    // MagicTutor fork: 供原生测试代理按需查询 GPU 视图路径几何；退场条件：上游支持后可移除。
+    InspectPaths(NodeId, mpsc::SyncSender<Option<JsonValue>>),
 }
 
 /// What the render thread gives back.
@@ -229,6 +233,18 @@ pub struct GpuViews {
     worker: Option<Worker>,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+}
+
+fn view_needs_sync(v: &View) -> bool {
+    if v.needs_render() {
+        return true;
+    }
+    let frames = v.shared.frames();
+    frames.presentation == Presentation::ClearPending
+        || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
+        || (!v.shared.hidden.load(Ordering::Acquire)
+            && has_area(v.pixels)
+            && frames.target.pending())
 }
 
 impl GpuViews {
@@ -398,6 +414,44 @@ impl GpuViews {
         }
     }
 
+    /// MagicTutor fork: 返回当前仍需渲染或有在途/未采集帧的 GPU 视图 ID 列表，供 nsh::perf 诊断定位卡顿视图；退场条件：上游内置同步帧锁后可移除。
+    pub fn pending_view_ids(&self) -> Vec<NodeId> {
+        self.views
+            .iter()
+            .filter_map(|(&id, v)| view_needs_sync(v).then_some(id))
+            .collect()
+    }
+
+    /// MagicTutor fork: 在主线程 CATransaction 内同步等待本帧脏或在途 GPU 视图完成并立即采集，实现与同批次 CALayer 0 帧相位对齐；退场条件：上游原生支持同步帧锁后可移除。
+    pub fn flush_sync(&mut self, timeout: std::time::Duration, mut f: impl FnMut(NodeId)) {
+        let needs_sync = self.views.values().any(view_needs_sync);
+        if needs_sync {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send(Command::FrameSync(tx, timeout, Instant::now()));
+            let _ = rx.recv_timeout(timeout);
+        }
+        if let Some(Some(device)) = self.worker.as_ref().and_then(|w| w.device.get()) {
+            let _ = device.device.poll(wgpu::PollType::Poll);
+            for (&id, view) in &self.views {
+                let changed = {
+                    let mut frames = view.shared.frames();
+                    if has_area(view.pixels) && frames.target.collect() {
+                        frames.presentation = Presentation::Frame;
+                        true
+                    } else if frames.presentation == Presentation::ClearPending {
+                        frames.presentation = Presentation::Empty;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    f(id);
+                }
+            }
+        }
+    }
+
     /// The events the renderers emitted since the last call: the view,
     /// the event's name and its data, which the backend reports as the
     /// view's `NativeEvent`.
@@ -437,6 +491,17 @@ impl GpuViews {
         let view = self.views.get(&id)?;
         let frames = view.shared.frames();
         frames.target.surface().map(f)
+    }
+
+    // MagicTutor fork: 按需向 GPU 渲染线程查询视图的路径内省结果；退场条件：上游支持后可移除。
+    /// Inspects recorded GPU/canvas paths for `id` (used by native test agents).
+    pub fn inspect_paths(&self, id: NodeId) -> Option<JsonValue> {
+        let worker = self.worker.as_ref()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        worker.tx.send(Command::InspectPaths(id, tx)).ok()?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
     }
 }
 
@@ -538,22 +603,141 @@ fn run(
     while let Ok(first) = rx.recv() {
         // Everything queued meanwhile, then one round of frames.
         let mut frame = false;
+        let mut sync_waiters: Vec<mpsc::SyncSender<()>> = Vec::new();
+        let mut sync_timeout = std::time::Duration::ZERO;
+        let mut earliest_sync_sent: Option<Instant> = None;
         for command in std::iter::once(first).chain(rx.try_iter()) {
-            frame |= apply(&mut views, device, command);
+            match command {
+                Command::FrameSync(tx, timeout, sent) => {
+                    sync_waiters.push(tx);
+                    sync_timeout = sync_timeout.max(timeout);
+                    earliest_sync_sent = Some(match earliest_sync_sent {
+                        Some(prev) => prev.min(sent),
+                        None => sent,
+                    });
+                    frame = true;
+                }
+                Command::InspectPaths(id, tx) => {
+                    let result = views
+                        .get(&id)
+                        .and_then(|v| v.renderer.as_ref())
+                        .and_then(|r| r.inspect_paths());
+                    let _ = tx.try_send(result);
+                }
+                other => frame |= apply(&mut views, device, other),
+            }
         }
         let Some(device) = device else {
             for view in views.values() {
                 view.shared.due.store(false, Ordering::Release);
             }
+            for tx in sync_waiters {
+                let _ = tx.try_send(());
+            }
             continue;
         };
         if !frame {
+            for tx in sync_waiters {
+                let _ = tx.try_send(());
+            }
             continue;
         }
+        let trace_sync =
+            !sync_waiters.is_empty() && log::log_enabled!(target: "nsh::perf", log::Level::Info);
+        let queue_wait_us = if trace_sync {
+            earliest_sync_sent.map_or(0, |s| s.elapsed().as_micros())
+        } else {
+            0
+        };
         let mut events = Vec::new();
         let mut ready = false;
+        let mut rendered_trace: Vec<(NodeId, u32, u32, u128)> = Vec::new();
+        let mut skipped_busy: Vec<NodeId> = Vec::new();
+        let mut encode_us: u128 = 0;
+        #[cfg(target_vendor = "apple")]
+        let mut submit_batch: Vec<(
+            wgpu::CommandBuffer,
+            crate::shader_surfaces::Submitted,
+        )> = Vec::new();
         for (&id, view) in &mut views {
-            ready |= render(device, format, view, |e| events.push((id, e.name, e.data)));
+            let t_view = trace_sync.then(Instant::now);
+            let outcome = render_measured(
+                device,
+                format,
+                view,
+                #[cfg(target_vendor = "apple")]
+                Some(&mut submit_batch),
+                |e| events.push((id, e.name, e.data)),
+            );
+            match outcome {
+                RenderOutcome::Rendered => {
+                    ready = true;
+                    if let Some(t0) = t_view {
+                        let us = t0.elapsed().as_micros();
+                        encode_us += us;
+                        rendered_trace.push((id, view.pixels.0, view.pixels.1, us));
+                    }
+                }
+                RenderOutcome::SkippedBusy => {
+                    if trace_sync {
+                        skipped_busy.push(id);
+                    }
+                }
+                RenderOutcome::NotDue => {}
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        if !submit_batch.is_empty() {
+            let t_sub = trace_sync.then(Instant::now);
+            let mut cmds = Vec::with_capacity(submit_batch.len());
+            let mut submitted = Vec::with_capacity(submit_batch.len());
+            for (cmd, sub) in submit_batch {
+                cmds.push(cmd);
+                submitted.push(sub);
+            }
+            device.queue.submit(cmds);
+            crate::shader_surfaces::Submitted::after_submit_batch(submitted, &device.queue);
+            if let Some(t0) = t_sub {
+                encode_us += t0.elapsed().as_micros();
+            }
+        }
+        if !sync_waiters.is_empty() {
+            let has_pending = ready || views.values().any(|v| v.shared.frames().target.pending());
+            let mut wait_gpu_us: u128 = 0;
+            let mut poll_us: u128 = 0;
+            if has_pending {
+                let t_wait = trace_sync.then(Instant::now);
+                #[cfg(target_vendor = "apple")]
+                let _ = crate::shader_surfaces::wait_until_completed(&device.queue);
+                if let Some(t0) = t_wait {
+                    wait_gpu_us = t0.elapsed().as_micros();
+                }
+                let t_poll = trace_sync.then(Instant::now);
+                let _ = device.device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(sync_timeout),
+                });
+                if let Some(t0) = t_poll {
+                    poll_us = t0.elapsed().as_micros();
+                }
+            }
+            if trace_sync && (encode_us + wait_gpu_us + poll_us >= 3000 || !skipped_busy.is_empty())
+            {
+                // MagicTutor fork: 仅在开启 nsh::perf 且单轮同步耗时 >=3ms 或 IOSurface 池满时记录，定位 GPU 同步慢阶段；退场条件：上游内置同类探针后可移除。
+                log::info!(
+                    target: "nsh::perf",
+                    "gpu_view_sync_trace queue_wait_us={} encode_us={} wait_gpu_us={} poll_us={} rendered={:?} skipped_busy={:?}",
+                    queue_wait_us,
+                    encode_us,
+                    wait_gpu_us,
+                    poll_us,
+                    rendered_trace,
+                    skipped_busy
+                );
+            }
+            for tx in sync_waiters {
+                let _ = tx.try_send(());
+            }
         }
         if ready {
             let _ = device.device.poll(wgpu::PollType::Poll);
@@ -657,21 +841,50 @@ fn apply(
             views.remove(&id);
         }
         Command::Frame => return true,
+        Command::FrameSync(_, _, _) => return true,
+        Command::InspectPaths(_, _) => return false,
     }
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderOutcome {
+    NotDue,
+    Rendered,
+    SkippedBusy,
+}
+
 /// Renders `view`'s frame if one is due and a destination is free, or
 /// clears it when collapsed. Returns whether there is a change to report.
+#[allow(dead_code)]
 fn render(
     device: &Device,
     format: PixelFormat,
     view: &mut RenderView,
-    mut emit: impl FnMut(GpuEvent),
+    emit: impl FnMut(GpuEvent),
 ) -> bool {
+    render_measured(
+        device,
+        format,
+        view,
+        #[cfg(target_vendor = "apple")]
+        None,
+        emit,
+    ) == RenderOutcome::Rendered
+}
+
+fn render_measured(
+    device: &Device,
+    format: PixelFormat,
+    view: &mut RenderView,
+    #[cfg(target_vendor = "apple")] submit_batch: Option<
+        &mut Vec<(wgpu::CommandBuffer, crate::shader_surfaces::Submitted)>,
+    >,
+    mut emit: impl FnMut(GpuEvent),
+) -> RenderOutcome {
     if !has_area(view.pixels) {
         if !view.dirty {
-            return false;
+            return RenderOutcome::NotDue;
         }
         let mut frames = view.shared.frames();
         frames.target.clear_frame();
@@ -680,17 +893,21 @@ fn render(
             frames.presentation = Presentation::ClearPending;
         }
         view.dirty = false;
-        return cleared;
+        return if cleared {
+            RenderOutcome::Rendered
+        } else {
+            RenderOutcome::NotDue
+        };
     }
     let Some(renderer) = view.renderer.as_mut() else {
-        return false;
+        return RenderOutcome::NotDue;
     };
     if !view.prepared {
         renderer.prepare(&GpuContext::new(&device.device, &device.queue));
         view.prepared = true;
     }
     if (!view.dirty && !renderer.animating()) || view.shared.hidden.load(Ordering::Acquire) {
-        return false;
+        return RenderOutcome::NotDue;
     }
     let (width, height) = view.pixels;
     // A destination, the lock let go while the renderer encodes: the main
@@ -700,10 +917,10 @@ fn render(
         let frames = &mut shared.target;
         let Some(target_format) = frames.surface_format(&device.device, format, width, height)
         else {
-            return false;
+            return RenderOutcome::NotDue;
         };
         let Some(destination) = frames.destination(&device.device, format, width, height) else {
-            return false;
+            return RenderOutcome::SkippedBusy;
         };
         (destination, frames.view(destination).clone(), target_format)
     };
@@ -724,6 +941,25 @@ fn render(
         &mut encoder,
         &mut events,
     )));
+    #[cfg(target_vendor = "apple")]
+    if let Some(batch) = submit_batch {
+        let staged = {
+            view.shared
+                .frames()
+                .target
+                .stage_surface_submit(destination, encoder)
+        };
+        match staged {
+            Ok(item) => batch.push(item),
+            Err((dest, enc)) => view.shared.frames().target.submit(&device.queue, dest, enc),
+        }
+    } else {
+        view.shared
+            .frames()
+            .target
+            .submit(&device.queue, destination, encoder);
+    }
+    #[cfg(not(target_vendor = "apple"))]
     view.shared
         .frames()
         .target
@@ -733,7 +969,7 @@ fn render(
     }
     view.dirty = false;
     view.update_due();
-    true
+    RenderOutcome::Rendered
 }
 
 #[cfg(test)]
@@ -796,7 +1032,7 @@ mod tests {
         }
     }
 
-    fn fill() -> (GpuSource, Arc<std::sync::atomic::AtomicU32>) {
+    pub(super) fn fill() -> (GpuSource, Arc<std::sync::atomic::AtomicU32>) {
         let frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counted = frames.clone();
         let source = nsh_gpu::renderer_source(move || Fill {
@@ -807,7 +1043,7 @@ mod tests {
     }
 
     /// Ticks until a frame of view 1 comes back, or `false` when there is no GPU.
-    fn wait_for_frame(views: &mut GpuViews) -> bool {
+    pub(super) fn wait_for_frame(views: &mut GpuViews) -> bool {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             let mut new = false;
@@ -1021,3 +1257,6 @@ mod tests {
         assert_eq!(pixels(size(px(0.0), px(10.0)), 2.0).0, (0, 0));
     }
 }
+
+#[cfg(test)]
+mod gpu_sync_tests;

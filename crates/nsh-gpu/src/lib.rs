@@ -103,6 +103,12 @@ pub trait GpuRenderer: Send + 'static {
 
     /// Encodes a frame into [`GpuFrame::target`].
     fn render(&mut self, frame: &mut GpuFrame<'_>);
+
+    // MagicTutor fork: 供原生测试代理按需查询 GPU 渲染层当前路径几何，零常规渲染开销；退场条件：上游 GpuRenderer 支持测试内省后可移除。
+    /// Returns optional JSON path array (`[{ kind, ops }]`) for native test inspection.
+    fn inspect_paths(&self) -> Option<JsonValue> {
+        None
+    }
 }
 
 /// The device a renderer prepares with ([`GpuRenderer::prepare`]).

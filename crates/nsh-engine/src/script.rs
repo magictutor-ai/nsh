@@ -6,6 +6,9 @@
 /// Host-owned permissions, data root and event wakeup for native system modules.
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 pub(crate) struct SystemConfig {
+    // MagicTutor fork: 允许宿主通过 EngineContext 注入 ScriptExtensionFactory，在 JS VM 生命周期内接收控制指令与运行时错误；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+    #[cfg(feature = "js-core")]
+    pub(crate) extension: Option<std::sync::Arc<crate::ScriptExtensionFactory>>,
     pub(crate) access: nsh_core::access::Access,
     pub(crate) websocket: Option<std::sync::Arc<dyn nsh_core::websocket::WebSocketTransport>>,
     pub(crate) refuse_connections: Option<nsh_core::element::RefuseConnections>,
@@ -67,7 +70,10 @@ mod imp {
 
     /// A JS app's VM.
     pub(crate) struct Script {
-        host: Host,
+        // MagicTutor fork: 持有宿主注入的 ScriptExtension 与初始化前暂存的运行时错误队列；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+        extension: Rc<RefCell<Option<Box<dyn crate::ScriptExtension>>>>,
+        pending_runtime_errors: Rc<RefCell<Vec<(String, String)>>>,
+        host: Rc<Host>,
         /// An explicit app exit is delivered through the normal platform command path.
         exit_requested: Rc<Cell<bool>>,
         symbolicator: Rc<RefCell<Symbolicator>>,
@@ -78,6 +84,27 @@ mod imp {
         package: Option<Arc<PackageInfo>>,
         /// Told of fatal errors ([`Bundle::trial`]).
         trial: Option<Arc<dyn crate::Trial>>,
+    }
+
+    // MagicTutor fork: 将 JS 未捕获异常与未处理 rejection 转发给 ScriptExtension（未就绪时先排队）；退场条件：上游引擎原生支持 JS 扩展错误订阅后可移除。
+    fn forward_or_queue(
+        ext_slot: &Rc<RefCell<Option<Box<dyn crate::ScriptExtension>>>>,
+        pending: &Rc<RefCell<Vec<(String, String)>>>,
+        kind: &str,
+        message: &str,
+    ) {
+        if let Ok(mut guard) = ext_slot.try_borrow_mut()
+            && let Some(ext) = guard.as_mut()
+        {
+            ext.runtime_error(kind, message);
+            return;
+        }
+        if let Ok(mut queued) = pending.try_borrow_mut() {
+            if queued.len() >= 256 {
+                queued.remove(0);
+            }
+            queued.push((kind.to_owned(), message.to_owned()));
+        }
     }
 
     impl Script {
@@ -139,7 +166,17 @@ mod imp {
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
             let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
-            let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
+            let extension: Rc<RefCell<Option<Box<dyn crate::ScriptExtension>>>> =
+                Rc::new(RefCell::new(None));
+            let pending_runtime_errors: Rc<RefCell<Vec<(String, String)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let (map, errors, stopping, ext_slot, pending_slot) = (
+                symbolicator.clone(),
+                sink.clone(),
+                stop.clone(),
+                extension.clone(),
+                pending_runtime_errors.clone(),
+            );
             let package = bundle.package.clone();
             host.set_error_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
@@ -147,19 +184,26 @@ mod imp {
                 }
                 let message = map.borrow_mut().rewrite(&err.message);
                 log::error!(target: "js", "uncaught exception: {message}");
+                forward_or_queue(&ext_slot, &pending_slot, "uncaught", &message);
                 errors.report(
                     &AppError::new(AppErrorKind::Uncaught, &message).with_package(package.clone()),
                 );
             }));
-            // Unhandled rejections are logged only, as browsers do: the
-            // app's error handler and the overlay get exceptions.
-            let (map, stopping) = (symbolicator.clone(), stop.clone());
+            // Unhandled rejections are logged and forwarded to ScriptExtension
+            // without triggering the blocking app error overlay.
+            let (map, stopping, ext_slot, pending_slot) = (
+                symbolicator.clone(),
+                stop.clone(),
+                extension.clone(),
+                pending_runtime_errors.clone(),
+            );
             host.set_rejection_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
                     return;
                 }
                 let message = map.borrow_mut().rewrite(&err.message);
                 log::error!(target: "js", "unhandled rejection: {message}");
+                forward_or_queue(&ext_slot, &pending_slot, "unhandled_rejection", &message);
             }));
             // Canvas `measureText` measures on this thread.
             let line_engine = text_engine.clone();
@@ -186,7 +230,9 @@ mod imp {
                 host.set_package_app_info(info);
             }
             let script = Script {
-                host,
+                extension,
+                pending_runtime_errors,
+                host: Rc::new(host),
                 exit_requested,
                 symbolicator,
                 stop,
@@ -205,9 +251,50 @@ mod imp {
             };
             if let Err(err) = loaded {
                 script.report(&*sink, AppErrorKind::Load, "bundle failed", &err.message);
+            } else if let Some(factory) = system.extension {
+                // MagicTutor fork: 在 bundle 加载成功后实例化宿主扩展并冲刷启动期积压的运行时错误；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+                match (factory.0)(script.host.clone()) {
+                    Ok(extension) => {
+                        *script.extension.borrow_mut() = Some(extension);
+                        script.flush_pending_runtime_errors();
+                    }
+                    Err(message) => {
+                        script.report(&*sink, AppErrorKind::Load, "extension failed", &message)
+                    }
+                }
             }
             let eval_us = start.elapsed().as_micros();
             Some((script, eval_us))
+        }
+
+        // MagicTutor fork: 将扩展挂载前积压的运行时错误冲刷给 ScriptExtension；退场条件：上游引擎原生支持 JS 扩展钩子后可移除。
+        fn flush_pending_runtime_errors(&self) {
+            let queued = std::mem::take(&mut *self.pending_runtime_errors.borrow_mut());
+            if queued.is_empty() {
+                return;
+            }
+            if let Ok(mut guard) = self.extension.try_borrow_mut()
+                && let Some(ext) = guard.as_mut()
+            {
+                for (kind, message) in queued {
+                    ext.runtime_error(&kind, &message);
+                }
+            }
+        }
+
+        // MagicTutor fork: 在引擎线程执行宿主发来的 ScriptExtension 指令；退场条件：上游引擎原生支持 JS 扩展指令通道后可移除。
+        pub(crate) fn extension_command(
+            &self,
+            request: nsh_core::JsonValue,
+        ) -> Result<nsh_core::JsonValue, String> {
+            let result = self
+                .extension
+                .borrow_mut()
+                .as_mut()
+                .ok_or_else(|| "engine has no extension".to_owned())?
+                .command(request);
+            self.flush_pending_runtime_errors();
+            result
         }
 
         /// Reports an error of the app, its stack mapped to the sources.

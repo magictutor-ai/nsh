@@ -281,6 +281,9 @@ impl PerfSnapshot {
 #[derive(Debug)]
 pub struct PerfMonitor {
     inner: Mutex<Inner>,
+    // MagicTutor fork: 受 NSH_PERF_TRACE_FRAMES=1 控制的原始帧与输入统一诊断时钟，用于真机手势帧率与掉帧定位；退场条件：上游 PerfMonitor 提供原生输入/帧同步采样日志后可移除。
+    /// Opt-in raw diagnostic clock, shared by input marks and refreshes.
+    raw_epoch: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -288,6 +291,8 @@ struct Inner {
     /// Main-thread work since the last refresh, and whether it changed
     /// anything.
     pending: Duration,
+    // MagicTutor fork: 原始帧序号计数器，用于对齐 raw_frame 与 raw_input 日志；退场条件：上游提供原生帧序列号日志后可移除。
+    raw_frames: u64,
     dirty: bool,
     /// Shown frames: when, and their main-thread cost.
     frames: VecDeque<(Instant, Duration)>,
@@ -313,6 +318,7 @@ impl Default for PerfMonitor {
         PerfMonitor {
             inner: Mutex::new(Inner {
                 pending: Duration::ZERO,
+                raw_frames: 0,
                 dirty: false,
                 frames: VecDeque::with_capacity(CAPACITY),
                 frame_warmup: WARMUP,
@@ -327,6 +333,10 @@ impl Default for PerfMonitor {
                 memory: None,
                 gcs: VecDeque::new(),
             }),
+            // MagicTutor fork: 仅在 NSH_PERF_TRACE_FRAMES=1 时开启低侵入原始帧时钟；退场条件：上游内置同类开关后可移除。
+            raw_epoch: std::env::var("NSH_PERF_TRACE_FRAMES")
+                .is_ok_and(|value| value == "1")
+                .then(Instant::now),
         }
     }
 }
@@ -342,6 +352,26 @@ impl PerfMonitor {
     /// An empty monitor.
     pub fn new() -> PerfMonitor {
         PerfMonitor::default()
+    }
+
+    // MagicTutor fork: 在 NSH_PERF_TRACE_FRAMES=1 时以与 raw_frame 相同的单调时钟记录原生指针输入，供性能探针核对手势完整性；退场条件：上游 PerfMonitor 支持原生输入事件打点后可移除。
+    /// Marks actual native pointer input on the raw frame clock when
+    /// `NSH_PERF_TRACE_FRAMES=1`. The monitor must already be installed.
+    pub fn trace_input(
+        &self,
+        kind: &str,
+        at: nsh_core::geometry::Point<nsh_core::geometry::Points>,
+    ) {
+        if let Some(epoch) = self.raw_epoch {
+            log::info!(
+                target: "nsh::perf",
+                "raw_input t_us={} kind={} x={} y={}",
+                Instant::now().duration_since(epoch).as_micros(),
+                kind,
+                at.x.0,
+                at.y.0
+            );
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -370,7 +400,8 @@ impl PerfMonitor {
                 _ => rate,
             });
         }
-        if let Some(last) = inner.last_vsync.replace(at) {
+        let previous = inner.last_vsync.replace(at);
+        if let Some(last) = previous {
             let gap = at.duration_since(last);
             // A pause (nothing wanted frames, the link stopped) is not a
             // late refresh.
@@ -379,7 +410,23 @@ impl PerfMonitor {
             }
         }
         let cost = std::mem::take(&mut inner.pending);
-        if !std::mem::take(&mut inner.dirty) {
+        let dirty = std::mem::take(&mut inner.dirty);
+        // MagicTutor fork: 开启 NSH_PERF_TRACE_FRAMES=1 时输出每帧 raw_frame 时序日志，便于离线分析 120Hz 帧间隔与掉帧；退场条件：上游提供结构化逐帧 trace 导出后可移除。
+        if let Some(epoch) = self.raw_epoch {
+            inner.raw_frames += 1;
+            log::info!(
+                target: "nsh::perf",
+                "raw_frame seq={} t_us={} cost_us={} changed={} warmup={} interval_us={} gap_us={}",
+                inner.raw_frames,
+                at.duration_since(epoch).as_micros(),
+                cost.as_micros(),
+                dirty,
+                inner.frame_warmup > 0,
+                interval.as_micros(),
+                previous.map_or(0, |last| at.duration_since(last).as_micros()),
+            );
+        }
+        if !dirty {
             return;
         }
         if inner.frame_warmup > 0 {
@@ -459,6 +506,18 @@ impl PerfMonitor {
     /// Engine thread: what the app holds, shown with the next snapshots.
     pub fn set_memory(&self, sample: MemorySample) {
         self.lock().memory = Some(sample);
+    }
+
+    // MagicTutor fork: 按半开时间窗口非破坏性读取已保留的变更帧，供真机性能验收脚本核对特定阶段帧数；退场条件：上游 PerfMonitor 提供窗口帧查询 API 后可移除。
+    /// Returns retained changed frames in the half-open window without draining them.
+    /// The monitor retains at most 120 frames; callers must read before older frames expire.
+    pub fn frames_between(&self, start: Instant, end: Instant) -> Vec<(Instant, Duration)> {
+        self.lock()
+            .frames
+            .iter()
+            .copied()
+            .filter(|(at, _)| *at >= start && *at < end)
+            .collect()
     }
 
     /// The readings as of now.
