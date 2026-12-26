@@ -215,12 +215,13 @@ impl RustApp {
                 .and_then(|identity| identity.id.clone());
             self.prepare_ios_link_in(&dir, kind, triple, package_id.as_deref(), &meta)?;
         }
+        let configured_target = self.target_dir()?;
         cmd.arg("build")
             .arg("--manifest-path")
             .arg(workspace.join("Cargo.toml"))
             .args(["-p", package])
             .args(extra)
-            .env("CARGO_TARGET_DIR", self.target_dir()?);
+            .env("CARGO_TARGET_DIR", &configured_target);
         if let Some(triple) = triple {
             cmd.args(["--target", triple]);
             if triple == "wasm32-unknown-unknown" {
@@ -288,7 +289,11 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let target = self.target_dir()?;
+        // MagicTutor fork: Cargo wrapper 可能覆写目标目录，优先采用 Cargo 实际报告的 target_directory，避免命中旧目录里的陈旧二进制；退场条件：上游优先采用 cargo_target_directory_at 返回的实际目录后可移除。
+        let target = reported_target_or(
+            cargo_target_directory_at(workspace, Some(&configured_target)),
+            configured_target,
+        );
         // A cargo that keeps its own target directory (a wrapper ignoring
         // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
         // the generated workspace's own `target` (a cargo that always uses
@@ -296,9 +301,8 @@ impl RustApp {
         let root = if place(target.clone()).exists() {
             target
         } else {
-            cargo_target_directory(workspace)
+            [workspace.join("target")]
                 .into_iter()
-                .chain([workspace.join("target")])
                 .find(|root| place(root.clone()).exists())
                 .with_context(|| {
                     format!(
@@ -719,10 +723,20 @@ pub(super) fn stamp(program: &Path) -> anyhow::Result<String> {
 /// version, one set per crate, each imported by a specifier of its own and
 /// followed by the submodules it serves; and how each crate's set is split
 /// ([`SetSplit`], one per crate, in their order).
+#[cfg(test)]
 pub(super) fn read_description(
     text: &str,
     crates: &[AppCrate],
     what: &str,
+) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
+    read_description_with_optional_root(text, crates, what, false)
+}
+
+pub(super) fn read_description_with_optional_root(
+    text: &str,
+    crates: &[AppCrate],
+    what: &str,
+    optional_root_set: bool,
 ) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
     let description = Description::from_json(text)
         .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
@@ -759,14 +773,20 @@ pub(super) fn read_description(
             ),
         }
     }
-    if splits.len() != crates.len() {
+    // MagicTutor fork: 纯 Rust 根省略 #[native_module] 时允许描述结果比 crate 数少 1；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+    let described_crates = if optional_root_set && splits.len() + 1 == crates.len() {
+        &crates[1..]
+    } else {
+        crates
+    };
+    if splits.len() != described_crates.len() {
         bail!(
             "the description of {what} has {} UI sets for {} crates",
             splits.len(),
-            crates.len()
+            described_crates.len()
         );
     }
-    check_specifiers(crates, &splits)?;
+    check_specifiers(described_crates, &splits)?;
     Ok((description.sets, splits))
 }
 
@@ -991,7 +1011,16 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = cargo_command()
+    cargo_target_directory_at(workspace, None)
+}
+
+// MagicTutor fork: 在携带指定 CARGO_TARGET_DIR 的环境中查询 Cargo 实际输出的 target_directory，避免包装器改写目录后命中陈旧产物；退场条件：上游 cargo_target_directory 支持传入目标目录探测后可移除。
+fn cargo_target_directory_at(workspace: &Path, target: Option<&Path>) -> Option<PathBuf> {
+    let mut command = cargo_command();
+    if let Some(target) = target {
+        command.env("CARGO_TARGET_DIR", target);
+    }
+    let out = command
         .args([
             "metadata",
             "--format-version",
@@ -1006,6 +1035,12 @@ pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
         .filter(|out| out.status.success())?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     json.get("target_directory")?.as_str().map(PathBuf::from)
+}
+
+// MagicTutor fork: 优先采用 Cargo 实际报告的 target_directory，仅在查询失败时回退到请求目录；退场条件：上游统一采用权威 target_directory 后可移除。
+/// The actual build directory wins over a request the cargo wrapper ignored.
+fn reported_target_or(reported: Option<PathBuf>, configured: PathBuf) -> PathBuf {
+    reported.unwrap_or(configured)
 }
 
 /// The `cargo` to run: Cargo's own when it runs `nsh`, else the one on

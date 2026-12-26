@@ -780,8 +780,7 @@ fn body(
 ) -> anyhow::Result<Vec<u8>> {
     let range = &module.bodies[defined];
     let mut bytes = module.wasm[range.clone()].to_vec();
-    let mut compact = Vec::new();
-    let mut copied = 0;
+    let mut splices: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
     for entry in &module.code_relocs[body_relocs[defined].clone()] {
         let at = module.code_start + entry.offset as usize - range.start;
         let extent = entry.ty.extent();
@@ -792,16 +791,31 @@ fn body(
         let immediate = &mut bytes[at..at + extent];
         if entry.ty == RelocationType::TableNumberLeb && immediate == [0x80, 0x80, 0x80, 0x80, 0] {
             // Engines without reference types require a single zero byte in call_indirect.
-            ensure!(at >= copied, "overlapping table number relocations");
-            compact.extend_from_slice(&bytes[copied..at]);
-            compact.push(0);
-            copied = at + extent;
+            splices.push((at..at + extent, vec![0]));
         } else {
             patch_funcs(module, immediate, entry, index)?;
         }
     }
-    if copied == 0 {
+    // MagicTutor fork: 收集无重定位直接调用的紧凑 LEB 重映射，与 TableNumberLeb 压缩统一按原始偏移顺序重写，避免互相偏移错位；退场条件：上游 split 支持无重定位直接调用重映射后可移除。
+    for (at, func) in &module.unrelocated_calls[defined] {
+        let mapped = index(*func)?;
+        if mapped != *func {
+            let mut operand = Vec::new();
+            put_uleb(&mut operand, mapped.into());
+            splices.push((at.start - range.start..at.end - range.start, operand));
+        }
+    }
+    if splices.is_empty() {
         return Ok(bytes);
+    }
+    splices.sort_by_key(|(at, _)| at.start);
+    let mut compact = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    for (at, replacement) in splices {
+        ensure!(at.start >= copied, "overlapping body splices");
+        compact.extend_from_slice(&bytes[copied..at.start]);
+        compact.extend_from_slice(&replacement);
+        copied = at.end;
     }
     compact.extend_from_slice(&bytes[copied..]);
     Ok(compact)
@@ -1075,6 +1089,15 @@ impl Plan {
         for reloc in &module.data_relocs {
             if bytes[(reloc.address - base) as usize] == owner {
                 note(&reloc.entry)?;
+            }
+        }
+        // MagicTutor fork: 跨模块的无重定位直接调用同样需要生成 side module 导入；退场条件：上游 split 支持无重定位直接调用后可移除。
+        for &func in &own {
+            let defined = (func - module.imported_funcs) as usize;
+            for &(_, callee) in &module.unrelocated_calls[defined] {
+                if funcs[callee as usize] != owner {
+                    wanted[callee as usize] = true;
+                }
             }
         }
         let mut imports = Vec::new();

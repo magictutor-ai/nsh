@@ -339,6 +339,12 @@ incremental = false
             "\n// Without the entry: not split.\n\
              #[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
         ));
+        // MagicTutor fork: 纯 Rust 根 crate 允许省略 #[native_module]，在 describe 中自动剔除空根集；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+        let omit_empty_root_set = if self.root.is_some() {
+            "    if sets.first().is_some_and(|root| root().specifier().is_none()) {\n        sets.remove(0);\n        splits.remove(0);\n    }\n"
+        } else {
+            ""
+        };
         write(
             &ws.join("describe/main.rs"),
             &format!(
@@ -346,7 +352,10 @@ incremental = false
                  //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
                  //! is made both ways, and its parts kept only when it registers the same.\n\n\
                  fn main() {{\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+                 let mut sets: Vec<fn() -> nsh_core::element::Registry> = vec![{}];\n    \
+                 let mut splits: Vec<fn() -> Option<nsh_core::element::description::Split>> = vec![{}];\n\
+                 {omit_empty_root_set}    \
+                 println!(\"{{}}\", nsh_core::element::description::describe_split(&sets, &splits));\n}}\n{}{split_fns}{HACK_USE}",
                 calls.join(", "),
                 splits.join(", "),
                 self.app_sets("")
@@ -378,14 +387,26 @@ incremental = false
             Some(root) => ("Some(app_root)", self.root_fn("", root)),
             None => ("None", String::new()),
         };
+        // MagicTutor fork: 配置了 headlessTestContext 时改调 runner_with_context 为无窗口测试注入独立应用上下文；退场条件：上游 nsh test 原生支持自定义上下文工厂后可移除。
+        let sets = self.sets();
+        let runner = match &self.headless_test_context {
+            Some(factory) => {
+                let krate = self
+                    .crates
+                    .first()
+                    .context("a test context needs a Rust crate")?
+                    .name();
+                format!("runner_with_context({sets}, {make_root}, {krate}::{factory})")
+            }
+            None => format!("runner({sets}, {make_root})"),
+        };
         write(
             &ws.join("test/main.rs"),
             &format!(
                 "//! The app's headless runner (`nsh test`): its test files and the apps\n\
                  //! they open, with `nsh/base` and the app's Rust components.\n\n\
                  fn main() -> std::process::ExitCode {{\n    \
-                 nsh_testing::runner({}, {make_root})\n}}\n{}{root_fn}{HACK_USE}",
-                self.sets(),
+                 nsh_testing::{runner}\n}}\n{}{root_fn}{HACK_USE}",
                 self.app_sets(""),
             ),
         )
@@ -545,6 +566,11 @@ incremental = false
                  {sets}\n}}\n"
             )
         };
+        let optional_root = self.crates.first().is_some_and(|root_crate| {
+            whole
+                .first()
+                .is_some_and(|first| std::ptr::eq(*first, root_crate))
+        });
         write(
             &ws.join("rust-web/lib.rs"),
             &format!(
@@ -555,7 +581,7 @@ incremental = false
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
-                set_fns(wasm, &whole),
+                set_fns_with_root(wasm, &whole, optional_root),
                 self.root_fn(wasm, root),
             ),
         )?;
@@ -1591,7 +1617,11 @@ opt-level = \"s\"
     /// crate without the entry fails to build with a message saying what to
     /// add rather than "cannot find function", on the line of that crate.
     pub(super) fn app_sets(&self, cfg: &str) -> String {
-        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>())
+        set_fns_with_root(
+            cfg,
+            &self.crates.iter().collect::<Vec<_>>(),
+            self.root.is_some(),
+        )
     }
 
     /// `app_components()`, for the generated code of the platform `key`
@@ -1650,22 +1680,43 @@ pub(super) fn components_platform(dir: &str) -> Option<&'static str> {
 /// [`RustApp::app_sets`] for `crates`: a function per crate, and nsh's
 /// stand-in, or nothing for no crate.
 pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
+    set_fns_with_root(cfg, crates, false)
+}
+
+// MagicTutor fork: 允许纯 Rust 根的首个 crate 在未声明 #[native_module] 时回落为空 Registry，避免强制暴露无意义的 JS 模块；退场条件：上游允许纯 Rust 根省略 #[native_module] 后可移除。
+fn set_fns_with_root(cfg: &str, crates: &[&AppCrate], optional_root_set: bool) -> String {
     if crates.is_empty() {
         return String::new();
     }
     let mut code = String::new();
-    for krate in crates {
+    for (index, krate) in crates.iter().enumerate() {
+        let root_crate = index == 0 && optional_root_set;
         code.push_str(&format!(
             "\n/// The UI set of the crate {}: the entry `#[native_module(\"…\")]` makes in it.\n\
-             {cfg}fn {}() -> nsh_core::element::Registry {{\n    \
-             #[allow(unused_imports)]\n    use {}::*;\n    \
-             {ENTRY}() // the crate {} ({})\n}}\n",
+             {cfg}fn {}() -> nsh_core::element::Registry {{\n",
             krate.package,
             set_fn(krate),
+        ));
+        let indent = if root_crate {
+            code.push_str(&format!(
+                "    #[allow(dead_code)]\n    fn {ENTRY}() -> nsh_core::element::Registry {{\n        \
+                 nsh_core::element::Registry::new()\n    }}\n    {{\n"
+            ));
+            "        "
+        } else {
+            "    "
+        };
+        code.push_str(&format!(
+            "{indent}#[allow(unused_imports)]\n{indent}use {}::*;\n\
+             {indent}{ENTRY}() // the crate {} ({})\n",
             krate.name(),
             krate.package,
             krate.origin(),
         ));
+        if root_crate {
+            code.push_str("    }\n");
+        }
+        code.push_str("}\n");
     }
     code.push_str(&format!(
         "\n// Without the entry: nsh's stand-in, which fails the build saying what to add.\n\
@@ -1709,6 +1760,10 @@ pub(super) fn root_fn(cfg: &str, krate: &str, root: &RootConfig) -> String {
         "nsh_core::element::Root::of::<{krate}::{}>()",
         root.component
     );
+    // MagicTutor fork: 将 nsh.json 中的 rootContext 工厂绑定到 Root::engine_context；退场条件：上游 RootConfig 原生支持 rootContext 后可移除。
+    if let Some(context) = &root.context {
+        make.push_str(&format!("\n        .engine_context({krate}::{context})"));
+    }
     if let Some(theme) = &root.theme {
         make.push_str(&format!(
             "\n        .tokens(\n            nsh_base::Theme::from_json(include_str!({:?}))\n                \

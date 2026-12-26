@@ -1856,6 +1856,7 @@ fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> Rust
         watch_ignored: Vec::new(),
         crates,
         root,
+        headless_test_context: None,
         retargeted: false,
         unify: true,
         modules: Vec::new(),
@@ -2244,6 +2245,7 @@ fn android_libraries_are_named_after_the_app() {
             std::env::temp_dir().join(format!("nsh-rust-android-{package}-{}", std::process::id()));
         let root = RootConfig {
             component: "App".into(),
+            context: None,
             theme: None,
             appearance: None,
             app_id: None,
@@ -2546,6 +2548,7 @@ fn a_rust_app_declares_its_root_theme_and_appearance() {
         "app_native",
         &super::RootConfig {
             component: "App".into(),
+            context: None,
             theme: Some("/app/theme.json".into()),
             appearance: Some("dark".into()),
             app_id: Some("com.example.app".into()),
@@ -2730,6 +2733,7 @@ fn a_rust_app_gets_runners_without_js() {
         &[("app-native", dir.join("native"))],
         Some(super::RootConfig {
             component: "App".into(),
+            context: None,
             theme: None,
             appearance: None,
             app_id: None,
@@ -2895,6 +2899,7 @@ fn a_rust_app_that_prompts_for_update_keeps_the_window_on_the_desktops() {
         &[("app-native", native.clone())],
         Some(super::RootConfig {
             component: "App".into(),
+            context: None,
             theme: None,
             appearance: None,
             app_id: None,
@@ -3055,6 +3060,7 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
         &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
         Some(super::RootConfig {
             component: "App".into(),
+            context: None,
             theme: None,
             appearance: None,
             app_id: None,
@@ -4902,6 +4908,7 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
         ],
         Some(super::RootConfig {
             component: "shell::Home".into(),
+            context: None,
             theme: None,
             appearance: None,
             app_id: None,
@@ -4981,12 +4988,10 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
         };
         assert!(code.contains(sets), "{dir}: no {sets:?} in\n{code}");
         // Each crate's entry in its own function; one stand-in.
-        for (name, package) in [("app_charts", "charts"), ("app_app_storage", "app-storage")] {
-            let set = format!(
-                "fn set_{name}() -> nsh_core::element::Registry {{\n    #[allow(unused_imports)]\n    use {name}::*;\n    __nsh_native_module() // the crate {package} (nsh.json \"rust\")\n}}"
-            );
-            assert!(code.contains(&set), "{dir}: no {set:?} in\n{code}");
-        }
+        let charts_set = "fn set_app_charts() -> nsh_core::element::Registry {\n    #[allow(dead_code)]\n    fn __nsh_native_module() -> nsh_core::element::Registry {\n        nsh_core::element::Registry::new()\n    }\n    {\n        #[allow(unused_imports)]\n        use app_charts::*;\n        __nsh_native_module() // the crate charts (nsh.json \"rust\")\n    }\n}";
+        assert!(code.contains(charts_set), "{dir}: no {charts_set:?} in\n{code}");
+        let storage_set = "fn set_app_app_storage() -> nsh_core::element::Registry {\n    #[allow(unused_imports)]\n    use app_app_storage::*;\n    __nsh_native_module() // the crate app-storage (nsh.json \"rust\")\n}";
+        assert!(code.contains(storage_set), "{dir}: no {storage_set:?} in\n{code}");
         assert_eq!(
             code.matches("no_native_module as __nsh_native_module;")
                 .count(),
@@ -5085,7 +5090,8 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
     // Each set made whole and of its parts, which are kept when they
     // register the same.
     assert!(
-        describe.contains("describe_split(&[set_app_charts, set_app_app_storage], &[split_app_charts, split_app_app_storage])"),
+        describe.contains("let mut sets: Vec<fn() -> nsh_core::element::Registry> = vec![set_app_charts, set_app_app_storage];")
+            && describe.contains("describe_split(&sets, &splits)"),
         "{describe}"
     );
     assert!(

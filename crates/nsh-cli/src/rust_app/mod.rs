@@ -235,6 +235,9 @@ pub(crate) struct RustApp {
     /// A Rust app (`nsh.json` `"root"`, the entry is `nsh.json`): what its
     /// runners mount, with no JS.
     root: Option<RootConfig>,
+    // MagicTutor fork: 允许 nsh.json 通过 headlessTestContext 指定无窗口测试运行器的引擎上下文工厂；退场条件：上游 nsh test 原生支持自定义应用上下文工厂后可移除。
+    /// An optional context factory in the first Rust crate for headless tests.
+    headless_test_context: Option<String>,
     /// Its crates ask for another version of nsh: they build from manifests
     /// in the workspace ([`write_retargeted`]), its own left as they are.
     retargeted: bool,
@@ -522,14 +525,20 @@ impl RustApp {
                 text
             }
         };
-        let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        let (sets, mut splits) =
+            read_description_with_optional_root(&text, &self.crates, &what, self.root.is_some())?;
+        let described_crates = if self.root.is_some() && splits.len() + 1 == self.crates.len() {
+            &self.crates[1..]
+        } else {
+            &self.crates[..]
+        };
         let defined = nsh_core::element::description::crates_from_json(&text)
             .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
         set_cargo_nshm(
             &self.dir,
-            linked_through_cargo(&self.crates, &splits, &defined),
+            linked_through_cargo(described_crates, &splits, &defined),
         );
-        for (split, krate) in splits.iter_mut().zip(&self.crates) {
+        for (split, krate) in splits.iter_mut().zip(described_crates) {
             split.foreign = self.shared
                 || !krate.is_listed()
                 || self

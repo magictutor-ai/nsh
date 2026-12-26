@@ -40,7 +40,8 @@ pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// the current one in use for a while (`IOSurfaceIsInUse`), so a view that
 /// renders every display frame with three found none free one tick in three
 /// and ran at 40 fps on a 60 Hz display.
-const SLOTS: usize = 4;
+// MagicTutor fork: 从 4 提升至 6，避免 120Hz–240Hz 高频拖动/缩放时 IOSurface 池耗尽跳帧；退场条件：上游支持可配置缓冲池深度后可恢复。
+const SLOTS: usize = 6;
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;

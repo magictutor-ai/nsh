@@ -2091,6 +2091,16 @@ impl EngineConfig {
         let storage = app_storage(self)?;
         options.kept_placement(&*storage, displays)
     }
+
+    // MagicTutor fork: 在进入引擎线程前将 Rust 根声明的默认上下文合并为 EngineContext defaults；退场条件：上游 EngineConfig 自动读取 Root 默认上下文后可移除。
+    fn with_root_context(mut self) -> Self {
+        if let App::Rust(root) = &self.app
+            && let Some(defaults) = root.default_engine_context(data_dir(&self).as_deref())
+        {
+            self.context = self.context.with_defaults(defaults);
+        }
+        self
+    }
 }
 
 /// The data directory of the app `config` runs: [`EngineConfig::data_dir`],
@@ -2189,6 +2199,8 @@ const MAX_FLUSH_ROUNDS: usize = 64;
 enum Message {
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
+    // MagicTutor fork: 携带 InputTrace 标识的事件消息（装箱保持 Message 枚举紧凑 <= 104B），用于在引擎线程打点端到端输入延迟；退场条件：上游原生提供输入链路追踪后可移除。
+    TracedEvent(Box<(nsh_core::input_trace::InputTrace, NodeId, EventKind, EventPayload)>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2346,25 +2358,34 @@ impl Message {
     /// moving over a view that listens. A collection between two of them
     /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
     fn paces_frames(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Message::Frame(_)
-                | Message::Scroll(..)
-                | Message::InputScroll(..)
-                | Message::Zoom(..)
-                | Message::Resize(_)
-                | Message::RootSize(..)
-                | Message::Event(
-                    _,
-                    EventKind::Touch
-                        | EventKind::MouseMove
-                        | EventKind::Wheel
-                        | EventKind::Pinch
-                        | EventKind::BackProgress
-                        | EventKind::FloatingCursor,
-                    ..
-                )
-        )
+            | Message::Scroll(..)
+            | Message::InputScroll(..)
+            | Message::Zoom(..)
+            | Message::Resize(_)
+            | Message::RootSize(..)
+            | Message::Event(
+                _,
+                EventKind::Touch
+                | EventKind::MouseMove
+                | EventKind::Wheel
+                | EventKind::Pinch
+                | EventKind::BackProgress
+                | EventKind::FloatingCursor,
+                ..,
+            ) => true,
+            Message::TracedEvent(traced) => matches!(
+                traced.2,
+                EventKind::Touch
+                    | EventKind::MouseMove
+                    | EventKind::Wheel
+                    | EventKind::Pinch
+                    | EventKind::BackProgress
+                    | EventKind::FloatingCursor
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -2482,6 +2503,21 @@ impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
+    }
+
+    // MagicTutor fork: 允许平台层派发携带 InputTrace 的输入事件，串联原生输入到引擎提交的端到端耗时；退场条件：上游 EngineControl 原生支持输入追踪后可移除。
+    /// Delivers a native event with an explicit performance probe identity.
+    pub fn dispatch_traced_event(
+        &self,
+        trace: nsh_core::input_trace::InputTrace,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+    ) {
+        self.downloads.dispatch(id, event, &payload);
+        let _ = self
+            .tx
+            .send(Message::TracedEvent(Box::new((trace, id, event, payload))));
     }
 
     /// Deliver the tray hook as a menu event, then let the platform show
@@ -3148,6 +3184,8 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     let (tx, rx) = messages;
     raise_thread_priority();
     config.context = app_context(&config);
+    // MagicTutor fork: 合并纯 Rust 根默认上下文后再进入引擎线程上下文；退场条件：上游在 app_context 内合并根默认上下文后可移除。
+    let config = config.with_root_context();
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
@@ -3274,6 +3312,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         setup(&control);
         let resources = LaunchResources::open(&config);
         config.context = app_context(&config);
+        // MagicTutor fork: 合并纯 Rust 根默认上下文后再进入本地引擎上下文；退场条件：上游在 app_context 内合并根默认上下文后可移除。
+        let config = config.with_root_context();
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
@@ -6362,6 +6402,10 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         accent_color: env.accent_color,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
+        // MagicTutor fork: 透传系统三项无障碍偏好（增强对比度、降低透明度、非仅颜色区分）；退场条件：上游 Environment 原生包含上述字段后可移除。
+        increase_contrast: env.increase_contrast,
+        reduce_transparency: env.reduce_transparency,
+        differentiate_without_color: env.differentiate_without_color,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
         keyboard_cues: env.keyboard_cues,
@@ -6382,6 +6426,8 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         screen_color: env.screen_color,
         clipboard_write_result: env.clipboard_write_result,
         canvas_render: env.canvas_render,
+        // MagicTutor fork: 透传平台离屏视图子树光栅化能力标志；退场条件：上游原生提供 view_capture 后可移除。
+        view_capture: env.view_capture,
         app_settings: env.app_settings,
         scheme_links: env.scheme_links(),
         file_requests: env.file_requests,
@@ -6791,6 +6837,15 @@ fn handle<M: TextEngine>(
             let running = handle(script, state, event);
             state.core.queue_main_thread_task(ready);
             return running;
+        }
+        // MagicTutor fork: 在输入追踪上下文中处理带 InputTrace 的原生事件并记录引擎阶段耗时；退场条件：上游引擎原生支持输入追踪后可移除。
+        Message::TracedEvent(traced) => {
+            let (trace, id, event, payload) = *traced;
+            trace.record("engine");
+            state.dispatch_mouse_moves(script);
+            return nsh_core::input_trace::with_input(trace, || {
+                handle(script, state, Message::Event(id, event, payload, None))
+            });
         }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;

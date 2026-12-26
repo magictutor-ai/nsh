@@ -255,6 +255,8 @@ enum Command {
     Window(NodeId, Option<Window>),
     Remove(NodeId),
     Frame,
+    // MagicTutor fork: 供原生测试代理按需查询 GPU 视图路径几何；退场条件：上游支持后可移除。
+    InspectPaths(NodeId, mpsc::SyncSender<Option<JsonValue>>),
 }
 
 /// Android: a view's `ANativeWindow` and what keeps it alive
@@ -683,6 +685,17 @@ impl GpuViews {
         let view = self.views.get(&id)?;
         let frames = view.shared.frames();
         frames.target.surface().map(f)
+    }
+
+    // MagicTutor fork: 按需向 GPU 渲染线程查询视图的路径内省结果；退场条件：上游支持后可移除。
+    /// Inspects recorded GPU/canvas paths for `id` (used by native test agents).
+    pub fn inspect_paths(&self, id: NodeId) -> Option<JsonValue> {
+        let worker = self.worker.as_ref()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        worker.tx.send(Command::InspectPaths(id, tx)).ok()?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
     }
 }
 
@@ -1188,6 +1201,13 @@ fn apply(
             }
         }
         Command::Frame => return true,
+        Command::InspectPaths(id, tx) => {
+            let result = views
+                .get_mut(&id)
+                .and_then(|v| v.call("inspect_paths", |r| r.inspect_paths()))
+                .flatten();
+            let _ = tx.try_send(result);
+        }
     }
     false
 }

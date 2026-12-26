@@ -148,4 +148,11 @@ impl GpuViews {
         let _ = (id, f);
         None
     }
+
+    // MagicTutor fork: 无 shader 特性构建下的 GpuViews::inspect_paths 桩实现；退场条件：上游支持后可移除。
+    /// None: no render thread runs.
+    pub fn inspect_paths(&self, id: NodeId) -> Option<JsonValue> {
+        let _ = id;
+        None
+    }
 }

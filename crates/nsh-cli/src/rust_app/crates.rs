@@ -618,6 +618,9 @@ pub(super) fn checkout_version(dir: &Path) -> anyhow::Result<String> {
 pub(crate) struct RootConfig {
     /// Its path in the app's crate (`App`, `shell::Gallery`).
     pub(super) component: String,
+    // MagicTutor fork: 允许纯 Rust 根在 nsh.json 中配置 rootContext 工厂以注入默认引擎上下文；退场条件：上游 RootConfig 支持 rootContext 后可移除。
+    /// The Rust function that creates the root's default engine context.
+    pub(super) context: Option<String>,
     /// The theme's JSON file (`nsh.json` `"theme"`: a file, or its content
     /// written to the workspace), compiled into the runners.
     pub(super) theme: Option<PathBuf>,
@@ -692,6 +695,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         // A TSX app packaged from flags alone has no manifest of its own.
         watch_ignored: Vec::new(),
         root: None,
+        headless_test_context: None,
         retargeted: false,
         unify: true,
         modules: Vec::new(),
@@ -726,6 +730,7 @@ pub(crate) fn for_crate(
         watched,
         watch_ignored: Vec::new(),
         root: None,
+        headless_test_context: None,
         retargeted,
         unify: false,
         modules: Vec::new(),
@@ -856,6 +861,19 @@ pub(crate) fn of(
     } else {
         None
     };
+    // MagicTutor fork: 解析 nsh.json 的 headlessTestContext 工厂路径；退场条件：上游支持无窗口测试上下文工厂后可移除。
+    let headless_test_context = config
+        .get("headlessTestContext")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| is_rust_path(path))
+                .map(str::to_owned)
+                .context(
+                    "nsh.json: \"headlessTestContext\" is a Rust function path in the first app crate",
+                )
+        })
+        .transpose()?;
     let app = RustApp {
         dir: dir.to_owned(),
         workspace,
@@ -864,6 +882,7 @@ pub(crate) fn of(
         watched,
         watch_ignored,
         root,
+        headless_test_context,
         retargeted,
         unify,
         modules: module_patches,
@@ -1563,15 +1582,20 @@ pub(super) fn root_config(
         .context("nsh.json: \"root\" is the path of the app's root component in its crate")?
         .trim()
         .to_owned();
-    let ident = |s: &str| {
-        s.chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-    };
-    if !component.split("::").all(ident) {
+    if !is_rust_path(&component) {
         bail!("nsh.json: \"root\": {component:?} is not a Rust path (`App`, `shell::Gallery`)");
     }
+    // MagicTutor fork: 解析 nsh.json 的 rootContext 工厂路径，用于向 Rust 根注入默认引擎上下文；退场条件：上游 RootConfig 支持 rootContext 后可移除。
+    let context = config
+        .get("rootContext")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| is_rust_path(path))
+                .map(str::to_owned)
+                .context("nsh.json: \"rootContext\" is a Rust function path in the first app crate")
+        })
+        .transpose()?;
     let theme = match config.get("theme") {
         None => None,
         Some(serde_json::Value::String(file)) => Some(
@@ -1699,6 +1723,7 @@ pub(super) fn root_config(
     let app_info = app_info_json(dir, config, package, android_id.as_deref())?;
     Ok(RootConfig {
         component,
+        context,
         theme,
         appearance,
         // The already-read `config` above is authoritative; this re-read is
@@ -1919,11 +1944,20 @@ pub(super) fn locks_nsh_elsewhere(text: &str) -> bool {
     })
 }
 
+// MagicTutor fork: 复用 Rust 路径校验逻辑，用于校验 root、rootContext 与 headlessTestContext；退场条件：上游合并路径校验函数后可移除。
+fn is_rust_path(path: &str) -> bool {
+    path.split("::").all(|part| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// Replace Git declarations and patched registry declarations with Cargo's
 /// resolved checkout, keeping the repository URL for generated patches and
 /// the locked revision for [`check_checkout`].
 pub(super) fn resolve_git_dependencies(
-    dependencies: &mut [serde_json::Value],
+    dependencies: &mut Vec<serde_json::Value>,
     metadata: &serde_json::Value,
     package: &str,
 ) -> anyhow::Result<()> {
@@ -1938,6 +1972,20 @@ pub(super) fn resolve_git_dependencies(
         .as_array()
         .and_then(|nodes| nodes.iter().find(|node| node["id"] == app["id"]))
         .context("cargo metadata app dependencies")?;
+    // MagicTutor fork: 过滤未在当前解析图中启用的 optional 依赖，避免未启用的声明触发伪依赖源冲突；退场条件：上游 resolve_git_dependencies 忽略未启用 optional 依赖后可移除。
+    dependencies.retain(|dep| {
+        if dep["optional"].as_bool() != Some(true) {
+            return true;
+        }
+        let name = dep["rename"]
+            .as_str()
+            .or(dep["name"].as_str())
+            .unwrap_or_default()
+            .replace('-', "_");
+        node["deps"]
+            .as_array()
+            .is_some_and(|deps| deps.iter().any(|edge| edge["name"] == name))
+    });
     for dep in dependencies {
         // An edge's `name` is how the app's code names the dependency: its
         // rename, else the package's library name, which need not be the
@@ -1963,19 +2011,22 @@ pub(super) fn resolve_git_dependencies(
         else {
             continue;
         };
-        if let Some(source) = resolved["source"]
+        // MagicTutor fork: 优先读取 resolved["source"]（含锁定 commit），仅当被本地 [patch] 重定向为 path（resolved["source"] 为空）时回退读取 dep["source"]；退场条件：上游支持保留被本地 patch 的 Git 依赖源后可移除。
+        let source = resolved["source"]
             .as_str()
             .and_then(|s| s.strip_prefix("git+"))
-        {
+            .or_else(|| dep["source"].as_str().and_then(|s| s.strip_prefix("git+")))
+            .map(str::to_owned);
+        if let Some(source) = source {
             // `git+<url>?<query>#<commit>`: the commit Cargo locked.
             let (source, revision) = match source.rsplit_once('#') {
                 Some((source, revision))
                     if revision.len() == 40
                         && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
                 {
-                    (source, Some(revision))
+                    (source, Some(revision.to_owned()))
                 }
-                _ => (source, None),
+                _ => (source.as_str(), None),
             };
             let url = source.split('?').next().context("Git repository URL")?;
             let path = Path::new(
