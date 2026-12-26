@@ -62,7 +62,8 @@ use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSText, NSView, NSWindowOrderingMode,
+    NSAccessibility, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSText, NSView,
+    NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{
@@ -82,14 +83,16 @@ use crate::{
 /// that its shadow is not seen at the bottom edge.
 const SHADOW_ROOM: f32 = 48.0;
 
-/// The window's color (AppKit's), under a screen's content, so a screen
-/// moving over another hides it.
-fn window_color(dark: bool) -> Color {
-    if dark {
+// MagicTutor fork: 透明窗口下屏幕底色返回 None，避免遮挡原生毛玻璃或窗口透明背景；退场条件：上游 ScreenNav 底色感知透明窗口后可移除。
+fn screen_backdrop_color(surface: &Surface, dark: bool) -> Option<Color> {
+    if surface.transparent.get() || surface.transparent_background.get() {
+        return None;
+    }
+    Some(if dark {
         Color::rgba(30, 30, 30, 255)
     } else {
         Color::rgba(255, 255, 255, 255)
-    }
+    })
 }
 
 define_class!(
@@ -188,6 +191,8 @@ struct ScreenNav {
     reported: Reported,
     /// The size the background was placed at.
     backdrop_size: (f32, f32),
+    // MagicTutor fork: 记录上次应用的底色以支持透明窗口动态切换；退场条件：上游 ScreenNav 感知透明窗口后可移除。
+    backdrop_color: Option<Color>,
 }
 
 /// One stack.
@@ -195,10 +200,10 @@ struct StackNav {
     view: NshView,
     /// Its screens as shown, and those the user popped.
     screens: Stack,
-    /// The top screen's view: its image is kept when the app removes it.
+    /// The top screen, before the next reconciliation.
     top: Option<NshView>,
-    /// The image the top screen showed when the app took it away.
-    image: Option<(NodeId, Shot)>,
+    // MagicTutor fork: 统一保存离场页面的截图或原生幕后合成宿主（Leaving::Composited）；退场条件：上游离场转场支持保留原生 backdrop 合成后可移除。
+    departing: Option<(NodeId, Leaving)>,
 }
 
 /// One modal (kept while its node lives: the app may show it again).
@@ -225,6 +230,8 @@ struct ModalNav {
 enum Leaving {
     /// The screen itself (popped by the user).
     View(NshView),
+    // MagicTutor fork: 含原生 backdrop 的离场页面直接保留实时 NSView 子树合成，避免 renderInContext 丢失毛玻璃/材质；退场条件：上游离场转场原生支持幕后合成后可移除。
+    Composited(CompositedScreen),
     /// The image of a screen the app removed, hosted by the stack.
     Image(Shot),
 }
@@ -342,6 +349,8 @@ impl Motion {
                         rest(v);
                         (Retained::from(v.ns()), None)
                     }
+                    // MagicTutor fork: 原生幕后合成离场页面不走 shader 截图路径；退场条件：上游支持原生 backdrop 转场后可移除。
+                    Leaving::Composited(_) => return self,
                     Leaving::Image(image) => {
                         image.set_opacity(1.0);
                         (
@@ -696,6 +705,39 @@ fn shot(surface: &Rc<Surface>, view: &NshView) -> Option<Shot> {
     })
 }
 
+// MagicTutor fork: 离场页面的原生幕后合成宿主，保留真实 NSView 子树以让 AppKit 持续合成 backdrop 材质；退场条件：上游离场转场支持原生幕后合成后可移除。
+struct CompositedScreen {
+    view: NshView,
+    host: Retained<Fill>,
+}
+
+impl CompositedScreen {
+    fn new(surface: &Surface, view: NshView) -> Self {
+        let host = Fill::new(surface.mtm);
+        host.setAccessibilityHidden(true);
+        Self { view, host }
+    }
+
+    fn place(&self, stack: &NshView, frame: Bounds<Points>, opacity: f32) {
+        stack.set_native(&self.host, frame);
+        self.host.set_opacity(opacity);
+        // The removal batch has finished. Attaching earlier would let its
+        // Delete operation detach the screen from this host again.
+        if !self.view.has_parent() {
+            set_shift(&self.view, (0.0, 0.0));
+            set_fade(&self.view, 1.0);
+            crate::access::retire(&self.view);
+            self.host.addSubview(self.view.ns());
+        }
+    }
+}
+
+// MagicTutor fork: 检测页面子树是否包含原生 backdrop 材质以决定是否走幕后合成；退场条件：上游离场转场支持原生幕后合成后可移除。
+fn has_composited_backdrop(view: &NshView) -> bool {
+    crate::visual::has_backdrop(view.state().style())
+        || view.child_views().iter().any(has_composited_backdrop)
+}
+
 /// Moves `tail` to the end of `parent`'s subviews (drawn last), unless
 /// they are there already (moving a view out of place would cost its
 /// focus).
@@ -715,9 +757,9 @@ fn keep_last(parent: &NSView, tail: &[Retained<NSView>]) {
 }
 
 impl ScreenNav {
-    fn new(view: &NshView, dark: bool) -> Self {
+    fn new(view: &NshView, backdrop_color: Option<Color>) -> Self {
         let backdrop = new_backdrop(view);
-        set_layer_color(&backdrop, Some(window_color(dark)));
+        set_layer_color(&backdrop, backdrop_color);
         ScreenNav {
             view: view.clone(),
             config: ScreenConfig::default(),
@@ -725,6 +767,7 @@ impl ScreenNav {
             items: Vec::new(),
             reported: Reported::default(),
             backdrop_size: (-1.0, -1.0),
+            backdrop_color,
         }
     }
 
@@ -744,6 +787,11 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self, surface: &Surface) {
+        let color = screen_backdrop_color(surface, dark(surface));
+        if self.backdrop_color != color {
+            self.backdrop_color = color;
+            set_layer_color(&self.backdrop, color);
+        }
         let ((w, h), opaque) = {
             let st = self.view.state();
             (
@@ -798,6 +846,13 @@ impl Nav {
                 Motion::ModalOut { image, .. } => {
                     hosted.push(Retained::into_super(image.fill.clone()))
                 }
+                Motion::Pop {
+                    stack,
+                    leaving: Leaving::Composited(screen),
+                    ..
+                } => {
+                    stack.remove_native(&screen.host);
+                }
                 Motion::ModalFadeOut { view, .. } => view.unparent(),
                 _ => {}
             }
@@ -817,7 +872,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, screen_backdrop_color(surface, dark(surface))))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -859,6 +914,14 @@ impl Nav {
                 match leaving {
                     Leaving::View(v) if *fade => set_fade(v, 1.0 - e),
                     Leaving::View(v) => set_shift(v, (x.0, 0.0)),
+                    Leaving::Composited(screen) => {
+                        let (x, opacity) = if *fade { (0.0, 1.0 - e) } else { (x.0, 1.0) };
+                        screen.place(
+                            stack,
+                            rect(x, 0.0, f.size.width.0, f.size.height.0),
+                            opacity,
+                        );
+                    }
                     Leaving::Image(image) => {
                         let x = if *fade {
                             image.set_opacity(1.0 - e);
@@ -931,6 +994,7 @@ impl Nav {
                         set_shift(&v, (0.0, 0.0));
                         set_fade(&v, 1.0);
                     }
+                    Leaving::Composited(screen) => stack.remove_native(&screen.host),
                     Leaving::Image(image) => stack.remove_native(&image),
                 }
                 self.settle(surface, stack.id());
@@ -1116,12 +1180,11 @@ impl Nav {
         let desired = st.screens.shown().to_vec();
         let (old, new) = (prev.last().copied(), desired.last().copied());
         let frame = stack.state().frame;
-        // The image the top screen showed when the app removed it.
-        let image = st
-            .image
+        let departing = st
+            .departing
             .take()
             .filter(|(id, _)| Some(*id) == old && Some(*id) != new && find(*id).is_none())
-            .map(|(_, image)| image);
+            .map(|(_, screen)| screen);
         let leaving_animation = old
             .and_then(|id| self.screens.get(&id))
             .map(|s| s.config.animation);
@@ -1193,8 +1256,8 @@ impl Nav {
                     Leaving::View(v)
                 }
                 None => {
-                    let Some(image) = image else { return };
-                    Leaving::Image(image)
+                    let Some(departing) = departing else { return };
+                    departing
                 }
             };
             let motion = Motion::Pop {
@@ -1544,11 +1607,13 @@ impl Nav {
     /// since they were colored.
     fn follow_appearance(&mut self, surface: &Surface) {
         let dark = dark(surface);
-        if self.dark.replace(dark).is_none_or(|d| d == dark) {
-            return;
-        }
-        for s in self.screens.values() {
-            set_layer_color(&s.backdrop, Some(window_color(dark)));
+        let color = screen_backdrop_color(surface, dark);
+        let changed = self.dark.replace(dark).is_some_and(|d| d != dark);
+        for s in self.screens.values_mut() {
+            if changed || s.backdrop_color != color {
+                s.backdrop_color = color;
+                set_layer_color(&s.backdrop, color);
+            }
         }
     }
 }
@@ -1563,6 +1628,15 @@ pub(crate) fn focus_scope(surface: &Surface) -> Retained<NSView> {
         Ok(nav) => nav.scope(&root),
         Err(_) => Retained::from(root.ns()),
     }
+}
+
+// MagicTutor fork: 返回当前事件窗口中已呈现的顶层 Modal 视图，供 Escape 优先关闭 Modal 内子弹窗；退场条件：上游 Keymap 按 Modal 作用域分发 Escape 后可移除。
+/// The presented modal's view in the event window, if any.
+pub(crate) fn presented_modal(surface: &Surface) -> Option<NshView> {
+    let root = crate::input::event_root(surface);
+    let nav = surface.nav.try_borrow().ok()?;
+    let id = nav.newest_in(&root)?;
+    nav.modals.get(&id)?.view.clone()
 }
 
 /// Goes back (the newest modal, the innermost stack or the app's
@@ -1717,20 +1791,26 @@ pub(crate) fn stack_changed(surface: &Rc<Surface>, stack: &NshView, added: Optio
         view: stack.clone(),
         screens: Stack::default(),
         top: None,
-        image: None,
+        departing: None,
     });
     // The top screen just left: keep what it shows before the rest of the
     // batch takes its content apart, unless it goes at once.
     let left = st
         .top
         .clone()
-        .filter(|top| added.is_none() && st.image.is_none() && !top.has_parent());
+        .filter(|top| added.is_none() && st.departing.is_none() && !top.has_parent());
     if let Some(top) = left
         && nav.screen_moves(surface, top.id())
     {
-        let image = shot(surface, &top).map(|image| (top.id(), image));
+        let top_id = top.id();
+        // MagicTutor fork: 非 shader 转场且含原生 backdrop 的离场页走 CompositedScreen 幕后合成；退场条件：上游离场转场支持原生幕后合成后可移除。
+        let leaving = if !nav.shaders.contains_key(&top_id) && has_composited_backdrop(&top) {
+            Some(Leaving::Composited(CompositedScreen::new(surface, top)))
+        } else {
+            shot(surface, &top).map(Leaving::Image)
+        };
         if let Some(st) = nav.stacks.get_mut(&id) {
-            st.image = image;
+            st.departing = leaving.map(|leaving| (top_id, leaving));
         }
     }
     if let Some(screen) = added.filter(|v| v.kind() == ViewKind::Screen) {

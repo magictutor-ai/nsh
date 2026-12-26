@@ -1221,6 +1221,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_)
         | DesktopCommand::SetAttributes(_)
         | DesktopCommand::Request(_) => crate::window::command(surface, ROOT_ID, None, command),
+        // MagicTutor fork: 允许业务层主动声明窗口处于实时缩放态以同步抑制重排抖动；退场条件：上游提供 DesktopCommand::SetLiveResize 后可移除。
+        DesktopCommand::SetLiveResize(on) => surface.live_resize(*on),
         // As the Quit item: the standalone runner stops and returns, also
         // with its window kept hidden; an embedding app keeps its own
         // lifecycle.
@@ -2378,7 +2380,8 @@ fn restore_menu(app: &NSApplication) {
     }
 }
 
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用上下文菜单句柄供端到端回放选择；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 thread_local! {
     /// The context menu tracking now, for the test agent to choose from
     /// ([`choose_open_menu`]).
@@ -2388,7 +2391,7 @@ thread_local! {
 
 /// Records `menu` as the context menu tracking now (`None` once it
 /// closed), for the test agent ([`choose_open_menu`]).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn set_open_menu(menu: Option<Retained<NSMenu>>) {
     OPEN_MENU.with(|open| *open.borrow_mut() = menu);
 }
@@ -2396,7 +2399,7 @@ pub(crate) fn set_open_menu(menu: Option<Retained<NSMenu>>) {
 /// Chooses the item of the open context menu at the end of `path` (the
 /// labels of the submenus on the way, then its own), as a click on it
 /// does, and closes the menu (`nsh test --target macos`).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn choose_open_menu(path: &[String]) -> Result<(), String> {
     let root = OPEN_MENU
         .with(|open| open.borrow().clone())
@@ -2421,7 +2424,7 @@ pub(crate) fn choose_open_menu(path: &[String]) -> Result<(), String> {
 }
 
 /// Closes the open context menu with nothing chosen.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn close_open_menu() -> Result<(), String> {
     let root = OPEN_MENU
         .with(|open| open.borrow().clone())
@@ -2452,14 +2455,14 @@ fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>)
             root.convertPoint_fromView(in_window, None)
         }
     };
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
     let before = surface.chrome.open_popup.replace(Some(menu.clone()));
     // Returns once the menu closed (the chosen item's tag kept in `popup_target`).
     menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(root));
     surface.chrome.open_popup.replace(before);
     drop(loads);
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     OPEN_MENU.with(|open| open.borrow_mut().take());
     // A menu opened during a press (`onPressDown`, a long press) took its
     // release: the press ends here, or the view would stay pressed.

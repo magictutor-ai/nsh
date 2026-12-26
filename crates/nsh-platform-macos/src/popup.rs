@@ -901,7 +901,8 @@ fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
 /// overlays where it takes the pointer (the newest on top), else
 /// `window`. The test agent posts its pointer as the system would deliver
 /// it.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用弹窗坐标解析；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn window_at(window: &NSWindow, at: NSPoint) -> (Retained<NSWindow>, NSPoint) {
     let screen = window.convertPointToScreen(at);
     OPEN.with_borrow(|o| {

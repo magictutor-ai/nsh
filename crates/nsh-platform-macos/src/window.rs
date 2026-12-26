@@ -173,7 +173,8 @@ define_class!(
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
-            #[cfg(feature = "dev")]
+            // MagicTutor fork: native-test 模式复用合成事件坐标改写；退场条件：上游解耦 dev 与本地回放后可移除。
+            #[cfg(any(feature = "dev", feature = "native-test"))]
             if let Some(placed) = crate::synth::placed(event) {
                 return self.sendEvent(&placed);
             }
@@ -266,7 +267,7 @@ define_class!(
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
             // The test agent's events where it made them, as in NshWindow.
-            #[cfg(feature = "dev")]
+            #[cfg(any(feature = "dev", feature = "native-test"))]
             if let Some(placed) = crate::synth::placed(event) {
                 return self.sendEvent(&placed);
             }
@@ -586,7 +587,7 @@ pub(crate) fn title_bar_top(surface: &Surface, container: &NSView) -> f64 {
 
 /// The state of window `id` (the main window's for the root) as it is now;
 /// `None` when no such window is open.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn state(surface: &Surface, id: NodeId) -> Option<WindowState> {
     if id == ROOT_ID {
         return crate::window_state::read(surface);
@@ -813,8 +814,12 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
 /// The surface's window that has the keyboard: its key window, else (an
 /// app in the background has none) the frontmost of its windows on the
 /// screen, else the main window.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
+    // MagicTutor fork: 优先返回当前正在展示的原生对话框窗口，确保后台测试按键（如 Return/Escape）准确送达弹框；退场条件：上游 key_window 包含原生对话框窗口后可移除。
+    if let Some(alert) = crate::system::shown_dialog_window(surface) {
+        return Some(alert);
+    }
     let main = surface.root.ns().window();
     let own: Vec<Retained<NSWindow>> = surface
         .windows
@@ -838,7 +843,7 @@ pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
 /// The test agent's press on window `id`'s close button (`nsh test`): the
 /// button's own click, so it goes where a user's press goes (the window's
 /// close policy, the reason `closeButton`).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn press_close_button(surface: &Surface, id: NodeId) -> Result<(), String> {
     let window = window_of(surface, id).ok_or("no such window is open")?;
     let button = window
@@ -2119,7 +2124,8 @@ fn first_frame(surface: &Surface, id: NodeId) {
 /// first frame ([`batch_applied`], [`laid_out`], or [`FIRST_FRAME_MS`] after it opened):
 /// AppKit gives it no mouse events until it shows, so the test agent waits
 /// for it (`nsh_testing::agent::Native::opening`).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用窗口打开等待检查；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn opening(surface: &Surface) -> bool {
     surface.windows.try_borrow().is_ok_and(|windows| {
         windows
@@ -2545,7 +2551,7 @@ fn close_reason(asked: Asked) -> CloseReason {
     }
 }
 
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", feature = "native-test"))]
 thread_local! {
     /// The test agent is clicking a close button ([`press_close_button`]),
     /// with no event of the user's to tell it by.
@@ -2554,7 +2560,7 @@ thread_local! {
 
 /// How the event being handled asked to close `window`.
 fn asked(mtm: MainThreadMarker, window: &NSWindow) -> Asked {
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     if CLOSE_BUTTON_PRESS.get() {
         return Asked::MouseInWindow;
     }

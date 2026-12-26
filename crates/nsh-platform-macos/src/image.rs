@@ -2235,7 +2235,8 @@ fn loaded(
 /// from the image views and canvases shown in them. Views out of sight
 /// (hidden, a screen under the top one, clipped away) are left out. A
 /// test's screenshot waits for none to be left ([`crate::agent`]).
-#[cfg(any(feature = "dev", test))]
+// MagicTutor fork: native-test 模式复用图片加载就绪探针，无需启用 dev；退场条件：上游合并测试宿主开关后可移除。
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 pub(crate) fn loading(
     surface: &Surface,
     windows: &[Retained<objc2_app_kit::NSWindow>],
@@ -2273,7 +2274,7 @@ pub(crate) fn loading(
 /// it waits for a size to decode at, loads (a first load or a larger size)
 /// or fades in, and the bitmaps its canvas still loads. A failed image is
 /// not missing: the view shows what it shows on error.
-#[cfg(any(feature = "dev", test))]
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 fn missing(view: &NshView) -> Vec<String> {
     let s = view.state();
     let image = s.image.as_ref().and_then(|image| {

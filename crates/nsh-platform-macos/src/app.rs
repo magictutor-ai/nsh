@@ -15,14 +15,19 @@ use nsh_core::{
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    MainThreadMarker,
+    MainThreadOnly,
+    define_class,
+    msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject, ProtocolObject},
+    // MagicTutor fork: 动态探测 AppKit `_setCornerRadius:` selector；退场条件：上游支持自定义窗口圆角后可移除。
+    sel,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSMenu, NSScreen, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSColor, NSMenu, NSScreen, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -33,7 +38,38 @@ use crate::{
     surface::Surface,
 };
 
+// MagicTutor fork: 过滤非法或非正值的自定义窗口圆角半径；退场条件：上游原生提供窗口圆角配置后可移除。
+fn custom_window_corner_radius(radius: Option<f32>) -> Option<f32> {
+    radius.filter(|radius| radius.is_finite() && *radius > 0.0)
+}
+
+// MagicTutor fork: 通过 AppKit `_setCornerRadius:` 在展示前设置主窗口系统圆角以贴合 MagicTutor 视觉规范；退场条件：上游提供官方窗口圆角属性后可移除。
+fn apply_window_corner_radius(window: &NSWindow, radius: Option<f32>) {
+    let Some(radius) = custom_window_corner_radius(radius) else {
+        return;
+    };
+    if !window.respondsToSelector(sel!(_setCornerRadius:)) {
+        log::warn!("macos: this AppKit version cannot change the window corner radius");
+        return;
+    }
+    // SAFETY: the guarded selector is AppKit's `_setCornerRadius:`, whose
+    // Objective-C signature takes one CGFloat and returns nothing.
+    let _: () = unsafe { msg_send![window, _setCornerRadius: f64::from(radius)] };
+}
+
 static UI_SETS: RwLock<Option<Vec<nsh_core::element::Registry>>> = RwLock::new(None);
+// MagicTutor fork: 允许宿主进程在启动前覆盖默认网络后端（如离线/受控代理）；退场条件：上游提供全局或 AppOptions 级网络注入后可移除。
+static NETWORK: RwLock<Option<Arc<dyn nsh_engine::Network>>> = RwLock::new(None);
+
+// MagicTutor fork: 覆盖 AppView 与 run_app 创建引擎时使用的网络后端；退场条件：上游提供官方网络后端覆盖接口后可移除。
+/// Overrides the network backend for engines created by [`AppView`] and [`run_app`].
+pub fn set_network(network: Arc<dyn nsh_engine::Network>) {
+    *NETWORK.write().unwrap_or_else(|e| e.into_inner()) = Some(network);
+}
+
+fn network_override() -> Option<Arc<dyn nsh_engine::Network>> {
+    NETWORK.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Sets the UI sets every engine serves (default: `nsh/base`'s core part, enough for a Rust app; hosts that run JS pass all of `nsh/base`, `nsh_base::registry()`); an app
 /// with Rust components of its own calls this before [`run_app`].
@@ -147,11 +183,44 @@ impl AppSource {
     }
 }
 
+/// Hook invoked on the main thread when a native-test worker resets between plans.
+// MagicTutor fork: 常驻原生测试 Worker 重置回调包装（支持工作区切换与落盘屏障）；退场条件：上游内置 Worker 模式后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+#[derive(Clone)]
+pub struct NativeTestHook(
+    pub std::sync::Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>,
+);
+
+#[cfg(any(feature = "dev", feature = "native-test"))]
+impl std::fmt::Debug for NativeTestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeTestHook(..)")
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
+    // MagicTutor fork: 窗口背景材质（支持 Blurred 毛玻璃）与自定义窗口圆角；退场条件：上游完整支持窗口背景材质与自定义圆角后可移除。
+    /// What shows behind the window's content.
+    pub window_background: WindowBackground,
+    /// The four outer window corners in points.
+    pub window_corner_radius: Option<f32>,
     /// Log per-commit timings.
     pub trace: bool,
+    // MagicTutor fork: 本地 JSON 回放计划与常驻 Unix Socket Worker 选项；退场条件：上游支持无 dev server 的本地原生回放后可移除。
+    /// A local native test plan for an embedded Rust app.
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub native_test_plan: Option<PathBuf>,
+    /// Unix domain socket path for a persistent native-test worker.
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub native_test_worker: Option<PathBuf>,
+    /// Hook invoked between native-test plans to reset or flush workspace state.
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub native_test_reset: Option<NativeTestHook>,
+    /// Keep the native test plan's windows behind normal windows (reuses `headless` + `background`).
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub native_test_background: bool,
     /// Where bundled assets are (for [`AppSource::Bundle`]); dev servers
     /// serve them themselves.
     pub asset_base: Option<AssetBase>,
@@ -277,6 +346,11 @@ pub struct AppOptions {
     /// too, but never changes the host's window: the embedding app makes its
     /// window nonopaque and clear itself where it wants that.
     pub transparent: bool,
+    // MagicTutor fork: 主窗口批次光学编码探针开关与宿主自定义 EngineContext 注入；退场条件：上游提供批次探针与自定义 EngineContext 后可移除。
+    /// Shows a machine-readable version of each mounted batch for external capture.
+    pub presentation_probe: bool,
+    /// Optional shared Rust engine context passed to the surface (`None` uses upstream `desktop_context`).
+    pub context: Option<nsh_core::element::EngineContext>,
     /// Gives the app's address (`UrlScheme.setUrl`) to the system as the
     /// current `NSUserActivity`, so Handoff continues it on the user's other
     /// devices (`nsh_platform_apple::handoff`). An address that is no web page needs
@@ -289,7 +363,17 @@ pub struct AppOptions {
 impl Default for AppOptions {
     fn default() -> Self {
         AppOptions {
+            window_background: WindowBackground::Opaque,
+            window_corner_radius: None,
             trace: false,
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            native_test_plan: None,
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            native_test_worker: None,
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            native_test_reset: None,
+            #[cfg(any(feature = "dev", feature = "native-test"))]
+            native_test_background: false,
             asset_base: None,
             chunks: None,
             app_id: "com.longbridge.nsh.host".to_owned(),
@@ -313,9 +397,24 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             transparent: false,
+            presentation_probe: false,
+            context: None,
             handoff: false,
         }
     }
+}
+
+// MagicTutor fork: 窗口背景模式枚举（不透明/透明/纯高斯模糊）；退场条件：上游原生提供 WindowBackground 枚举后可移除。
+/// What shows behind the window's content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowBackground {
+    /// An opaque window, as before.
+    #[default]
+    Opaque,
+    /// A transparent window: its content draws over the desktop.
+    Transparent,
+    /// A transparent window with the desktop blurred below it.
+    Blurred,
 }
 
 /// How an app takes part in the system's UI ([`AppOptions::activation_policy`]),
@@ -401,6 +500,15 @@ impl AppView {
     /// A view with no app yet; it fills its superview.
     pub fn new(mtm: MainThreadMarker, options: AppOptions) -> Rc<AppView> {
         let surface = Surface::new(mtm, initial_environment());
+        // MagicTutor fork: 透传批次可视化探针与窗口透明背景配置到 Surface；退场条件：上游提供探针及窗口背景模式后可移除。
+        surface.presentation_probe.set(options.presentation_probe);
+        surface
+            .transparent_background
+            .set(options.window_background != WindowBackground::Opaque);
+        #[cfg(any(feature = "dev", feature = "native-test"))]
+        surface.private_clipboard.set(
+            options.native_test_plan.is_some() || options.native_test_worker.is_some(),
+        );
         surface.appearance.set(options.appearance);
         surface.transparent.set(options.transparent);
         if options.handoff {
@@ -499,7 +607,8 @@ impl AppView {
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
             trace: options.trace,
             content_culling: true,
-            network: Some(crate::net::network()),
+            // MagicTutor fork: 允许通过 set_network 注入自定义网络后端；退场条件：上游提供官方网络后端覆盖接口后可移除。
+            network: Some(network_override().unwrap_or_else(crate::net::network)),
             websocket: None,
             refuse_connections: None,
             filesystem: None,
@@ -515,7 +624,20 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: nsh_engine::desktop_context(self.surface.standalone.get()),
+            // MagicTutor fork: 优先使用宿主注入的 EngineContext，未传入时回退上游 desktop_context；退场条件：上游 AppOptions 原生支持自定义 EngineContext 后可移除。
+            context: match options.context.clone() {
+                Some(context) => {
+                    #[cfg(feature = "js")]
+                    if !self.surface.standalone.get() {
+                        nsh_engine::with_inline_root(context)
+                    } else {
+                        context
+                    }
+                    #[cfg(not(feature = "js"))]
+                    context
+                }
+                None => nsh_engine::desktop_context(self.surface.standalone.get()),
+            },
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -723,6 +845,8 @@ fn initial_environment() -> Environment {
         // `setString:forType:` says whether the pasteboard took the write.
         clipboard_write_result: true,
         canvas_render: true,
+        // MagicTutor fork: macOS 通过 CALayer::renderInContext 支持 ElementRef::capture_rgba 离屏视图子树光栅化；退场条件：上游原生支持 Command::CaptureView 后可移除。
+        view_capture: true,
         file_requests: true,
         notifications: true,
         audio: true,
@@ -1513,6 +1637,16 @@ fn name_app(name: &str) {
 /// `keep_alive_on_close` retains the same engine until Quit or [`quit_app`].
 /// The caller can finish cleanup or restart after this function returns.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
+    // MagicTutor fork: 后台原生回放计划模式复用 v0.11.0 原生 headless + background 能力，无需自定义后台窗层级补丁；退场条件：上游支持无 dev server 后台测试模式后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    {
+        options.native_test_background &=
+            options.native_test_plan.is_some() || options.native_test_worker.is_some();
+        if options.native_test_background {
+            options.headless = true;
+            options.background = true;
+        }
+    }
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
@@ -1557,7 +1691,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         .and_then(App::main_window)
         .cloned()
         .unwrap_or_default();
-    if options.transparent {
+    // MagicTutor fork: WindowBackground 非 Opaque 时同步开启窗口透明属性；退场条件：上游支持 WindowBackground 枚举后可移除。
+    if options.transparent || options.window_background != WindowBackground::Opaque {
         launch.attributes.transparent.get_or_insert(true);
     }
     // With `restoreBounds`, where it was last (the engine keeps it in the
@@ -1634,12 +1769,35 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // key view (a field, its text selected).
     window.setInitialFirstResponder(Some(view.surface().root.ns()));
     crate::window::launch_main(view.surface(), &window, &launch, kept);
+    // MagicTutor fork: 应用 WindowBackground（透明/模糊背景）与自定义窗口圆角；退场条件：上游完整支持窗口背景材质与自定义圆角后可移除。
+    if options.window_background != WindowBackground::Opaque {
+        window.setOpaque(false);
+        // Not clear, as GPUI does: a fully clear background loses the
+        // window's shadow on macOS.
+        let background = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0001);
+        window.setBackgroundColor(Some(&background));
+    }
+    if options.window_background == WindowBackground::Blurred {
+        crate::visual::install_window_backdrop(&window);
+    }
+    apply_window_corner_radius(&window, options.window_corner_radius);
     if kept.is_none()
         && launch.display.is_none()
         && launch.default_position.is_none()
         && let Some(display) = options.display
     {
         center_on_display(&window, display);
+    }
+    // MagicTutor fork: 启动本地原生端到端回放计划/常驻 Worker；退场条件：上游支持本地测试计划直启后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    if let Some(socket_path) = &options.native_test_worker {
+        crate::agent_plan::start_worker(
+            view.surface(),
+            socket_path,
+            options.native_test_reset.clone(),
+        );
+    } else if let Some(path) = &options.native_test_plan {
+        crate::agent_plan::start_plan(view.surface(), path);
     }
     // A packaged app starts before `app.run()`, so its engine boots while
     // `NSApplication` finishes launching (#7342). The link or file that

@@ -1654,9 +1654,10 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
             AccessibilityRole::Adjustable | AccessibilityRole::Spinbutton => {
                 UIAccessibilityTraitAdjustable
             }
-            AccessibilityRole::Header | AccessibilityRole::ColumnHeader => {
-                UIAccessibilityTraitHeader
-            }
+            // MagicTutor fork: RowHeader 映射为 UIKit Header trait，保持四端 AccessibilityRole 穷举对称；退场条件：上游支持 AccessibilityRole::RowHeader 后可移除。
+            AccessibilityRole::Header
+            | AccessibilityRole::ColumnHeader
+            | AccessibilityRole::RowHeader => UIAccessibilityTraitHeader,
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
             // UIKit has no status trait; a view given the role keeps no trait of
             // its own (unlike `Summary`, which marks an app-launch summary).

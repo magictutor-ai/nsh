@@ -639,6 +639,11 @@ impl RootView {
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
             reduce_motion: objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled(),
+            // MagicTutor fork: 同步 iOS/iPadOS 无障碍增强对比度、降低透明度与无色彩区分偏好；退场条件：上游 Environment 原生同步这三项 UIKit 无障碍标志后可移除。
+            increase_contrast: objc2_ui_kit::UIAccessibilityDarkerSystemColorsEnabled(),
+            reduce_transparency: objc2_ui_kit::UIAccessibilityIsReduceTransparencyEnabled(),
+            differentiate_without_color:
+                objc2_ui_kit::UIAccessibilityShouldDifferentiateWithoutColor(),
             pixel_ratio: scale as f32,
             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
             os: nsh_engine::Os::Ios,
@@ -666,6 +671,8 @@ impl RootView {
             // Drawings replayed into Core Graphics bitmaps
             // ([`crate::canvas::Offscreen`]).
             canvas_render: true,
+            // MagicTutor fork: iOS 通过 CALayer::renderInContext 支持 ElementRef::capture_rgba 离屏视图子树光栅化；退场条件：上游原生支持 Command::CaptureView 后可移除。
+            view_capture: true,
             // `UIApplication.openSettingsURLString`. A Mac has no settings
             // page of an iPhone or iPad app's own: Mac Catalyst and an iOS
             // app running on a Mac ("Designed for iPad") report none.
@@ -936,6 +943,10 @@ impl RootView {
         let settings_names = unsafe {
             [
                 objc2_ui_kit::UIAccessibilityReduceMotionStatusDidChangeNotification,
+                // MagicTutor fork: 监听 UIKit 增强对比度、降低透明度及无色彩区分通知以实时刷新 Environment；退场条件：上游监听对应无障碍通知后可移除。
+                objc2_ui_kit::UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+                objc2_ui_kit::UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+                objc2_ui_kit::UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification,
                 objc2_ui_kit::UIAccessibilityVoiceOverStatusDidChangeNotification,
             ]
         };

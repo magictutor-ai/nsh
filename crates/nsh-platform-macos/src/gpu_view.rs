@@ -391,3 +391,9 @@ fn frame(surface: &Rc<Surface>) -> bool {
         .as_ref()
         .is_some_and(GpuViews::wants_frame)
 }
+
+// MagicTutor fork: 供 MacNative::canvas_paths 查询 gpu_view() 的测试路径几何（不引入 flush_sync，直接沿用 v0.11.0 渲染线程直出）；退场条件：上游支持后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub(crate) fn inspect_paths(surface: &Surface, id: NodeId) -> Option<JsonValue> {
+    surface.gpu.borrow().views.as_ref()?.inspect_paths(id)
+}

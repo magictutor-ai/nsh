@@ -42,6 +42,11 @@ pub(crate) fn from_agent(event: &NSEvent) -> bool {
     made_at(event).is_some()
 }
 
+// MagicTutor fork: 常驻原生测试 Worker 在切换用例前清理按压窗口捕获状态；退场条件：上游支持 Worker 模式后可移除。
+pub(crate) fn clear_pressed() {
+    PRESSED.set(None);
+}
+
 /// The window point the agent made `event` at, when it is one of its
 /// mouse events.
 fn made_at(event: &NSEvent) -> Option<NSPoint> {
@@ -210,8 +215,9 @@ pub(crate) fn wheel_with(
     phase: Option<i64>,
     momentum: i64,
     at: f64,
+    flags: NSEventModifierFlags,
 ) {
-    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGScrollEventUnit};
     // Content follows the fingers (or the wheel), so a positive `dy`
     // (content up) is a negative delta.
     let unit = match phase {
@@ -247,6 +253,10 @@ pub(crate) fn wheel_with(
     }
     // Nanoseconds, as `NSEvent.timestamp` reads it.
     CGEvent::set_timestamp(Some(&event), (at * 1e9) as u64);
+    // MagicTutor fork: 为合成滚轮事件附加 hold_keys 修饰键标志；退场条件：上游 wheel_with 原生支持修饰键后可移除。
+    if !flags.is_empty() {
+        CGEvent::set_flags(Some(&event), CGEventFlags(flags.0 as u64));
+    }
     let Some(ns) = NSEvent::eventWithCGEvent(&event) else {
         return;
     };
@@ -386,6 +396,15 @@ pub(crate) fn key_event(
         );
         let Some(event) = event else { continue };
         let app = NSApplication::sharedApplication(MainThreadMarker::from(window));
+        // MagicTutor fork: 后台测试窗口展示原生对话框时定向投递键盘事件（Return/Escape）；退场条件：上游 key_event 感知对话框窗口后可移除。
+        if crate::system::shown_dialog_window(surface).as_deref() == Some(window) {
+            if window.isKeyWindow() {
+                app.sendEvent(&event);
+            } else if kind != NSEventType::KeyDown || !window.performKeyEquivalent(&event) {
+                window.sendEvent(&event);
+            }
+            continue;
+        }
         // Key equivalents (menus) and key monitors (`nsh/keymap` and the
         // raw keys of focused views, `nsh/keyboard`) are the
         // application's, which hands the key to its key window.

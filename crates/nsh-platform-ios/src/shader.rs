@@ -1056,15 +1056,22 @@ fn display_frame(layer: &CALayer, view: &ShaderView) {
 /// Shows a frame's IOSurface in `layer`, which the render server shows as
 /// it is and matches from sRGB to the display on the GPU.
 pub(crate) fn show_surface(layer: &CALayer, surface: &objc2_io_surface::IOSurfaceRef) {
+    let contents = surface_object(surface);
     quiet(|| {
         // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
         // toll-free bridged), a valid `contents` object.
-        unsafe {
-            layer.setContents(Some(
-                &*(surface as *const objc2_io_surface::IOSurfaceRef as *const AnyObject),
-            ))
-        }
+        unsafe { layer.setContents(Some(&contents)) }
     });
+}
+
+// MagicTutor fork: 将 IOSurfaceRef 转为 Retained<AnyObject> 供 iOS GPU 视图在渲染线程直出 `present_on_render_thread`；退场条件：上游 iOS gpu.rs 接入渲染线程直出后可移除。
+pub(crate) fn surface_object(
+    surface: &objc2_io_surface::IOSurfaceRef,
+) -> Retained<AnyObject> {
+    let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut AnyObject;
+    // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
+    // bridged); retained for the result.
+    unsafe { Retained::retain(ptr) }.expect("surface")
 }
 
 /// Shows a frame read back in `layer`, as a CGImage, whose colours Core
@@ -1354,6 +1361,36 @@ fn render(
         layer.renderInContext(&context);
     }
     out
+}
+
+// MagicTutor fork: 供统一 GPU 单 Pass 白板通过 ElementRef::capture_rgba 将已排版 UIKit 视图子树直接离屏光栅化为预乘 sRGB RGBA8 图块；退场条件：上游原生支持 Command::CaptureView 后可移除。
+pub(crate) fn capture_layer_rgba(
+    layer: &CALayer,
+    size: CGSize,
+    scale: f32,
+) -> Result<nsh_core::canvas::render::CapturedView, nsh_core::canvas::render::RenderFailure> {
+    use nsh_core::canvas::render::{CapturedView, RenderFailure};
+    let (w_pt, h_pt) = (size.width, size.height);
+    if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+        return Err(RenderFailure::Failed(format!(
+            "view has non-positive bounds ({w_pt}x{h_pt})"
+        )));
+    }
+    let scale_f64 = f64::from(scale);
+    let pw = (w_pt * scale_f64).round().max(1.0) as usize;
+    let ph = (h_pt * scale_f64).round().max(1.0) as usize;
+    if pw > 16_384 || ph > 16_384 || (pw as u64).saturating_mul(ph as u64) > 64 * 1024 * 1024 {
+        return Err(RenderFailure::TooLarge(format!(
+            "view capture {pw}x{ph} exceeds limit"
+        )));
+    }
+    let pixels = render(layer, (0.0, 0.0), pw, ph, scale_f64);
+    Ok(CapturedView {
+        width: pw as u32,
+        height: ph as u32,
+        scale,
+        rgba_premul: std::sync::Arc::from(pixels),
+    })
 }
 
 /// A picture of `rect` of the window taken before a change of `key`

@@ -512,7 +512,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
 /// Hides the children the frames show instead of, in `window`, for an
 /// in-process picture of it ([`crate::synth::shot`]: `cacheDisplayInRect:`
 /// draws masked layers whole); the views to show again after.
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用截屏时隐藏遮罩层逻辑；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn hide_masked(
     window: &objc2_app_kit::NSWindow,
 ) -> Vec<Retained<objc2_app_kit::NSView>> {
@@ -2436,6 +2437,97 @@ impl Drop for NavOverlay {
     fn drop(&mut self) {
         crate::surface::quiet(|| self.layer.removeFromSuperlayer());
     }
+}
+
+// MagicTutor fork: 供统一 GPU 单 Pass 白板通过 ElementRef::capture_rgba 将已排版原生视图子树直接离屏光栅化为预乘 sRGB RGBA8 图块，复用 NSH Taffy + CoreText 消除第二套排版引擎；退场条件：上游原生支持 Command::CaptureView 后可移除。
+/// Rasterizes mounted view `target`'s `CALayer` subtree offscreen into
+/// premultiplied sRGB RGBA8 pixels on the next main-queue turn (after the
+/// current mount batch finishes layout/frame updates) and replies via
+/// [`nsh_core::EventKind::ViewCapture`].
+pub(crate) fn capture_view_rgba(
+    surface: &Surface,
+    target: nsh_core::NodeId,
+    request_id: u32,
+    scale: f32,
+) {
+    use nsh_core::{
+        EventKind, EventPayload, ROOT_ID,
+        canvas::render::{CapturedView, RenderFailure},
+    };
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        let reply = |result: Result<CapturedView, RenderFailure>| {
+            surface.event(
+                ROOT_ID,
+                EventKind::ViewCapture,
+                EventPayload::ViewCapture {
+                    id: request_id,
+                    result,
+                },
+            );
+        };
+        let Some(view) = surface.mounter.borrow().views.get(&target).cloned() else {
+            reply(Err(RenderFailure::Failed("view is not mounted".into())));
+            return;
+        };
+        let size = view.state().frame.size;
+        let (w_pt, h_pt) = (f64::from(size.width.0), f64::from(size.height.0));
+        if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+            reply(Err(RenderFailure::Failed(format!(
+                "view has non-positive frame size ({w_pt}x{h_pt})"
+            ))));
+            return;
+        }
+        let scale_f64 = f64::from(scale);
+        let pw = (w_pt * scale_f64).round().max(1.0) as usize;
+        let ph = (h_pt * scale_f64).round().max(1.0) as usize;
+        if pw > 16_384 || ph > 16_384 || (pw as u64).saturating_mul(ph as u64) > 64 * 1024 * 1024 {
+            reply(Err(RenderFailure::TooLarge(format!(
+                "view capture {pw}x{ph} exceeds limit"
+            ))));
+            return;
+        }
+        let Some(layer) = view.ns().layer() else {
+            reply(Err(RenderFailure::Failed("view has no backing CALayer".into())));
+            return;
+        };
+        let mut slot = None;
+        let Some(canvas) = Canvas::of(&mut slot, (pw, ph, scale_f64)) else {
+            reply(Err(RenderFailure::Failed(
+                "failed to allocate offscreen CGBitmapContext".into(),
+            )));
+            return;
+        };
+        let (pixels, out_w, out_h, stride) =
+            canvas.render(&layer, (0.0, 0.0), |ctx| layer.renderInContext(ctx));
+        let row_bytes = (out_w as usize).saturating_mul(4);
+        let expected_len = row_bytes.saturating_mul(out_h as usize);
+        if pixels.is_empty() || expected_len == 0 {
+            reply(Err(RenderFailure::Failed(
+                "empty bitmap from renderInContext".into(),
+            )));
+            return;
+        }
+        let rgba_premul: std::sync::Arc<[u8]> = if stride as usize == row_bytes {
+            std::sync::Arc::from(&pixels[..expected_len])
+        } else {
+            let mut packed = Vec::with_capacity(expected_len);
+            for y in 0..out_h as usize {
+                let start = y * stride as usize;
+                packed.extend_from_slice(&pixels[start..start + row_bytes]);
+            }
+            std::sync::Arc::from(packed)
+        };
+        reply(Ok(CapturedView {
+            width: out_w,
+            height: out_h,
+            scale,
+            rgba_premul,
+        }));
+    });
 }
 
 #[cfg(test)]

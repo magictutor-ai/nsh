@@ -25,8 +25,11 @@
 #![cfg(target_os = "macos")]
 
 mod access;
-#[cfg(feature = "dev")]
+// MagicTutor fork: 允许 native-test feature 独立启用原生回放代理；退场条件：上游将测试代理与 dev feature 解耦后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 mod agent;
+#[cfg(any(feature = "dev", feature = "native-test"))]
+mod agent_plan;
 mod animation;
 mod app;
 mod blur;
@@ -56,6 +59,8 @@ mod net;
 mod panels;
 mod picker;
 mod popup;
+// MagicTutor fork: 挂载主窗口提交批次可视化探针模块；退场条件：上游提供原生帧/批次外部采集探针后可移除。
+mod presentation;
 mod presenting;
 mod screen_color;
 mod scroll;
@@ -65,7 +70,8 @@ mod sight;
 // Shared with iOS.
 use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
-#[cfg(feature = "dev")]
+// MagicTutor fork: 允许 native-test feature 独立启用原生输入合成器；退场条件：上游将输入合成器与 dev feature 解耦后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 mod synth;
 mod system;
 mod text;
@@ -77,6 +83,8 @@ mod visual;
 mod window;
 mod window_state;
 
+// MagicTutor fork: 暴露系统默认网络实现供宿主注入自定义网络拦截器时复用；退场条件：上游公开默认网络工厂后可移除。
+pub use net::network as system_network;
 pub use nsh_core::{
     FocusDirection,
     platform::{Appearance, Locale},
@@ -90,12 +98,14 @@ pub use objc2_foundation;
 
 #[cfg(feature = "js")]
 pub use crate::app::host_profile;
+#[cfg(any(feature = "dev", feature = "native-test"))]
+pub use crate::app::NativeTestHook;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,
-        set_components, set_ui_sets,
+        ActivationPolicy, AppOptions, AppSource, AppView, WindowBackground, WindowDisplay,
+        quit_app, run_app, set_components, set_network, set_ui_sets,
     },
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},

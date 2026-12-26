@@ -2802,6 +2802,41 @@ impl Mounter {
                 EventKind::Clipboard,
                 crate::system::read_clipboard_files(id),
             ),
+            // MagicTutor fork: 补齐 iOS/iPadOS 多格式剪贴板命令，与 macOS 端保持四端对称；退场条件：上游恢复 ReadClipboardItem / WriteClipboardItem 后可移除。
+            (Command::ReadClipboardItem { id, formats }, _) => {
+                let result = crate::system::read_clipboard_item(&formats);
+                self.control.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::Clipboard,
+                    nsh_core::clipboard::item_answer(id, result),
+                );
+            }
+            (Command::WriteClipboardItem { id, item }, _) => {
+                let result = crate::system::write_clipboard_item(&item).map(|_| None);
+                self.control.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::Clipboard,
+                    nsh_core::clipboard::item_answer(id, result),
+                );
+            }
+            // MagicTutor fork: 将挂载 UIKit 视图子树离屏光栅化为预乘 RGBA8 图块，供统一 GPU 白板复用原生排版；退场条件：上游原生支持 Command::CaptureView 后可移除。
+            (Command::CaptureView { id: request, scale }, native) => {
+                let view = native.view().retain();
+                let control = self.control.clone();
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    let layer = view.layer();
+                    let size = view.bounds().size;
+                    let result = crate::shader::capture_layer_rgba(&layer, size, scale);
+                    control.dispatch_event(
+                        nsh_core::ROOT_ID,
+                        nsh_core::EventKind::ViewCapture,
+                        nsh_core::EventPayload::ViewCapture {
+                            id: request,
+                            result,
+                        },
+                    );
+                });
+            }
             (Command::AccessibilityFocus, native) => {
                 crate::system::accessibility_focus(native.accessibility_view())
             }
@@ -3974,13 +4009,15 @@ impl Mounter {
             return;
         }
         if !uris.is_empty() {
-            let (_, page_position) = self.pointer_positions(slot.native.view(), in_window);
+            let (position, page_position) = self.pointer_positions(slot.native.view(), in_window);
             self.control.dispatch_event(
                 id,
                 EventKind::FileDrop,
                 EventPayload::FileDropAt {
                     uris,
                     page_position,
+                    // MagicTutor fork: 同步填充目标节点本地坐标 position，与四端 FileDropAt 契约对称；退场条件：上游 FileDropAt 原生携带目标本地坐标后可移除。
+                    position: Some(position),
                 },
             );
         }
@@ -4630,10 +4667,12 @@ impl Mounter {
             _ => (false, false),
         };
         let wants_press = own_press || links;
+        // MagicTutor fork: 允许仅监听连续 PanMove/PinchMove 的视图挂载对应 UIKit 手势识别器；退场条件：上游支持连续 PanMove/PinchMove 后可移除。
         let wants_pan = v.pan_x.is_some()
             || v.pan_y.is_some()
-            || any(&[EventKind::PanStart, EventKind::PanEnd]);
-        let wants_pinch = v.pinch.is_some() || any(&[EventKind::PinchStart, EventKind::PinchEnd]);
+            || any(&[EventKind::PanStart, EventKind::PanMove, EventKind::PanEnd]);
+        let wants_pinch = v.pinch.is_some()
+            || any(&[EventKind::PinchStart, EventKind::PinchMove, EventKind::PinchEnd]);
         let wants_rotation =
             v.rotation.is_some() || any(&[EventKind::RotationStart, EventKind::RotationEnd]);
         let view = slot.native.view();
@@ -6879,6 +6918,18 @@ impl Mounter {
                 }
             }
             self.apply_animations();
+            // MagicTutor fork: 连续拖动手势采样派发 PanMove，与四端手势协议对称；退场条件：上游原生派发 PanMove 后可移除。
+            let deferred = self
+                .slot(id)
+                .and_then(|s| s.pan_scroll.as_ref())
+                .is_some_and(|scroll| !scroll.started);
+            if state == UIGestureRecognizerState::Changed
+                && !deferred
+                && events.contains(EventKind::PanMove)
+            {
+                self.control
+                    .dispatch_event(id, EventKind::PanMove, payload(self));
+            }
         }
         if matches!(
             state,
@@ -6937,16 +6988,25 @@ impl Mounter {
         if matches!(
             state,
             UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed
-        ) && let Some(n) = node
-        {
-            let start = self.slot(id).map_or(0.0, |s| s.gesture_start[slot_index]);
-            let value = if rotation {
-                start + amount as f32
-            } else {
-                start * amount as f32
-            };
-            self.animator.set(n, value);
-            self.apply_animations();
+        ) {
+            if let Some(n) = node {
+                let start = self.slot(id).map_or(0.0, |s| s.gesture_start[slot_index]);
+                let value = if rotation {
+                    start + amount as f32
+                } else {
+                    start * amount as f32
+                };
+                self.animator.set(n, value);
+                self.apply_animations();
+            }
+            // MagicTutor fork: 连续双指捏合采样派发 PinchMove，与四端手势协议对称；退场条件：上游原生派发 PinchMove 后可移除。
+            if !rotation
+                && state == UIGestureRecognizerState::Changed
+                && events.contains(EventKind::PinchMove)
+            {
+                self.control
+                    .dispatch_event(id, EventKind::PinchMove, payload());
+            }
         }
         if matches!(
             state,

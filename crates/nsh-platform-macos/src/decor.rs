@@ -147,7 +147,8 @@ struct ImageDecor {
     tint: Option<(Color, Retained<CALayer>)>,
     /// When the image's fade-in ends (`CACurrentMediaTime`), for a test's
     /// screenshot ([`Decor::fading`]).
-    #[cfg(any(feature = "dev", test))]
+    // MagicTutor fork: native-test 模式复用图片淡入就绪判断，无需启用 dev；退场条件：上游合并测试宿主开关后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test", test))]
     fade_end: f64,
 }
 
@@ -227,7 +228,7 @@ impl Decor {
         };
         let key = ns_string!("frames");
         layer.removeAnimationForKey(key);
-        #[cfg(any(feature = "dev", test))]
+        #[cfg(any(feature = "dev", feature = "native-test", test))]
         if let Some(img) = self.image.as_deref_mut() {
             img.fade_end = objc2_quartz_core::CACurrentMediaTime() + fade.max(0.0);
         }
@@ -283,7 +284,7 @@ impl Decor {
     /// Animation runs the fade on its own clock, and leaves a transition
     /// that ended on the layer until something commits again: an idle
     /// app's still lists it seconds later. So the time it ends is kept.
-    #[cfg(any(feature = "dev", test))]
+    #[cfg(any(feature = "dev", feature = "native-test", test))]
     pub(crate) fn fading(&self) -> bool {
         self.image
             .as_deref()

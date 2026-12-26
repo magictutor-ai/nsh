@@ -2027,6 +2027,8 @@ impl TextEngine for CoreTextEngine {
                     descender: Points(descent as f32),
                     cap_height: Points(cap as f32),
                     x_height: Points(x_height as f32),
+                    // MagicTutor fork: 对齐 nsh_core::TextLine::visual_clusters 字段（iOS 暂为 None，待后续按需补齐 RTL 字素簇）；退场条件：上游 TextLine 原生计算 visual_clusters 后可移除。
+                    visual_clusters: None,
                 }
             })
             .collect()

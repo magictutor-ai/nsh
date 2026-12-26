@@ -125,7 +125,8 @@ impl TextCache {
             // Lines keep their own fonts.
             self.fonts.clear();
         }
-        let f = crate::text::make_font(&font.text_style());
+        // MagicTutor fork: 复用线程级 CTFont 缓存，避免 Canvas 字体表驱逐后反复重建 CTFontDescriptor；退场条件：上游共享线程级字体缓存后可移除。
+        let f = crate::text::cached_font(&font.text_style());
         self.fonts.insert(key.clone(), f.clone());
         f
     }

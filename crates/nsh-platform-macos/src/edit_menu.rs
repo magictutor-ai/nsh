@@ -130,7 +130,8 @@ pub(crate) fn close(surface: &Surface) {
 }
 
 /// Whether an input's edit menu is open (the test agent).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用系统编辑菜单状态查询；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn is_open() -> bool {
     STATE.with(|s| s.open.borrow().is_some())
 }
@@ -168,12 +169,13 @@ fn show(surface: &Rc<Surface>, view: &NshView, items: &[Option<usize>], at: NSPo
         menu.addItem(&ns);
     }
     STATE.with(|s| *s.open.borrow_mut() = Some((surface.key(), menu.clone())));
-    #[cfg(feature = "dev")]
+    // MagicTutor fork: native-test 模式同步登记打开中的编辑菜单；退场条件：上游合并测试宿主开关后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     crate::chrome::set_open_menu(Some(menu.clone()));
     // Returns once the menu closed. The root view is flipped, as the
     // app's coordinates.
     menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(root.ns()));
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", feature = "native-test"))]
     crate::chrome::set_open_menu(None);
     STATE.with(|s| s.open.borrow_mut().take());
     crate::input::cancel_pointer(surface);

@@ -456,6 +456,8 @@ pub(crate) fn pointer_style(
 ) -> Option<Retained<UIPointerStyle>> {
     Some(match cursor {
         Cursor::Auto | Cursor::Default => return None,
+        // MagicTutor fork: 自定义图片光标在 iPad/Catalyst 回退系统指针，避免误触发按压抬升效果；退场条件：上游 Cursor 支持自定义图片后可移除。
+        Cursor::Image(_) => return None,
         Cursor::None => UIPointerStyle::hiddenPointerStyle(mtm),
         Cursor::Text => {
             let beam = UIPointerShape::beamWithPreferredLength_axis(

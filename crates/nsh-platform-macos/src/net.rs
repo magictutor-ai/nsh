@@ -32,8 +32,9 @@ use objc2_foundation::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// The process-wide network stack.
-pub(crate) fn network() -> Arc<dyn Network> {
+// MagicTutor fork: 公开系统默认网络实现供宿主在 set_network 中组合自定义拦截器；退场条件：上游公开默认网络工厂后可移除。
+/// The process-wide macOS HTTP stack, also available to embedded NSH engines.
+pub fn network() -> Arc<dyn Network> {
     static NETWORK: OnceLock<Arc<UrlSessionNetwork>> = OnceLock::new();
     NETWORK
         .get_or_init(|| Arc::new(UrlSessionNetwork::new()))

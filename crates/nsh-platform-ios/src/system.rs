@@ -943,6 +943,63 @@ pub(crate) fn read_clipboard(has_only: bool) -> (bool, Option<String>, bool) {
     (text.is_some(), text, denied)
 }
 
+// MagicTutor fork: 支持 iOS/iPadOS 多格式自定义 UTI 剪贴板读写，与 macOS 端保持四端对称；退场条件：上游恢复 ReadClipboardItem / WriteClipboardItem 后可移除。
+pub(crate) fn read_clipboard_item(
+    formats: &[String],
+) -> Result<Option<nsh_core::clipboard::ClipboardItem>, String> {
+    let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+    let mut item = nsh_core::clipboard::ClipboardItem::default();
+    // SAFETY: a plain UIPasteboard getter on the main thread.
+    item.text = unsafe { board.string() }.map(|s| s.to_string());
+    for format in formats {
+        let uti = if format == nsh_core::clipboard::HTML_FORMAT {
+            "public.html"
+        } else {
+            format.as_str()
+        };
+        if let Some(data) = board.dataForPasteboardType(&NSString::from_str(uti)) {
+            item.data.insert(format.clone(), data.to_vec());
+        }
+    }
+    Ok((item.text.is_some() || !item.data.is_empty()).then_some(item))
+}
+
+pub(crate) fn write_clipboard_item(
+    value: &nsh_core::clipboard::ClipboardItem,
+) -> Result<(), String> {
+    let mut keys: Vec<Retained<NSString>> = Vec::new();
+    let mut values: Vec<Retained<AnyObject>> = Vec::new();
+    if let Some(text) = &value.text {
+        keys.push(NSString::from_str("public.utf8-plain-text"));
+        values.push(Retained::into_super(Retained::into_super(
+            NSString::from_str(text),
+        )));
+    }
+    for (format, bytes) in &value.data {
+        if format.is_empty() || format == "public.utf8-plain-text" {
+            return Err("invalid custom clipboard format".into());
+        }
+        let uti = if format == nsh_core::clipboard::HTML_FORMAT {
+            "public.html"
+        } else {
+            format.as_str()
+        };
+        keys.push(NSString::from_str(uti));
+        values.push(Retained::into_super(Retained::into_super(
+            NSData::with_bytes(bytes),
+        )));
+    }
+    let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+    let val_refs: Vec<&AnyObject> = values.iter().map(|v| &**v).collect();
+    let item = NSDictionary::from_slices(&key_refs, &val_refs);
+    let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+    // SAFETY: UIPasteboard's setter of items (type to value) on the main thread.
+    unsafe {
+        board.setItems(&NSArray::from_retained_slice(&[item]));
+    }
+    Ok(())
+}
+
 /// Pasteboard types of images read as they are (others become PNG through
 /// `UIImage`), by MIME type.
 const IMAGE_TYPES: [(&str, &str); 3] = [

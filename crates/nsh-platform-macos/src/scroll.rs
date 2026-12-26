@@ -266,6 +266,12 @@ enum Phase {
         momentum: bool,
         end: bool,
     },
+    // MagicTutor fork: 流式内容增长时的 C1 连续临界阻尼追底弹簧阶段（避免每次内容增高重启动画）；退场条件：上游支持流式追底弹簧后可移除。
+    ChaseEnd {
+        last: f64,
+        vel: f32,
+        shrink_since: Option<f64>,
+    },
     /// An eased zoom from `from` to `to`, started at `start` (ms), the
     /// content point (unzoomed) at viewport point `at` moving from `from_c`
     /// to `to_c` meanwhile: `zoomTo`, or a pinch springing back within the
@@ -278,6 +284,17 @@ enum Phase {
         at: Offset,
         start: f64,
         duration: f64,
+    },
+    // MagicTutor fork: 对数缩放空间 120Hz 临界阻尼弹簧（双指捏合跟手平滑 + 松手惯性阻尼 + Ctrl+滚轮平滑步进）；退场条件：上游内置对数阻尼缩放后可移除。
+    ZoomSpring {
+        target_u: f32,
+        vel_u: f32,
+        omega: f32,
+        anchor_c: Offset,
+        at: Offset,
+        last: f64,
+        active: bool,
+        settled: bool,
     },
 }
 
@@ -412,8 +429,16 @@ pub(crate) struct Live {
     /// The zoom a pinch began at (a Control + wheel one's moves on at the
     /// limits, [`pinch`]).
     pinch_from: f32,
+    // MagicTutor fork: 记录捏合缩放起始滚动偏移与对数缩放速度，供取消回滚与松手阻尼惯性使用；退场条件：上游支持后可移除。
+    pinch_offset: Offset,
+    pinch_last_u: f32,
+    pinch_last_time: f64,
+    pinch_vel_u: f32,
+    pinch_is_rubber: bool,
     /// The zoom last reported to the engine.
     reported_zoom: f32,
+    // MagicTutor fork: 由 Command::ScrollToEnd { animated: true } 激活的粘底标记，任何用户滚动/打断即清除；退场条件：上游原生支持粘底追随策略后可移除。
+    sticky_end: bool,
     /// The core deleted the view ([`deleted`]): its refresh spinner no
     /// longer turns.
     deleted: bool,
@@ -589,8 +614,14 @@ impl Rubber {
             && !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh);
+        // MagicTutor fork: 缩放视图横向贴边即停，不允许越界拉出左右白边；退场条件：上游缩放视图支持按轴控制横向弹性后可移除。
+        let bounces = if horizontal && s.behavior.zooms() {
+            false
+        } else {
+            s.behavior.bounces
+        };
         Self {
-            bounces: s.behavior.bounces,
+            bounces,
             refresh: refreshes.then(|| s.behavior.refresh_threshold().0),
         }
     }
@@ -964,12 +995,9 @@ fn reported(state: &ViewState) -> (f32, f32) {
     let Some(s) = &state.scroll else {
         return (0.0, 0.0);
     };
-    let (mx, my) = s.max((state.frame.size.width.0, state.frame.size.height.0));
+    // MagicTutor fork: 上报滚动偏移时不做 clamp，保留缩放/橡皮筋期间真实偏移供阅读器同步几何；退场条件：上游保留未截断滚动偏移上报后可移除。
     let inset = s.behavior.content_inset.map(|v| v.0);
-    (
-        s.x.clamp(0.0, mx) - inset.left,
-        s.y.clamp(0.0, my) - inset.top,
-    )
+    (s.x - inset.left, s.y - inset.top)
 }
 
 /// Milliseconds on `surface`'s animation clock ([`Surface::clock`]), the
@@ -1037,7 +1065,8 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
 /// one has no room: no gesture moves it. The test agent asks it before it
 /// scrolls a view near an edge into view, so it does not pull a list
 /// already at that end ([`nsh_testing::agent::Native::scroll_room`]).
-#[cfg(feature = "dev")]
+// MagicTutor fork: native-test 模式复用原生滚动余量查询；退场条件：上游解耦 dev 与本地回放后可移除。
+#[cfg(any(feature = "dev", feature = "native-test"))]
 pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
     let state = view.state();
     let s = state.scroll.as_ref()?;
@@ -1049,7 +1078,7 @@ pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
 }
 
 /// [`room`] for scroll state `s` in a viewport of `viewport` points.
-#[cfg(any(feature = "dev", test))]
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 fn room_in(s: &ScrollState, viewport: (f32, f32), horizontal: bool) -> (f32, f32) {
     if !s.behavior.enabled {
         return (0.0, 0.0);
@@ -1140,6 +1169,10 @@ fn bounce_kind(s: &ScrollState, viewport: (f32, f32), horizontal: bool, refreshe
         return Bounce::None;
     }
     if s.behavior.zooms() {
+        // MagicTutor fork: 缩放视图禁止横向橡皮筋回弹，避免垂直阅读误触横向晃动或放大拖到页边露白；退场条件：上游缩放滚动视图支持按轴控制横向弹性后可移除。
+        if horizontal {
+            return Bounce::None;
+        }
         return if s.behavior.bounces {
             Bounce::Primary
         } else {
@@ -1215,6 +1248,10 @@ fn interrupt(surface: &Rc<Surface>, view: &NshView) {
         phase(view),
         Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. }
     );
+    // MagicTutor fork: 用户主动滚动或打断时清除流式粘底标记；退场条件：上游原生支持粘底追随策略后可移除。
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.sticky_end = false;
+    }
     set_phase(view, Phase::Idle);
     if momentum {
         emit(surface, view, EventKind::MomentumEnd);
@@ -1513,13 +1550,26 @@ fn moved_to(surface: &Rc<Surface>, view: &NshView, to: Offset) {
     }
 }
 
+// MagicTutor fork: 静默更新滚动位置而不闪烁滚动条，用于流式追底与无动画定位到底部；退场条件：上游提供静默滚动指示器控制后可移除。
+fn moved_to_quiet(surface: &Rc<Surface>, view: &NshView, to: Offset) {
+    if current(view) != to {
+        shown_at_with(surface, view, to, true, false);
+    }
+}
+
 /// Shows `view` at offset `to` (and its zoom) and updates everything that
 /// follows it.
 fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
-    shown_at_with(surface, view, to, true);
+    shown_at_with(surface, view, to, true, true);
 }
 
-fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) {
+fn shown_at_with(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    to: Offset,
+    wake: bool,
+    flash_indicator: bool,
+) {
     let visible = view
         .state()
         .scroll
@@ -1542,7 +1592,11 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
                 s.live.spin = 0.0;
             }
         }
-        if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
+        if s.indicator
+            && flash_indicator
+            && !matches!(s.live.phase, Phase::ChaseEnd { .. })
+            && visible.and_then(|v| thumb(s, w, h, v)).is_some()
+        {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
             s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
@@ -1995,12 +2049,18 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
     if let Some(pos) = sampled {
         moved_to(surface, view, pos);
     }
-    let (phase, p, (min, max), bounces) = {
+    let (phase, p, (min, max), bounces, zooms) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return Tick::Done;
         };
-        (s.live.phase, pos(s), limits(&state), s.behavior.bounces)
+        (
+            s.live.phase,
+            pos(s),
+            limits(&state),
+            s.behavior.bounces,
+            s.behavior.zooms(),
+        )
     };
     match phase {
         Phase::Animate {
@@ -2023,6 +2083,57 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                 }
             }
         }
+        // MagicTutor fork: 驱动流式追底临界阻尼弹簧，平滑跟进内容增长并在内容短暂收缩时保持视口稳定；退场条件：上游内置 Phase::ChaseEnd 后可移除。
+        Phase::ChaseEnd {
+            last,
+            vel,
+            shrink_since,
+        } => {
+            let horizontal = view.state().scroll.as_ref().is_some_and(|s| s.horizontal);
+            let hi = Offset::new(max.x.max(min.x), max.y.max(min.y));
+            let target_scalar = hi.along(horizontal);
+            let cur_scalar = p.along(horizontal);
+            match nsh_core::scroll::step_chase_end(
+                cur_scalar,
+                target_scalar,
+                min.along(horizontal),
+                vel,
+                last,
+                now,
+                shrink_since,
+            ) {
+                nsh_core::scroll::ChaseEndStep::Hold { shrink_since } => {
+                    set_phase(
+                        view,
+                        Phase::ChaseEnd {
+                            last: now,
+                            vel: 0.0,
+                            shrink_since: Some(shrink_since),
+                        },
+                    );
+                }
+                nsh_core::scroll::ChaseEndStep::Move {
+                    pos: next_scalar,
+                    vel: next_vel,
+                    shrink_since,
+                } => {
+                    moved_to_quiet(surface, view, p.with(horizontal, next_scalar));
+                    set_phase(
+                        view,
+                        Phase::ChaseEnd {
+                            last: now,
+                            vel: next_vel,
+                            shrink_since,
+                        },
+                    );
+                }
+                nsh_core::scroll::ChaseEndStep::Settled { pos: final_scalar } => {
+                    moved_to_quiet(surface, view, p.with(horizontal, final_scalar));
+                    set_phase(view, Phase::Idle);
+                    emit(surface, view, EventKind::ScrollEnd);
+                }
+            }
+        }
         // A glide's from when the frames show where the fingers left it.
         Phase::Coast {
             start,
@@ -2031,7 +2142,9 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             momentum,
         } if now >= start => {
             let t = now - start;
-            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces);
+            // MagicTutor fork: 缩放视图横向惯性到达边缘即停，禁止横向越界回弹露白；退场条件：上游支持按轴控制横向弹性后可移除。
+            let x_bounces = bounces && !zooms;
+            let (at_x, next_x) = coast(x, t, min.x, max.x, x_bounces);
             let (at_y, next_y) = coast(y, t, min.y, max.y, bounces);
             moved_to(surface, view, Offset::new(at_x, at_y));
             if next_x.is_none() && next_y.is_none() {
@@ -2071,16 +2184,79 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         } => {
             let t = (now - start) / duration;
             let k = ease_out(t);
-            zoom_at(
-                surface,
-                view,
-                from + (to - from) * k,
-                from_c.lerp(to_c, k),
-                at,
-            );
+            // MagicTutor fork: 对数空间插值缩放倍率，确保任意倍率区间视觉速率一致；退场条件：上游改为对数缩放插值后可移除。
+            let scale = if from > 0.0 && to > 0.0 {
+                (from.ln() + (to.ln() - from.ln()) * k).exp()
+            } else {
+                from + (to - from) * k
+            };
+            zoom_at(surface, view, scale, from_c.lerp(to_c, k), at);
             if t >= 1.0 {
                 set_phase(view, Phase::Idle);
                 sharpen(view);
+            }
+        }
+        // MagicTutor fork: 120Hz 对数空间临界阻尼缩放步进，按帧严格锁住锚点且杜绝越界回弹穿透 min_zoom；退场条件：上游内置对数阻尼缩放后可移除。
+        Phase::ZoomSpring {
+            target_u,
+            vel_u,
+            omega,
+            anchor_c,
+            at,
+            last,
+            active,
+            settled: was_settled,
+        } => {
+            if was_settled && active {
+                // 手势按住且已贴合目标，保持静默等待下一事件或松手（保留 PR #6547 零空闲唤醒）。
+            } else {
+                let dt = ((now - last) / 1000.0).clamp(0.0, 0.05) as f32;
+                let (cur_u, min_u, max_u, bounces_zoom) = {
+                    let state = view.state();
+                    let Some(s) = &state.scroll else {
+                        return Tick::Done;
+                    };
+                    let min = s.behavior.min_zoom.max(1e-3);
+                    let max = s.behavior.max_zoom.max(min);
+                    (
+                        s.zoom.max(1e-3).ln(),
+                        min.ln(),
+                        max.ln(),
+                        s.behavior.bounces_zoom,
+                    )
+                };
+                let (mut next_u, mut next_v) =
+                    step_zoom_spring(cur_u, vel_u, target_u, omega, dt);
+                if !bounces_zoom {
+                    if next_u < min_u {
+                        next_u = min_u;
+                        next_v = 0.0;
+                    } else if next_u > max_u {
+                        next_u = max_u;
+                        next_v = 0.0;
+                    }
+                }
+                let settled = (next_u - target_u).abs() < 8e-4 && next_v.abs() < 5e-3;
+                let final_u = if settled { target_u } else { next_u };
+                zoom_at(surface, view, final_u.exp(), anchor_c, at);
+                if settled && !active {
+                    set_phase(view, Phase::Idle);
+                    sharpen(view);
+                } else {
+                    set_phase(
+                        view,
+                        Phase::ZoomSpring {
+                            target_u,
+                            vel_u: if settled { 0.0 } else { next_v },
+                            omega,
+                            anchor_c,
+                            at,
+                            last: now,
+                            active,
+                            settled,
+                        },
+                    );
+                }
             }
         }
         Phase::Wheel {
@@ -2122,7 +2298,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         // Nothing moves it: an offset past either end goes back.
         Phase::Idle => {
             if let Some(to) = rest_at(p, (min, max)) {
-                moved_to(surface, view, to);
+                moved_to_quiet(surface, view, to);
             }
         }
         _ => {}
@@ -2199,9 +2375,17 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
 /// (a trackpad gesture, a held thumb) wait for them; otherwise only the
 /// indicator's hold or fade may be left.
 fn what_is_left(phase: &Phase, resampling: bool, indicator: Indicator, spinning: bool) -> Tick {
+    // MagicTutor fork: 保持 PR #6547 空闲零 DisplayLink 唤醒特性，已贴合且按住的 ZoomSpring 视作非运动态；退场条件：上游内置对数阻尼缩放后可移除。
     let moving = !matches!(
         phase,
-        Phase::Idle | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
+        Phase::Idle
+            | Phase::Thumb { .. }
+            | Phase::Wheel { gesture: true, .. }
+            | Phase::ZoomSpring {
+                active: true,
+                settled: true,
+                ..
+            }
     );
     if moving || resampling || spinning {
         Tick::Busy
@@ -3146,20 +3330,56 @@ pub(crate) fn config(
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
 /// the visible content in place) is applied.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
-    let (past, zooms) = {
+    // MagicTutor fork: 流式内容增长或短暂收缩时自动续接 ChaseEnd 追底弹簧；退场条件：上游内置流式粘底追随策略后可移除。
+    let (past, zooms, continue_chase) = {
         let mut state = view.state_mut();
-        let Some(s) = state.scroll.as_mut() else {
+        let Some((horizontal, old_p, was_chasing, was_idle, sticky_end)) =
+            state.scroll.as_ref().map(|s| {
+                (
+                    s.horizontal,
+                    pos(s).along(s.horizontal),
+                    matches!(s.live.phase, Phase::ChaseEnd { .. }),
+                    matches!(s.live.phase, Phase::Idle),
+                    s.live.sticky_end,
+                )
+            })
+        else {
             return;
         };
-        s.content = (size.width.0, size.height.0);
-        let zooms = s.behavior.zooms();
-        (past_end(&state), zooms)
+        let (old_min, old_max) = limits(&state);
+        let old_hi = old_max.along(horizontal).max(old_min.along(horizontal));
+        let was_at_end = sticky_end
+            && old_hi > 0.5
+            && (old_hi - old_p).abs() <= nsh_core::scroll::CHASE_END_STICK_TOLERANCE;
+
+        let zooms = {
+            let s = state.scroll.as_mut().expect("scroll");
+            s.content = (size.width.0, size.height.0);
+            s.behavior.zooms()
+        };
+        let (min, max) = limits(&state);
+        let new_hi = max.along(horizontal).max(min.along(horizontal));
+        let grew = new_hi > old_hi + 0.5;
+        let shrunk_at_end = new_hi < old_hi - 0.5 && was_at_end && was_idle;
+        let continue_chase = (grew && (was_chasing || (was_at_end && was_idle))) || shrunk_at_end;
+        if continue_chase
+            && !was_chasing
+            && let Some(s) = state.scroll.as_mut()
+        {
+            let t = now(surface);
+            s.live.phase = Phase::ChaseEnd {
+                last: t,
+                vel: 0.0,
+                shrink_since: shrunk_at_end.then_some(t),
+            };
+        }
+        (past_end(&state), zooms, continue_chase)
     };
     if zooms {
         // Centered content moves with its size.
         apply_offset(surface, view);
     }
-    if past {
+    if past || continue_chase {
         ensure_ticking(surface, view);
     }
     update_overlays(view);
@@ -3268,7 +3488,7 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
     let idle = moved && phase(view) == Phase::Idle;
     if moved {
         if idle {
-            shown_at_with(surface, view, to, false);
+            shown_at_with(surface, view, to, false, true);
         } else {
             shown_at(surface, view, to);
         }
@@ -3471,6 +3691,31 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         s.live.report = true;
         (clamp(target, lims), animated)
     };
+    // MagicTutor fork: ScrollToEnd { animated: true } 切入 ChaseEnd 流式追底弹簧；无动画 ScrollToEnd 静默跳转不闪滚动条；退场条件：上游内置流式追底弹簧后可移除。
+    if matches!(command, Command::ScrollToEnd { animated: true }) {
+        let already_chasing = view
+            .state()
+            .scroll
+            .as_ref()
+            .is_some_and(|s| matches!(s.live.phase, Phase::ChaseEnd { .. }));
+        if !already_chasing {
+            interrupt(surface, view);
+            if let Some(s) = view.state_mut().scroll.as_mut() {
+                s.live.sticky_end = true;
+            }
+            set_phase(
+                view,
+                Phase::ChaseEnd {
+                    last: now(surface),
+                    vel: 0.0,
+                    shrink_since: None,
+                },
+            );
+        }
+        ensure_ticking(surface, view);
+        report(surface, view);
+        return;
+    }
     interrupt(surface, view);
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
@@ -3480,7 +3725,8 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         // or not, when the offset changed.
         let moved = current(view) != target;
         if moved {
-            shown_at_with(surface, view, target, false);
+            let flash = !matches!(command, Command::ScrollToEnd { .. });
+            shown_at_with(surface, view, target, false, flash);
             emit(surface, view, EventKind::ScrollEnd);
         }
         report(surface, view);
@@ -3587,12 +3833,40 @@ pub(crate) fn pinches(view: &NshView) -> bool {
         .is_some_and(|s| s.behavior.zooms() && s.behavior.pinch)
 }
 
+// MagicTutor fork: 解析式临界阻尼弹簧步进（对数缩放空间，帧率无关且单调无振铃）；退场条件：上游内置对数阻尼缩放后可移除。
+fn step_zoom_spring(cur_u: f32, vel_u: f32, target_u: f32, omega: f32, dt: f32) -> (f32, f32) {
+    if dt <= 0.0 {
+        return (cur_u, vel_u);
+    }
+    let x = cur_u - target_u;
+    let e = (-omega * dt).exp();
+    let c = vel_u + omega * x;
+    let x_next = (x + c * dt) * e;
+    let v_next = (vel_u - omega * c * dt) * e;
+    (target_u + x_next, v_next)
+}
+
+/// Ctrl+滚轮步进缩放阻尼角频率（rad/s）：首帧即刻响应、C1 连续平滑收尾。
+const ZOOM_WHEEL_OMEGA: f32 = 24.0;
+/// 捏合松手后的惯性阻尼刹停角频率（rad/s）。
+const ZOOM_RELEASE_OMEGA: f32 = 16.0;
+/// 松手惯性动量时间常数（秒）：轻柔自然的减速收尾。
+const ZOOM_MOMENTUM_TAU: f32 = 0.085;
+/// 松手惯性最大对数增量（约 ±32% 倍率封顶，避免轻甩冲过头）。
+const ZOOM_MOMENTUM_MAX_DU: f32 = 0.28;
+
 /// A pinch (a trackpad's, or Control + wheel steps) over `view`
 /// ([`pinches`]) began: what moves stops.
 pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
     if let Some(s) = view.state_mut().scroll.as_mut() {
         s.live.pinch_from = s.zoom;
+        // MagicTutor fork: 记录缩放起始滚动偏移与对数速度初值；退场条件：上游原生实现后可移除。
+        s.live.pinch_offset = pos(s);
+        s.live.pinch_last_u = s.zoom.max(1e-3).ln();
+        s.live.pinch_last_time = now(surface);
+        s.live.pinch_vel_u = 0.0;
+        s.live.pinch_is_rubber = false;
     }
 }
 
@@ -3609,7 +3883,8 @@ pub(crate) fn pinch(
     rubber: bool,
 ) {
     let at = Offset::new(at.0, at.1);
-    let to = {
+    let t_now = now(surface);
+    let (to, cur_zoom, cur_vel_u) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -3619,25 +3894,169 @@ pub(crate) fn pinch(
         if !rubber && to != raw {
             s.live.pinch_from = to / scale;
         }
-        to
+        let target_u = to.max(1e-3).ln();
+        let dt_s = ((t_now - s.live.pinch_last_time) / 1000.0) as f32;
+        if dt_s > 0.002 && dt_s < 0.15 {
+            let inst_v = ((target_u - s.live.pinch_last_u) / dt_s).clamp(-4.5, 4.5);
+            s.live.pinch_vel_u = s.live.pinch_vel_u * 0.55 + inst_v * 0.45;
+        } else if dt_s >= 0.15 {
+            s.live.pinch_vel_u = 0.0;
+        }
+        s.live.pinch_last_u = target_u;
+        s.live.pinch_last_time = t_now;
+        s.live.pinch_is_rubber = rubber;
+        let prev_v = match s.live.phase {
+            Phase::ZoomSpring { vel_u, .. } => vel_u,
+            _ => 0.0,
+        };
+        (to, s.zoom, prev_v)
     };
     let c = content_at(view, at);
-    zoom_at(surface, view, to, c, at);
+    // MagicTutor fork: 触控板双指捏合（直接操纵）0 延迟 1:1 紧跟手指，Ctrl+滚轮走对数临界阻尼过渡；退场条件：上游内置对数阻尼缩放后可移除。
+    if rubber || !mapped(view) || surface.environment.get().reduce_motion {
+        zoom_at(surface, view, to, c, at);
+        report(surface, view);
+        return;
+    }
+    let cur_u = cur_zoom.max(1e-3).ln();
+    let target_u = to.max(1e-3).ln();
+    let init_vel = if cur_vel_u.abs() < 1e-3 {
+        // 首帧起动即匹配指数衰减初速，消除二阶弹簧 S 曲线起步迟滞感
+        (target_u - cur_u) * ZOOM_WHEEL_OMEGA
+    } else {
+        cur_vel_u
+    };
+    set_phase(
+        view,
+        Phase::ZoomSpring {
+            target_u,
+            vel_u: init_vel,
+            omega: ZOOM_WHEEL_OMEGA,
+            anchor_c: c,
+            at,
+            last: t_now,
+            active: true,
+            settled: false,
+        },
+    );
+    ensure_ticking(surface, view);
 }
 
-/// The pinch around `at` ended: past the limits it springs back to them.
+// MagicTutor fork: 捏合缩放被系统取消时回滚缩放倍率与偏移并立即上报；退场条件：上游原生支持 pinch_cancel 后可移除。
+pub(crate) fn pinch_cancel(surface: &Rc<Surface>, view: &NshView) {
+    set_phase(view, Phase::Idle);
+    let offset = {
+        let mut state = view.state_mut();
+        let Some(s) = state.scroll.as_mut() else {
+            return;
+        };
+        s.zoom = s.live.pinch_from;
+        s.live.pinch_vel_u = 0.0;
+        s.live.pinch_offset
+    };
+    moved_to(surface, view, offset);
+    sharpen(view);
+    report(surface, view);
+}
+
+/// The pinch around `at` ended: past the limits it springs back to them,
+/// and active trackpad pinches / Control+wheel zooms settle with critically-damped momentum.
 pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, at: (f32, f32)) {
     let at = Offset::new(at.0, at.1);
-    let (from, to) = {
+    let t_now = now(surface);
+    let (from, clamped_now, min_u, max_u, was_rubber, stale_vel, pinch_vel, spring_state) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        (s.zoom, limit_zoom(&s.behavior, s.zoom, false))
+        let min = s.behavior.min_zoom.max(1e-3);
+        let max = s.behavior.max_zoom.max(min);
+        let spring_state = match s.live.phase {
+            Phase::ZoomSpring {
+                target_u,
+                vel_u,
+                anchor_c,
+                ..
+            } => Some((target_u, vel_u, anchor_c)),
+            _ => None,
+        };
+        (
+            s.zoom,
+            limit_zoom(&s.behavior, s.zoom, false),
+            min.ln(),
+            max.ln(),
+            s.live.pinch_is_rubber,
+            t_now - s.live.pinch_last_time > 65.0,
+            s.live.pinch_vel_u,
+            spring_state,
+        )
     };
-    if (to - from).abs() > 1e-4 {
-        let c = content_at(view, at);
-        zoom_eased(surface, view, from, to, c, c, at);
-    } else {
+    let anchor_c = spring_state
+        .map(|(_, _, c)| c)
+        .unwrap_or_else(|| content_at(view, at));
+    if !mapped(view) || surface.environment.get().reduce_motion {
+        set_phase(view, Phase::Idle);
+        if (clamped_now - from).abs() > 1e-4 {
+            zoom_at(surface, view, clamped_now, anchor_c, at);
+        }
         sharpen(view);
+        report(surface, view);
+        return;
+    }
+    let cur_u = from.max(1e-3).ln();
+    let (target_u, omega, mut init_vel) = if was_rubber {
+        let coast_v = if stale_vel { 0.0 } else { pinch_vel };
+        let delta_u =
+            (coast_v * ZOOM_MOMENTUM_TAU).clamp(-ZOOM_MOMENTUM_MAX_DU, ZOOM_MOMENTUM_MAX_DU);
+        let base_u = spring_state
+            .map_or(cur_u, |(tu, _, _)| tu)
+            .clamp(min_u, max_u);
+        let target_u = (base_u + delta_u).clamp(min_u, max_u);
+        let spring_v = spring_state.map_or(0.0, |(_, v, _)| v);
+        let init_vel = if coast_v.abs() > 0.08 && (target_u - cur_u).signum() == coast_v.signum() {
+            coast_v * 0.65
+        } else {
+            spring_v
+        };
+        (target_u, ZOOM_RELEASE_OMEGA, init_vel)
+    } else {
+        // Ctrl+滚轮：不叠加额外甩动惯性，仅平滑完成最后一步临界阻尼滑行。
+        let target_u = spring_state
+            .map_or(clamped_now.max(1e-3).ln(), |(tu, _, _)| tu)
+            .clamp(min_u, max_u);
+        let spring_v = spring_state.map_or(0.0, |(_, v, _)| v);
+        (target_u, ZOOM_WHEEL_OMEGA, spring_v)
+    };
+    // 数学单调无过冲约束：临界阻尼弹簧满足 x*(v + ω*x) >= 0 时永不越过目标（杜绝回落 1.0× 时穿透缩窄）。
+    let x = cur_u - target_u;
+    if x > 0.0 {
+        init_vel = init_vel.max(-omega * x);
+    } else if x < 0.0 {
+        init_vel = init_vel.min(-omega * x);
+    } else {
+        init_vel = 0.0;
+    }
+    if (target_u - cur_u).abs() > 8e-4 || init_vel.abs() > 5e-3 {
+        set_phase(
+            view,
+            Phase::ZoomSpring {
+                target_u,
+                vel_u: init_vel,
+                omega,
+                anchor_c,
+                at,
+                last: t_now,
+                active: false,
+                settled: false,
+            },
+        );
+        ensure_ticking(surface, view);
+    } else {
+        set_phase(view, Phase::Idle);
+        if (target_u - cur_u).abs() > 1e-5 {
+            zoom_at(surface, view, target_u.exp(), anchor_c, at);
+        }
+        sharpen(view);
+        // MagicTutor fork: 捏合结束未触发回弹动画时立即上报最终缩放与偏移，确保引擎与原生状态一致；退场条件：上游 pinch_end 补齐 report 后可移除。
+        report(surface, view);
     }
 }
 
@@ -3774,7 +4193,11 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        if !s.indicator || !s.behavior.enabled || thumb(s, w, h, visible).is_none() {
+        if !s.indicator
+            || !s.behavior.enabled
+            || matches!(s.live.phase, Phase::ChaseEnd { .. })
+            || thumb(s, w, h, visible).is_none()
+        {
             return;
         }
         s.live.shown = now(surface);
@@ -3976,19 +4399,26 @@ pub(crate) fn wheel(
         } else {
             1.0
         };
-        let d = wheel_delta(s, dx * k, dy * k);
+        let raw_d = wheel_delta(s, dx * k, dy * k);
+        // MagicTutor fork: 缩放视图在 1.0x 且内容宽度未溢出时锁定 X 轴，避免垂直阅读出现横向橡皮筋且防止微小横向抖动打断纵向惯性；退场条件：上游缩放视图自动锁定未溢出轴后可移除。
+        let x_movable = !b.zooms() || max.x > min.x + 0.5;
+        let d = Offset::new(if x_movable { raw_d.x } else { 0.0 }, raw_d.y);
         let total = total + d.along(s.horizontal);
         if gesture {
             // Trackpads stretch past the edges as AppKit's do.
             let p = goal(s);
-            let (rx, x) = gesture_move(
-                prev.x,
-                p.x,
-                d.x,
-                min.x,
-                max.x.max(min.x),
-                Rubber::of(&state, s, true),
-            );
+            let (rx, x) = if x_movable {
+                gesture_move(
+                    prev.x,
+                    p.x,
+                    d.x,
+                    min.x,
+                    max.x.max(min.x),
+                    Rubber::of(&state, s, true),
+                )
+            } else {
+                (min.x, min.x)
+            };
             let (ry, y) = gesture_move(
                 prev.y,
                 p.y,
@@ -4043,7 +4473,11 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
     let (speed, v, snaps) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        let speed = wheel_delta(s, speed.x, speed.y);
+        let (min, max) = limits(&state);
+        // MagicTutor fork: 与 wheel() 对齐，缩放视图未横向溢出时清零横向松手速度，防止斜滑惯性触发横向回弹；退场条件：上游锁定未溢出轴惯性后可移除。
+        let x_movable = !s.behavior.zooms() || max.x > min.x + 0.5;
+        let raw_speed = wheel_delta(s, speed.x, speed.y);
+        let speed = Offset::new(if x_movable { raw_speed.x } else { 0.0 }, raw_speed.y);
         (
             speed,
             speed.along(s.horizontal),
@@ -4094,12 +4528,15 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
 pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
     match phase(view) {
         Phase::AwaitMomentum { lift, speed, .. } => {
-            let (from, delay) = {
+            let (from, delay, x_movable) = {
                 let state = view.state();
                 let Some(s) = &state.scroll else { return false };
+                let (min, max) = limits(&state);
+                let x_movable = !s.behavior.zooms() || max.x > min.x + 0.5;
                 (
                     goal(s),
                     s.live.resampled.as_ref().map_or(0.0, Resampled::delay),
+                    x_movable,
                 )
             };
             let glide = |from: f32, speed: f32| {
@@ -4109,12 +4546,13 @@ pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
                     Motion::Glide { from, speed }
                 }
             };
+            let x_speed = if x_movable { speed.x } else { 0.0 };
             set_phase(
                 view,
                 Phase::Coast {
                     // A momentum later than that starts it where it shows.
                     start: (lift + delay).max(now(surface)),
-                    x: glide(from.x, speed.x),
+                    x: glide(from.x, x_speed),
                     y: glide(from.y, speed.y),
                     momentum: true,
                 },
@@ -4143,17 +4581,26 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     else {
         return;
     };
-    let (lims, bounces) = {
+    let (lims, bounces, zooms) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        (limits(&state), s.behavior.bounces)
+        (limits(&state), s.behavior.bounces, s.behavior.zooms())
     };
     let t = (now(surface) - start).max(0.0);
-    let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
+    let stop = |m: Motion, min: f32, max: f32, axis_bounces: bool| match coast(
+        m,
+        t,
+        min,
+        max,
+        axis_bounces,
+    ) {
         (_, Some(spring @ Motion::Spring { .. })) => spring,
         (at, _) => Motion::Still(at),
     };
-    let (x, y) = (stop(x, lims.0.x, lims.1.x), stop(y, lims.0.y, lims.1.y));
+    let (x, y) = (
+        stop(x, lims.0.x, lims.1.x, bounces && !zooms),
+        stop(y, lims.0.y, lims.1.y, bounces),
+    );
     if matches!(x, Motion::Spring { .. }) || matches!(y, Motion::Spring { .. }) {
         set_phase(
             view,

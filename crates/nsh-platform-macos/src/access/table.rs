@@ -72,11 +72,7 @@ fn build_index(table: &NshView) -> (TableIndex, bool) {
     for (r_idx, row) in raw_rows.into_iter().enumerate() {
         row_positions.insert(ns_ptr(&row), r_idx);
         rows.push(Weak::new(row.ns()));
-        let raw_cells = descendants_checked(
-            &row,
-            |r| matches!(r, Role::Cell | Role::ColumnHeader),
-            &mut complete,
-        );
+        let raw_cells = descendants_checked(&row, is_cell, &mut complete);
         if raw_cells.len() > column_count {
             column_count = raw_cells.len();
             column_headers.resize_with(column_count, Vec::new);
@@ -157,6 +153,15 @@ fn is_table(role: Role) -> bool {
     matches!(role, Role::Table | Role::Grid)
 }
 
+// MagicTutor fork: 统一单元格角色判定以覆盖 RowHeader；退场条件：上游无障碍表格支持 Role::RowHeader 后可移除。
+fn is_cell(role: Role) -> bool {
+    matches!(role, Role::Cell | Role::ColumnHeader | Role::RowHeader)
+}
+
+fn is_structural(role: Role) -> bool {
+    is_table(role) || role == Role::Row || is_cell(role)
+}
+
 /// Only advertise table attributes on tables, and cell attributes on cells.
 pub(crate) fn allows(view: &NshView, selector: Sel) -> Option<bool> {
     let role = role(view);
@@ -182,9 +187,12 @@ pub(crate) fn allows(view: &NshView, selector: Sel) -> Option<bool> {
     ]
     .contains(&selector)
     {
-        Some(matches!(role, Role::Cell | Role::ColumnHeader))
+        Some(is_cell(role))
     } else if selector == sel!(accessibilityColumnHeaderUIElements) {
-        Some(is_table(role) || matches!(role, Role::Cell | Role::ColumnHeader))
+        Some(is_table(role) || is_cell(role))
+    } else if selector == sel!(accessibilityRowHeaderUIElements) {
+        // MagicTutor fork: 暴露表头行无障碍属性供 VoiceOver 与 CUA 识别行头；退场条件：上游支持 accessibilityRowHeaderUIElements 后可移除。
+        Some(is_table(role) || role == Role::Row || is_cell(role))
     } else if selector == sel!(accessibilityIndex) {
         Some(role == Role::Row)
     } else {
@@ -225,16 +233,15 @@ fn descendants_checked(
             drop(cs);
             if accepts(role) && child.ns().isAccessibilityElement() {
                 out.push(child);
-            } else if !matches!(
-                role,
-                Role::Table | Role::Grid | Role::Row | Role::Cell | Role::ColumnHeader
-            ) {
+            } else if !is_structural(role) {
                 gather(&child, accepts, complete, out);
             }
         }
     }
     let mut out = Vec::new();
     gather(view, accepts, complete, &mut out);
+    // MagicTutor fork: 按逻辑树顺序 tree_order 排序 AXRows/AXCells，避免吸顶表头提升绘制层级后在无障碍树中排到表体之后；退场条件：上游无障碍表格按逻辑顺序排序后可移除。
+    out.sort_by_key(NshView::tree_order);
     out
 }
 
@@ -249,7 +256,7 @@ pub(crate) fn rows(view: &NshView) -> Option<Vec<NshView>> {
 }
 
 fn cells(row: &NshView) -> Vec<NshView> {
-    descendants(row, |r| matches!(r, Role::Cell | Role::ColumnHeader))
+    descendants(row, is_cell)
 }
 
 /// Views as the same accessibility objects AppKit reaches in the view tree.
@@ -269,10 +276,7 @@ fn ancestor(view: &NshView, accepts: fn(Role) -> bool) -> Option<NshView> {
         if accepts(role) {
             return Some(view);
         }
-        if matches!(
-            role,
-            Role::Table | Role::Grid | Role::Row | Role::Cell | Role::ColumnHeader
-        ) {
+        if is_structural(role) {
             return None;
         }
         at = view.parent_view();
@@ -290,7 +294,7 @@ pub(crate) fn row_index(view: &NshView) -> Option<usize> {
 /// A cell's zero-based row or column range, or an unknown range outside a table.
 pub(crate) fn range(view: &NshView, column: bool) -> NSRange {
     let index = (|| {
-        if !matches!(role(view), Role::Cell | Role::ColumnHeader) {
+        if !is_cell(role(view)) {
             return None;
         }
         let row = ancestor(view, |r| r == Role::Row)?;
@@ -312,7 +316,7 @@ pub(crate) fn cell(view: &NshView, column: isize, row: isize) -> Option<NshView>
 
 /// The table's column headers, or the headers of a cell's column.
 pub(crate) fn headers(view: &NshView) -> Option<Vec<NshView>> {
-    if matches!(role(view), Role::Cell | Role::ColumnHeader) {
+    if is_cell(role(view)) {
         let row = ancestor(view, |r| r == Role::Row)?;
         let table = ancestor(&row, is_table)?;
         let ptr = ns_ptr(view);
@@ -338,6 +342,22 @@ pub(crate) fn headers(view: &NshView) -> Option<Vec<NshView>> {
     with_table_index(view, |idx| {
         idx.all_headers.iter().filter_map(upgrade).collect()
     })
+}
+
+// MagicTutor fork: 返回表格或当前行的 RowHeader 单元格列表；退场条件：上游无障碍表格支持 accessibilityRowHeaderUIElements 后可移除。
+/// The table's row headers, or the headers in the current row.
+pub(crate) fn row_headers(view: &NshView) -> Option<Vec<NshView>> {
+    let row_cells = match role(view) {
+        Role::Row => cells(view),
+        role if is_cell(role) => cells(&ancestor(view, |role| role == Role::Row)?),
+        _ => rows(view)?.iter().flat_map(|row| cells(&row)).collect(),
+    };
+    Some(
+        row_cells
+            .into_iter()
+            .filter(|cell| role(cell) == Role::RowHeader)
+            .collect(),
+    )
 }
 
 /// The first row containing column headers is the table's header.

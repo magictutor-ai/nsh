@@ -271,7 +271,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
 }
 
 /// The bitmaps `canvas`'s drawing names that are still loading, by URI.
-#[cfg(any(feature = "dev", test))]
+// MagicTutor fork: native-test 模式复用画布位图加载探针，无需启用 dev；退场条件：上游合并测试宿主开关后可移除。
+#[cfg(any(feature = "dev", feature = "native-test", test))]
 pub(crate) fn loading(canvas: &CanvasState) -> impl Iterator<Item = String> + '_ {
     canvas
         .images
@@ -415,6 +416,87 @@ pub(crate) fn draw(
 }
 
 impl CanvasState {
+    // MagicTutor fork: 供 MacNative::canvas_paths 检查 2D <Canvas> 提交的路径几何（不引入任何已退役画布原语）；退场条件：上游 Canvas 原生提供路径检查接口后可移除。
+    #[cfg(any(feature = "dev", feature = "native-test"))]
+    pub(crate) fn test_paths(
+        &self,
+        bounds: nsh_core::geometry::Bounds<nsh_core::geometry::Points>,
+    ) -> Option<serde_json::Value> {
+        use nsh_core::canvas::{CanvasOp, Num, PathOp};
+        use serde_json::json;
+
+        let drawing = self.drawing.as_ref()?;
+        let num = |value: Num| value.get(|slot| slot_number(&self.args, slot));
+        let segment = |op: &PathOp| match *op {
+            PathOp::MoveTo(x, y) => json!(["move_to", num(x), num(y)]),
+            PathOp::LineTo(x, y) => json!(["line_to", num(x), num(y)]),
+            PathOp::QuadTo(v) => json!(["quadratic_to", v.map(num)]),
+            PathOp::CubicTo(v) => json!(["cubic_to", v.map(num)]),
+            PathOp::Arc {
+                x,
+                y,
+                radius,
+                start,
+                end,
+                ccw,
+            } => json!([
+                "arc",
+                num(x),
+                num(y),
+                num(radius),
+                num(start),
+                num(end),
+                ccw
+            ]),
+            PathOp::ArcTo(v) => json!(["arc_to", v.map(num)]),
+            PathOp::Rect(r) => json!(["rect", r.map(num)]),
+            PathOp::RoundRect(r, rad) => json!(["round_rect", r.map(num), rad.map(num)]),
+            PathOp::Ellipse {
+                geometry,
+                start,
+                end,
+                ccw,
+            } => json!(["ellipse", geometry.map(num), num(start), num(end), ccw]),
+            PathOp::Close => json!(["close"]),
+        };
+        let mut current = Vec::new();
+        let mut paths = Vec::new();
+        let mut has_transforms = false;
+        for op in &drawing.ops {
+            match op {
+                CanvasOp::BeginPath => current.clear(),
+                CanvasOp::Path(op) => current.push(segment(op)),
+                CanvasOp::Fill(path, _) | CanvasOp::Stroke(path) => {
+                    let paint = if matches!(op, CanvasOp::Fill(..)) {
+                        "fill"
+                    } else {
+                        "stroke"
+                    };
+                    let segments = path
+                        .as_ref()
+                        .map_or_else(|| current.clone(), |p| p.iter().map(segment).collect());
+                    paths.push(json!({ "paint": paint, "segments": segments }));
+                }
+                CanvasOp::Translate(..)
+                | CanvasOp::Scale(..)
+                | CanvasOp::Rotate(..)
+                | CanvasOp::Transform(..)
+                | CanvasOp::SetTransform(..) => has_transforms = true,
+                _ => {}
+            }
+        }
+        Some(json!({
+            "bounds": [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ],
+            "has_transforms": has_transforms,
+            "paths": paths,
+        }))
+    }
+
     /// Takes a new drawing: the images it names that are new, to load.
     fn set_drawing(&mut self, drawing: Arc<Drawing>) -> Vec<Arc<str>> {
         let mut load = Vec::new();

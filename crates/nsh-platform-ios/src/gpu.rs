@@ -139,9 +139,16 @@ impl SurfaceGpu {
             style,
             scale,
         );
+        let layer = state.layer.clone();
         let views = self.views();
         views.set(id, source);
-        views.show_on_surfaces(id, true);
+        if !none {
+            views.show_on_surfaces(id, true);
+            // MagicTutor fork: 对齐 macOS v0.11.0 渲染线程无阻塞直出（#6617），渲染线程调度完成后立即在独立 CATransaction 内更新 CALayer.contents；退场条件：上游 iOS 端原生接入 present_on_render_thread 后可移除。
+            views.present_on_render_thread(id, Some(presenter(layer)));
+        } else {
+            views.present_on_render_thread(id, None);
+        }
         self.start();
     }
 
@@ -332,6 +339,34 @@ impl SurfaceGpu {
         send_events(control, events);
         self.reveal();
     }
+}
+
+// MagicTutor fork: 渲染线程无阻塞直出 CALayer 包装，与 macOS gpu_view.rs 保持对称；退场条件：上游 iOS 端原生接入 present_on_render_thread 后可移除。
+struct RenderLayer(Retained<CALayer>);
+
+// SAFETY: only `contents` is set from the render thread, inside an explicit
+// `CATransaction` of its own (Core Animation's layer properties are thread
+// safe within a transaction); the main thread lays the layer out.
+unsafe impl Send for RenderLayer {}
+
+impl RenderLayer {
+    fn get(&self) -> &CALayer {
+        &self.0
+    }
+}
+
+fn presenter(layer: Retained<CALayer>) -> nsh_engine::gpu::Presenter {
+    let layer = RenderLayer(layer);
+    Box::new(move |surface| {
+        objc2::rc::autoreleasepool(|_| {
+            let contents = surface.map(crate::shader::surface_object);
+            objc2_quartz_core::CATransaction::begin();
+            objc2_quartz_core::CATransaction::setDisableActions(true);
+            // SAFETY: an IOSurface is a valid `contents` object (none clears it).
+            unsafe { layer.get().setContents(contents.as_deref()) };
+            objc2_quartz_core::CATransaction::commit();
+        });
+    })
 }
 
 fn schedule_ready(

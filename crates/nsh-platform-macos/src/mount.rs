@@ -166,6 +166,7 @@ impl Mounter {
         }
         let root = self.root.clone();
         for (_, view) in self.views.drain() {
+            view.clear_tree_order();
             if view != root && view.has_parent() {
                 view.unparent();
             }
@@ -550,7 +551,66 @@ impl Mounter {
         view
     }
 
+    // MagicTutor fork: 慢挂载批次归属诊断日志（统计节点创建/插入祖先 test_id 与 Canvas 标签），辅助性能探针定位卡顿热点；退场条件：上游提供慢挂载批次归属追踪后可移除。
+    /// Summarizes structural work after a slow batch has been measured.
+    pub(crate) fn trace_slow_batch(&self, batch: &nsh_core::MountBatch, version: u32) {
+        let mut creates = 0;
+        let mut inserts = 0;
+        let mut removes = 0;
+        let mut text = 0;
+        let mut canvases = Vec::new();
+        let mut parents = FxHashMap::default();
+        for item in &batch.items {
+            match item {
+                MountItem::Create { .. } => creates += 1,
+                MountItem::Insert { parent, .. } => {
+                    inserts += 1;
+                    *parents.entry(*parent).or_insert(0) += 1;
+                }
+                MountItem::Remove { .. } | MountItem::Delete { .. } => removes += 1,
+                MountItem::Text { .. } => text += 1,
+                MountItem::Canvas { id, .. } => {
+                    let label = self
+                        .views
+                        .get(id)
+                        .and_then(|view| view.state().props().test_id.clone());
+                    canvases.push((*id, label));
+                }
+                _ => {}
+            }
+        }
+        let mut ancestors: FxHashMap<_, usize> = FxHashMap::default();
+        for (parent, count) in parents {
+            let mut current = self.views.get(&parent).cloned();
+            while let Some(view) = current {
+                if let Some(label) = view.state().props().test_id.clone() {
+                    *ancestors.entry(label).or_default() += count;
+                }
+                current = view.parent_view();
+            }
+        }
+        let mut ancestors: Vec<_> = ancestors.into_iter().collect();
+        ancestors.sort_unstable_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+        ancestors.truncate(12);
+        let canvas_count = canvases.len();
+        canvases.truncate(8);
+        log::info!(
+            target: "nsh::perf",
+            "slow_mount_tree version={version} creates={creates} inserts={inserts} removes={removes} text={text} canvases={canvas_count} canvas_labels={canvases:?} insert_ancestors={ancestors:?}"
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        self.apply_with_version(surface, item, None);
+    }
+
+    pub(crate) fn apply_with_version(
+        &mut self,
+        surface: &Rc<Surface>,
+        item: &MountItem,
+        presentation_version: Option<u32>,
+    ) {
         // A plain view is made with no backing layer (#2066). Items that
         // write only to its view, its state, its frame or its leaves' box
         // can come before it has one; any other item about it gets it its
@@ -670,6 +730,7 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    view.clear_tree_order();
                     crate::access::deleted(&view);
                     crate::text_input::deleted(&view);
                     crate::native::deleted(surface, &view);
@@ -842,7 +903,26 @@ impl Mounter {
                     let damage = crate::text::damage(view, text, layout, *content);
                     // A text that draws the same keeps its picture.
                     let raster = raster.filter(|_| damage != Damage::None);
-                    crate::text::set(surface, view, text, layout, *content, raster);
+                    crate::text::set(
+                        surface,
+                        view,
+                        text,
+                        layout,
+                        *content,
+                        raster,
+                        presentation_version,
+                    );
+                    // MagicTutor fork: 文本未触发重绘但携带新批次版本号时直接刷新外部视觉探针；退场条件：上游提供文本绘制探针后可移除。
+                    if damage == Damage::None
+                        && let Some(version) = presentation_version
+                        && let Some(stamp) = text.content_stamp
+                        && view.ns().window() == surface.root.ns().window()
+                        && view.presentation_text_visible()
+                        && surface.record_text_paint(view, version, stamp)
+                        && let Some(drawn) = &view.state().text
+                    {
+                        drawn.presentation_version.set(None);
+                    }
                     if let Some(old) = old {
                         crate::transition::text_changed(surface, view, &old, text);
                     }
@@ -1062,11 +1142,18 @@ impl Mounter {
                 self.report_moved_blurs(surface);
                 self.command(surface, *id, command);
             }
+            // MagicTutor fork: 消费 MountItem::TreeOrder 记录逻辑树顺序，供无障碍表格在吸顶表头重排层级时维持逻辑行序；退场条件：上游 macOS 后端原生消费 MountItem::TreeOrder 后可移除。
+            MountItem::TreeOrder(nodes) => {
+                for (order, id) in nodes.iter().enumerate() {
+                    if let Some(view) = self.views.get(id) {
+                        view.set_tree_order(order);
+                    }
+                }
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
             | MountItem::ComponentPropSlots { .. }
-            | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}
         }
     }
@@ -1165,6 +1252,11 @@ impl Mounter {
             }
             Command::CloseEditMenu => crate::edit_menu::close(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
+            // MagicTutor fork: 将挂载视图子树离屏光栅化为预乘 RGBA8 图块，供统一 GPU 白板复用原生排版；退场条件：上游原生支持 Command::CaptureView 后可移除。
+            Command::CaptureView {
+                id: request_id,
+                scale,
+            } => crate::shader::capture_view_rgba(surface, id, *request_id, *scale),
             // A window of the app's own (`Window.open`) shows dialog root
             // `id`.
             Command::Desktop(desktop) if id != ROOT_ID => {
