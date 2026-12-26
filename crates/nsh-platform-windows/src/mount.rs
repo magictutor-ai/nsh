@@ -877,6 +877,11 @@ impl Mounter {
             }
             Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
+            // MagicTutor fork: 将挂载 Direct2D 视图子树离屏光栅化为预乘 RGBA8 图块，供统一 GPU 白板复用原生排版；退场条件：上游原生支持 Command::CaptureView 后可移除。
+            Command::CaptureView {
+                id: request_id,
+                scale,
+            } => crate::synth::capture_view_rgba(surface, view.cloned(), *request_id, *scale),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, view, command);
             }

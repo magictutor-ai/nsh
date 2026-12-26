@@ -627,6 +627,11 @@ impl Mounter {
                     command: Command::Desktop(ref desktop),
                     ..
                 } if **desktop == nsh_core::desktop::DesktopCommand::Quit => self.exit = true,
+                // MagicTutor fork: SetLiveResize 仅 macOS 生效，TUI 静默忽略；退场条件：上游支持统一交互式 resize 命令后可移除。
+                MountItem::Command {
+                    command: Command::Desktop(ref desktop),
+                    ..
+                } if matches!(**desktop, nsh_core::desktop::DesktopCommand::SetLiveResize(_)) => {}
                 // The app's design tokens, for the platform's own controls
                 // (Linux's menus, iOS's and Android's alerts). The
                 // terminal's own controls (menus, the menu bar, system

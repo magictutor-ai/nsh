@@ -1493,6 +1493,43 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             });
         }
+        // MagicTutor fork: GPUI 剪贴板仅支持纯文本，多格式剪贴板安全返回错误避免调用挂起；退场条件：上游或 GPUI 支持自定义剪贴板格式后可替换。
+        Command::WriteClipboardItem { id, item } => {
+            let (key, id) = (surface.key(), *id);
+            if item.data.is_empty()
+                && let Some(text) = item.text.clone()
+            {
+                crate::rt::on_app(move |cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    if let Some(surface) = Surface::by_key(key) {
+                        surface.event(
+                            ROOT_ID,
+                            EventKind::Clipboard,
+                            nsh_core::clipboard::item_answer(id, Ok(None)),
+                        );
+                    }
+                });
+            } else {
+                surface.event(
+                    ROOT_ID,
+                    EventKind::Clipboard,
+                    nsh_core::clipboard::item_answer(
+                        id,
+                        Err("multi-format clipboard is unsupported on GPUI".into()),
+                    ),
+                );
+            }
+        }
+        Command::ReadClipboardItem { id, .. } => {
+            surface.event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                nsh_core::clipboard::item_answer(
+                    *id,
+                    Err("multi-format clipboard read is unsupported on GPUI".into()),
+                ),
+            );
+        }
         Command::ReadClipboard { id, has_only } => {
             let (key, id, has_only) = (surface.key(), *id, *has_only);
             crate::rt::on_app(move |cx| {

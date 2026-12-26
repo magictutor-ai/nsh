@@ -368,7 +368,12 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::List | Role::Listbox => Control::List,
         Role::Option => Control::ListItem,
         Role::Grid | Role::Table => Control::Grid,
-        Role::Row | Role::Cell | Role::ColumnHeader | Role::RowGroup | Role::Group => {
+        Role::Row
+        | Role::Cell
+        | Role::ColumnHeader
+        | Role::RowHeader
+        | Role::RowGroup
+        | Role::Group => {
             Control::Group
         }
         Role::Region => Control::Region,

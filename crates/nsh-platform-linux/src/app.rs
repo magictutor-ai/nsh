@@ -565,6 +565,8 @@ fn initial_environment() -> Environment {
         os: Os::Linux,
         idiom: Idiom::Desktop,
         canvas_render: true,
+        // MagicTutor fork: Linux 通过 gtk::Snapshot + gsk::Renderer 支持 ElementRef::capture_rgba 离屏视图子树光栅化；退场条件：上游原生支持 Command::CaptureView 后可移除。
+        view_capture: true,
         file_requests: true,
         notifications: true,
         audio: true,

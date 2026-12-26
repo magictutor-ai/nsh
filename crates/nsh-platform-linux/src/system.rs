@@ -1144,6 +1144,35 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 }
             }
         },
+        // MagicTutor fork: 支持多格式剪贴板文本/HTML 写回，自定义二进制格式返回 unsupported；退场条件：上游原生支持多格式剪贴板后可移除。
+        Command::WriteClipboardItem { id, item } => {
+            let result = item.text_and_html().map(|portable| {
+                match &portable.html {
+                    Some(html) => set_clipboard_html(&portable.text, html),
+                    None => {
+                        if let Some(display) = gdk::Display::default() {
+                            display.clipboard().set_text(&portable.text);
+                        }
+                    }
+                }
+                None
+            });
+            surface.event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                nsh_core::clipboard::item_answer(*id, result),
+            );
+        }
+        Command::ReadClipboardItem { id, .. } => {
+            surface.event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                nsh_core::clipboard::item_answer(
+                    *id,
+                    Err("multi-format clipboard read is unsupported on Linux".into()),
+                ),
+            );
+        }
         Command::ReadClipboard { id, has_only } => read_clipboard(surface, *id, *has_only),
         Command::SetClipboardImage(uri) => set_clipboard_image(uri),
         Command::ReadClipboardImage { id, has_only } => {

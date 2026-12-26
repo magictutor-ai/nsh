@@ -882,6 +882,32 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             }
             clipboard_written(surface, written);
         }
+        // MagicTutor fork: 支持多格式剪贴板文本/HTML 写回，自定义二进制格式返回 unsupported；退场条件：上游原生支持多格式剪贴板后可移除。
+        Command::WriteClipboardItem { id, item } => {
+            let result = item.text_and_html().and_then(|portable| {
+                if set_clipboard_item(surface.hwnd(), &portable.text, portable.html.as_deref()) {
+                    Ok(None)
+                } else {
+                    log::debug!("windows: cannot set the clipboard");
+                    Err("cannot set the clipboard".into())
+                }
+            });
+            surface.event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                nsh_core::clipboard::item_answer(*id, result),
+            );
+        }
+        Command::ReadClipboardItem { id, .. } => {
+            surface.event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                nsh_core::clipboard::item_answer(
+                    *id,
+                    Err("multi-format clipboard read is unsupported on Windows".into()),
+                ),
+            );
+        }
         Command::SetClipboardImage(uri) => {
             set_clipboard_image(surface.hwnd(), uri);
         }

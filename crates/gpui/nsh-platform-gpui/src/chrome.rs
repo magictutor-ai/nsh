@@ -445,7 +445,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         // The host app owns the tray and global shortcuts.
         DesktopCommand::SetTray(_)
         | DesktopCommand::RegisterGlobalShortcut { .. }
-        | DesktopCommand::UnregisterGlobalShortcut(_) => {}
+        | DesktopCommand::UnregisterGlobalShortcut(_)
+        // MagicTutor fork: SetLiveResize 仅原生 macOS 生效，GPUI 忽略；退场条件：上游支持统一交互式 resize 命令后可移除。
+        | DesktopCommand::SetLiveResize(_) => {}
         // Commands added later.
         #[allow(unreachable_patterns)]
         _ => {}

@@ -2126,6 +2126,7 @@ impl GpuiTextEngine {
                 descender: Points(descent),
                 cap_height: Points(largest.cap),
                 x_height: Points(largest.x),
+                visual_clusters: None,
             },
             baseline,
             boxes: first_box..out.boxes.len(),

@@ -2364,6 +2364,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             (true, nsh_core::desktop::DesktopCommand::Quit) => {
                 out.item("cmd").num(id).str("quit").end();
             }
+            // MagicTutor fork: SetLiveResize 仅 macOS 生效，Web 静默忽略；退场条件：上游支持统一交互式 resize 命令后可移除。
+            (_, nsh_core::desktop::DesktopCommand::SetLiveResize(_)) => {}
             _ => nsh_core::platform::warn_unsupported("web", desktop),
         },
         other => nsh_core::platform::warn_unsupported("web", other),

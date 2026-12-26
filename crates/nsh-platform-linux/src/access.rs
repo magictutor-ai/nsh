@@ -1039,6 +1039,8 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
         Role::Row => Gtk::Row,
         Role::Cell => Gtk::Cell,
         Role::ColumnHeader => Gtk::ColumnHeader,
+        // MagicTutor fork: 映射行标题单元格角色到 GTK4 RowHeader；退场条件：上游合入 RowHeader 后可移除注释。
+        Role::RowHeader => Gtk::RowHeader,
         Role::RowGroup => Gtk::RowGroup,
         Role::Listbox => Gtk::ListBox,
         Role::Option => Gtk::Option,

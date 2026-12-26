@@ -584,6 +584,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
         }
+        // MagicTutor fork: SetLiveResize 仅 macOS 生效，Windows 忽略；退场条件：上游支持统一交互式 resize 命令后可移除。
+        DesktopCommand::SetLiveResize(_) => {}
     }
 }
 

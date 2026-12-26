@@ -657,6 +657,8 @@ fn initial_environment() -> Environment {
         // `SetClipboardData` says whether it took the write.
         clipboard_write_result: true,
         canvas_render: true,
+        // MagicTutor fork: Windows 通过 Direct2D 离屏子树渲染支持 ElementRef::capture_rgba 离屏视图子树光栅化；退场条件：上游原生支持 Command::CaptureView 后可移除。
+        view_capture: true,
         file_requests: true,
         notifications: true,
         audio: cfg!(feature = "media"),

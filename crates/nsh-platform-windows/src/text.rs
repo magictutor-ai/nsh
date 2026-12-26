@@ -4511,6 +4511,7 @@ impl DWriteTextEngine {
                         descender: Points(descent),
                         cap_height: Points(cap_height),
                         x_height: Points(x_height),
+                        visual_clusters: None,
                     },
                     runs: first..out.runs.len(),
                     stop_range,

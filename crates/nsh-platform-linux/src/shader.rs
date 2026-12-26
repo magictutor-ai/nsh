@@ -1196,6 +1196,77 @@ impl NavPainter {
     }
 }
 
+// MagicTutor fork: 供统一 GPU 单 Pass 白板通过 ElementRef::capture_rgba 将已排版 GTK 视图子树直接离屏光栅化为预乘 sRGB RGBA8 图块；退场条件：上游原生支持 Command::CaptureView 后可移除。
+pub(crate) fn capture_view_rgba(
+    surface: &Rc<Surface>,
+    view: Option<NshView>,
+    request_id: u32,
+    scale: f32,
+) {
+    use nsh_core::{
+        EventKind, EventPayload, ROOT_ID,
+        canvas::render::{CapturedView, RenderFailure},
+    };
+    let surface = Rc::downgrade(surface);
+    gtk::glib::idle_add_local_once(move || {
+        let Some(surface) = surface.upgrade() else {
+            return;
+        };
+        let reply = |result: Result<CapturedView, RenderFailure>| {
+            surface.event(
+                ROOT_ID,
+                EventKind::ViewCapture,
+                EventPayload::ViewCapture {
+                    id: request_id,
+                    result,
+                },
+            );
+        };
+        let Some(view) = view else {
+            reply(Err(RenderFailure::Failed("view is not mounted".into())));
+            return;
+        };
+        let Some(renderer) = view.native().and_then(|n| n.renderer()) else {
+            reply(Err(RenderFailure::Failed(
+                "view has no active GSK renderer".into(),
+            )));
+            return;
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            reply(Err(RenderFailure::Failed(format!(
+                "invalid capture scale ({scale})"
+            ))));
+            return;
+        }
+        let size = view.state().frame.size;
+        let (w_pt, h_pt) = (size.width.0, size.height.0);
+        if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+            reply(Err(RenderFailure::Failed(format!(
+                "view has non-positive frame size ({w_pt}x{h_pt})"
+            ))));
+            return;
+        }
+        let pw = (f64::from(w_pt) * f64::from(scale)).round().max(1.0) as u64;
+        let ph = (f64::from(h_pt) * f64::from(scale)).round().max(1.0) as u64;
+        if pw > 16_384 || ph > 16_384 || pw.saturating_mul(ph) > 64 * 1024 * 1024 {
+            reply(Err(RenderFailure::TooLarge(format!(
+                "view capture {pw}x{ph} exceeds limit"
+            ))));
+            return;
+        }
+        let snapshot = gtk::Snapshot::new();
+        snapshot.scale(scale, scale);
+        view.draw(&snapshot);
+        let pixels = render(&renderer, snapshot, (w_pt * scale, h_pt * scale));
+        reply(Ok(CapturedView {
+            width: pixels.width,
+            height: pixels.height,
+            scale,
+            rgba_premul: std::sync::Arc::from(pixels.rgba),
+        }));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::{Bounds, MountItem, ROOT_ID, ViewKind, shader::Shader};

@@ -2204,6 +2204,7 @@ impl TextEngine for WebTextEngine {
                 descender: Points((line.height - line.above).max(0.0)),
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
+                visual_clusters: None,
             });
             let ends_paragraph = matches!(
                 atoms.get(line.end).map(|a| a.kind),

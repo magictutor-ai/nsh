@@ -507,6 +507,50 @@ fn drawn(
     Ok((rgba, pixels.width, pixels.height))
 }
 
+// MagicTutor fork: 供统一 GPU 单 Pass 白板通过 ElementRef::capture_rgba 将已排版 Direct2D 视图子树离屏光栅化为预乘 sRGB RGBA8 图块；退场条件：上游原生支持 Command::CaptureView 后可移除。
+pub(crate) fn capture_view_rgba(
+    surface: &Rc<Surface>,
+    view: Option<NshView>,
+    request_id: u32,
+    scale: f32,
+) {
+    use nsh_core::{
+        EventKind, EventPayload, ROOT_ID,
+        canvas::render::{CapturedView, RenderFailure},
+    };
+    let result = if !scale.is_finite() || scale <= 0.0 {
+        Err(RenderFailure::Failed(format!(
+            "invalid capture scale ({scale})"
+        )))
+    } else {
+        match view {
+            None => Err(RenderFailure::Failed("view is not mounted".into())),
+            Some(view) => match crate::render::snapshot(surface, scale, Some(&view)) {
+                Ok(mut pixels) => {
+                    for px in pixels.data.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                    }
+                    Ok(CapturedView {
+                        width: pixels.width,
+                        height: pixels.height,
+                        scale,
+                        rgba_premul: std::sync::Arc::from(pixels.data),
+                    })
+                }
+                Err(err) => Err(RenderFailure::Failed(err.to_string())),
+            },
+        }
+    };
+    surface.event(
+        ROOT_ID,
+        EventKind::ViewCapture,
+        EventPayload::ViewCapture {
+            id: request_id,
+            result,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::compose;

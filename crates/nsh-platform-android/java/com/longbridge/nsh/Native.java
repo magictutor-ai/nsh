@@ -516,6 +516,10 @@ final class Native {
      */
     static native void canvasImage(long handle, int request, byte[] bytes, int failure, String error);
 
+    // MagicTutor fork: 供 ElementRef::capture_rgba 回传离屏视图子树预乘 sRGB RGBA8 像素；退场条件：上游原生支持 Command::CaptureView 后可移除。
+    static native void viewCapture(long handle, int request, int width, int height, float scale,
+                                   byte[] bytes, int failure, String error);
+
     /** Applies the animation items of batches up to {@code seq}; returns bound values. */
     static native float[] afterBatch(long handle, long seq);
 

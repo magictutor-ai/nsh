@@ -6,6 +6,8 @@ import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.text.Layout;
 import android.util.SparseArray;
@@ -4212,6 +4214,13 @@ final class Mounter {
                 CanvasRender.render(this, request, width, height, scale, format, code, objects);
                 break;
             }
+            case 76: {
+                // MagicTutor fork: `encode.rs` `Command::CaptureView`: 离屏捕获挂载视图子树为预乘 sRGB RGBA8 图块；退场条件：上游原生支持 Command::CaptureView 后可移除。
+                int request = b.getInt();
+                float scale = b.getFloat();
+                captureView(request, v, scale);
+                break;
+            }
             case 44: {
                 Notifications.command(this, b, objects);
                 break;
@@ -5625,6 +5634,70 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         Native.canvasImage(handle, request, bytes, failure, error);
+    }
+
+    // MagicTutor fork: 离屏光栅化指定视图子树为预乘 sRGB RGBA8 图块并经 Native.viewCapture 回调；退场条件：上游原生支持 Command::CaptureView 后可移除。
+    private void captureView(int request, View target, float scale) {
+        if (target == null) {
+            host.post(() -> viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_FAILED,
+                    "view is not mounted"));
+            return;
+        }
+        Runnable task = () -> {
+            if (handle() == 0) return;
+            if (!Float.isFinite(scale) || scale <= 0f) {
+                viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_FAILED,
+                        "invalid capture scale: " + scale);
+                return;
+            }
+            int vw = target.getWidth(), vh = target.getHeight();
+            if (vw <= 0 || vh <= 0 || !(density > 0f)) {
+                viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_FAILED,
+                        "view has non-positive frame size (" + vw + "x" + vh + ")");
+                return;
+            }
+            double wDp = vw / (double) density;
+            double hDp = vh / (double) density;
+            long pwLong = Math.max(1L, Math.round(wDp * (double) scale));
+            long phLong = Math.max(1L, Math.round(hDp * (double) scale));
+            if (pwLong > 16384L || phLong > 16384L || pwLong * phLong > 64L * 1024L * 1024L) {
+                viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_TOO_LARGE,
+                        "view capture " + pwLong + "x" + phLong + " exceeds limit");
+                return;
+            }
+            int pw = (int) pwLong;
+            int ph = (int) phLong;
+            Bitmap bmp = null;
+            try {
+                bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                float k = scale / density;
+                canvas.scale(k, k);
+                target.draw(canvas);
+                byte[] rgba = new byte[pw * ph * 4];
+                bmp.copyPixelsToBuffer(ByteBuffer.wrap(rgba));
+                viewCapture(request, pw, ph, scale, rgba, 0, null);
+            } catch (OutOfMemoryError e) {
+                viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_TOO_LARGE,
+                        "out of memory allocating " + pw + "x" + ph + " view capture: " + e);
+            } catch (RuntimeException e) {
+                viewCapture(request, 0, 0, scale, null, CanvasRender.RENDER_FAILED,
+                        "view capture failed: " + e);
+            } finally {
+                if (bmp != null) bmp.recycle();
+            }
+        };
+        if (target.isAttachedToWindow()) {
+            target.post(task);
+        } else {
+            host.post(task);
+        }
+    }
+
+    void viewCapture(int request, int width, int height, float scale, byte[] bytes, int failure, String error) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.viewCapture(handle, request, width, height, scale, bytes, failure, error);
     }
 
     void eventMap(int id, int kind, String[] keys, Object[] values) {

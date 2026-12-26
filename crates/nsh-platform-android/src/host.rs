@@ -782,6 +782,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             // `OffscreenCanvas`: `CanvasRender.java` replays drawings into
             // bitmaps with the on-screen canvas's painter.
             canvas_render: true,
+            // MagicTutor fork: Android 通过 View.draw(Canvas(ARGB_8888 Bitmap)) 支持 ElementRef::capture_rgba 离屏视图子树光栅化；退场条件：上游原生支持 Command::CaptureView 后可移除。
+            view_capture: true,
             web_evaluate: true,
             // `WebBox.sendInput`: touches and keys given to the page's view.
             web_input: true,
@@ -2301,6 +2303,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_fileDrop(
         EventPayload::FileDropAt {
             uris: list,
             page_position: point(px(x), px(y)),
+            position: None,
         }
     } else {
         EventPayload::FileDrop(list)
@@ -2361,6 +2364,73 @@ extern "system" fn Java_com_longbridge_nsh_Native_canvasImage(
             nsh_core::ROOT_ID,
             EventKind::CanvasImage,
             EventPayload::CanvasImage {
+                id: request as u32,
+                result,
+            },
+        );
+    }
+}
+
+// MagicTutor fork: 接收 Android Mounter.captureView 回传的预乘 sRGB RGBA8 视图子树图块，派发 EventKind::ViewCapture 到 ROOT_ID；退场条件：上游原生支持 Command::CaptureView 后可移除。
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_viewCapture(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    request: jint,
+    width: jint,
+    height: jint,
+    scale: jfloat,
+    bytes: JByteArray<'_>,
+    failure: jint,
+    error: JString<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let result = if bytes.is_null() {
+        let error = (!error.is_null())
+            .then(|| env.get_string(&error).ok().map(String::from))
+            .flatten();
+        Err(render_failure(
+            failure,
+            error.unwrap_or_else(|| "the view could not be captured".into()),
+        ))
+    } else if width <= 0 || height <= 0 || !scale.is_finite() || scale <= 0.0 {
+        Err(RenderFailure::Failed(format!(
+            "invalid view capture metadata ({width}x{height} @ {scale})"
+        )))
+    } else {
+        match env.convert_byte_array(&bytes) {
+            Ok(rgba) => {
+                let expected = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                if rgba.len() != expected {
+                    Err(RenderFailure::Failed(format!(
+                        "view capture byte length {} does not match {}x{}x4",
+                        rgba.len(),
+                        width,
+                        height
+                    )))
+                } else {
+                    Ok(nsh_core::canvas::render::CapturedView {
+                        width: width as u32,
+                        height: height as u32,
+                        scale,
+                        rgba_premul: Arc::from(rgba),
+                    })
+                }
+            }
+            Err(e) => Err(RenderFailure::Failed(format!(
+                "the captured view could not be read: {e}"
+            ))),
+        }
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            nsh_core::ROOT_ID,
+            EventKind::ViewCapture,
+            EventPayload::ViewCapture {
                 id: request as u32,
                 result,
             },

@@ -214,12 +214,27 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::FileDropAt {
             uris,
             page_position,
+            position,
+        } => {
+            let out = object([
+                ("uris", strings(uris)?),
+                ("mimeTypes", strings(&file_mime_types(uris))?),
+                ("files", Value::array(Vec::new())?),
+                ("links", Value::array(Vec::new())?),
+                ("pagePosition", point(*page_position)?),
+            ])?;
+            if let Some(at) = position {
+                out.set("position", &point(*at)?)?;
+            }
+            out
+        }
+        // MagicTutor fork: 桌面文件拖拽悬停移动事件载荷；退场条件：上游合入 FileDragMove 后可移除注释。
+        EventPayload::FileDragMove {
+            page_position,
+            position,
         } => object([
-            ("uris", strings(uris)?),
-            ("mimeTypes", strings(&file_mime_types(uris))?),
-            ("files", Value::array(Vec::new())?),
-            ("links", Value::array(Vec::new())?),
             ("pagePosition", point(*page_position)?),
+            ("position", point(*position)?),
         ])?,
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -293,6 +308,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::Picked { id, .. }
         | EventPayload::FileRequest { id, .. }
         | EventPayload::CanvasImage { id, .. }
+        | EventPayload::ViewCapture { id, .. }
         | EventPayload::Audio { id, .. } => object([("id", number(*id))])?,
         EventPayload::Native { name, data } => object([
             ("name", Value::string(name)?),

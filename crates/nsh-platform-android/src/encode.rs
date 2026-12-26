@@ -909,7 +909,10 @@ pub(crate) fn encode(
                     | Command::HostPost { .. }
                     // No eyedropper (`Environment::screen_color`): the core
                     // answers no color first.
-                    | Command::PickScreenColor { .. } => e.int(-1),
+                    | Command::PickScreenColor { .. }
+                    // MagicTutor fork: 多格式剪贴板当前由 nsh-core commit.rs 拦截并返回 unsupported，Stage 2 补齐 Android ClipData 自定义 MIME；退场条件：上游或 Stage 2 接入后替换为原生编码。
+                    | Command::ReadClipboardItem { .. }
+                    | Command::WriteClipboardItem { .. } => e.int(-1),
                     // `WebBox.downloadRequest` (`WebDownloads.java`): the
                     // request's id, the operation (0 start, 1 cancel, 2 one
                     // this runtime does not know, answered as unsupported), the
@@ -995,6 +998,12 @@ pub(crate) fn encode(
                             _ => -1,
                         });
                         canvas(&mut e, &drawing);
+                    }
+                    // MagicTutor fork: `Mounter.java` op 76 离屏捕获挂载视图子树为预乘 sRGB RGBA8 图块，供统一 GPU 白板复用原生排版；退场条件：上游原生支持 Command::CaptureView 后可移除。
+                    Command::CaptureView { id, scale } => {
+                        e.int(76);
+                        e.int(id as i32);
+                        e.float(scale);
                     }
                     // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
                     Command::PerfMonitor(on) => {
@@ -1538,6 +1547,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::None => 16,
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
+        // MagicTutor fork: Android 暂不支持自定义图片光标，安全回落默认指针；退场条件：上游或后续接入 PointerIcon.create 后可替换。
+        Cursor::Image(_) => 1,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1943,6 +1954,8 @@ fn role_index(role: AccessibilityRole) -> i32 {
         Textbox => 45,
         TabPanel => 46,
         Status => 47,
+        // MagicTutor fork: 追加在末尾（48）并与 A11y.java CLASS_NAMES / ROLE_DESCRIPTIONS 保持同步；退场条件：上游合入 RowHeader 后按上游序号对齐。
+        RowHeader => 48,
     }
 }
 
@@ -2457,6 +2470,15 @@ mod tests {
         );
     }
 
+    // MagicTutor fork: 校验 RowHeader 紧跟 Status 追加在末尾（48），避免破坏既有角色表索引。
+    #[test]
+    fn row_header_follows_status_role_index() {
+        assert_eq!(
+            role_index(AccessibilityRole::RowHeader),
+            role_index(AccessibilityRole::Status) + 1
+        );
+    }
+
     /// The glass material, its tint and `interactive` close the effects
     /// record, in the order `Effects.read` takes its last four ints: the
     /// material, whether there is a tint, its ARGB, then whether the glass
@@ -2739,6 +2761,25 @@ mod tests {
                 f(4.0),
             ]
         );
+    }
+
+    // MagicTutor fork: 校验 Command::CaptureView 编码为 op 76 + request_id + scale，与 Mounter.java 对齐。
+    #[test]
+    fn capture_view_encodes_as_op_76() {
+        let batch = MountBatch {
+            items: vec![MountItem::Command {
+                id: 42,
+                command: Command::CaptureView { id: 7, scale: 2.5 },
+            }],
+        };
+        let ints: Vec<i32> = encode(batch, 0, &mut Default::default())
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| i32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(ints, vec![COMMAND, 42, 76, 7, 2.5f32.to_bits() as i32]);
     }
 
     #[test]

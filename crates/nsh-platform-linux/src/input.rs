@@ -601,6 +601,8 @@ fn cursor_name(cursor: Cursor) -> Option<&'static str> {
         Cursor::SeResize => "se-resize",
         Cursor::SwResize => "sw-resize",
         Cursor::None => "none",
+        // MagicTutor fork: Linux 暂不支持自定义图片光标，安全回落默认指针；退场条件：上游支持自定义光标后可替换。
+        Cursor::Image(_) => "default",
     })
 }
 

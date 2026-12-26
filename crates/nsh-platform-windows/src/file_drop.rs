@@ -64,6 +64,7 @@ impl Offered {
             EventPayload::FileDropAt {
                 uris: self.uris,
                 page_position,
+                position: None,
             }
         } else {
             EventPayload::FileContents(Box::new(
@@ -722,6 +723,7 @@ mod tests {
             EventPayload::FileDropAt {
                 uris: files.clone(),
                 page_position: at,
+                position: None,
             }
         );
 

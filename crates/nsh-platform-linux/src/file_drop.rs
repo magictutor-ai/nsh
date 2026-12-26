@@ -132,6 +132,7 @@ impl Dropped {
             EventPayload::FileDropAt {
                 uris: self.uris,
                 page_position,
+                position: None,
             }
         } else {
             EventPayload::FileContents(Box::new(
@@ -1032,6 +1033,7 @@ mod tests {
                                 nsh_core::Points(5.0),
                                 nsh_core::Points(6.0),
                             ),
+                            position: None,
                         },
                     ),
                 ]
@@ -1155,6 +1157,7 @@ mod tests {
                                 nsh_core::Points(10.0),
                                 nsh_core::Points(10.0),
                             ),
+                            position: None,
                         },
                     ),
                 ]

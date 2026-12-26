@@ -749,6 +749,8 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
         C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
+        // MagicTutor fork: GPUI 暂不支持自定义图片光标，安全回落默认指针；退场条件：上游支持自定义光标后可替换。
+        C::Image(_) => Cursor::Arrow,
     })
 }
 

@@ -257,6 +257,8 @@ pub(crate) fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Op
         AxRole::Row => Role::Row,
         AxRole::Cell => Role::Cell,
         AxRole::ColumnHeader => Role::ColumnHeader,
+        // MagicTutor fork: 映射行标题单元格角色到 AccessKit RowHeader；退场条件：上游合入 RowHeader 后可移除注释。
+        AxRole::RowHeader => Role::RowHeader,
         AxRole::RowGroup => Role::RowGroup,
         AxRole::Listbox => Role::ListBox,
         AxRole::Option => Role::ListBoxOption,

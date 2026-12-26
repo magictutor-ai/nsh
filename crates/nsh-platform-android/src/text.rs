@@ -563,6 +563,7 @@ impl TextEngine for AndroidTextEngine {
                 descender: px(v[7]),
                 cap_height: px(v[8]),
                 x_height: px(v[9]),
+                visual_clusters: None,
             })
             .collect()
     }

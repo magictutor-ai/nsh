@@ -32,6 +32,8 @@ final class A11y extends View.AccessibilityDelegate {
         "android.widget.ListView", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.widget.EditText", "android.view.View", "android.view.View",
+        // MagicTutor fork: 对应 encode.rs role_index 48 (AccessibilityRole::RowHeader)；退场条件：上游合入 RowHeader 后按上游序号对齐。
+        "android.view.View",
     };
     /** Spoken role descriptions for roles without a widget class. */
     private static final String[] ROLE_DESCRIPTIONS = {
@@ -40,6 +42,8 @@ final class A11y extends View.AccessibilityDelegate {
         null, null, null, "row", "cell", "column header", "row group", null, "option", null, "region",
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
         "tab panel", "status",
+        // MagicTutor fork: 对应 encode.rs role_index 48 (AccessibilityRole::RowHeader)；退场条件：上游合入 RowHeader 后按上游序号对齐。
+        "row header",
     };
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
