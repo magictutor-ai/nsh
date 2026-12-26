@@ -139,7 +139,10 @@ mod drag;
 pub mod layout;
 mod state;
 mod state_convert;
+mod tab_drag;
 mod tab_group;
+// MagicTutor fork: 双域标签宽分配与指针关闭冻结策略；退场条件：上游 DockArea 原生支持双域标签宽策略。
+mod tab_sizing;
 mod value;
 
 // The area's code, for the components of `nsh/base` built on it
@@ -156,6 +159,7 @@ pub use layout::{
 };
 pub use state::{DockAreaState, DockPlacement, DockState, PanelInfo, PanelState};
 pub use state_convert::{PanelBuilder, PanelKeys, PanelSource};
+pub use tab_sizing::DockTabSizing;
 pub use value::{DockAreaLayout, DockNode, DockRegion};
 
 // The smallest a dock may be across its edge: a resizable panel's minimum.

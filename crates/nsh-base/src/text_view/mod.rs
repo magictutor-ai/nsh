@@ -12,6 +12,8 @@ mod markdown;
 #[cfg(feature = "math")]
 mod math;
 mod parts;
+// MagicTutor fork: 流式逐字/块级 60fps 淡入动画状态机与多行 LaTeX 容错补齐；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+mod reveal;
 mod search;
 mod selection;
 mod tex_text;

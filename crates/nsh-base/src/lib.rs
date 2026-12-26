@@ -144,7 +144,11 @@ pub use crate::{
         Avatar, AvatarElement, AvatarEvent, AvatarGroup, AvatarGroupElement, AvatarGroupProps,
         AvatarProps, AvatarStatus, avatar, avatar_group,
     },
-    button::{Button, ButtonElement, ButtonEvent, ButtonProps, button},
+    // MagicTutor fork: 导出 ButtonActivationEvent/ButtonPressEvent；退场条件：上游公开按钮激活与按压起点事件。
+    button::{
+        Button, ButtonActivationEvent, ButtonElement, ButtonEvent, ButtonPressEvent, ButtonProps,
+        button,
+    },
     calendar::{
         Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarMonth,
         CalendarProps, CalendarValue, Date, Matcher, YearRange, calendar,
@@ -188,12 +192,14 @@ pub use crate::{
     dock::{DockArea, DockAreaElement, DockAreaEvent, DockAreaProps, dock_area},
     hover_card::{HoverCard, HoverCardElement, HoverCardEvent, HoverCardProps, hover_card},
     link::{Link, LinkElement, LinkEvent, LinkOpenWith, LinkProps, link},
+    // MagicTutor fork: 导出 SubmenuAim 供自定义菜单复用斜向安全走廊；退场条件：上游 Menu 原生导出安全走廊类型。
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
         MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
         MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
-        MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
-        SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
+        MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuAim, SubmenuElement,
+        SubmenuEvent, SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator,
+        submenu,
     },
     menu_bar::{MenuBar, MenuBarElement, MenuBarProps, menu_bar},
     menu_button::{
@@ -669,11 +675,13 @@ pub mod parts {
         registry.register::<DockArea>().register::<SplitView>();
     }
 
-    /// `ResizablePanelGroup` and `ResizablePanel`.
+    /// `ResizablePanelGroup`, `ResizablePanel` and `ResizeHandle`.
     pub fn resizable(registry: &mut Registry) {
         registry
             .register::<ResizablePanelGroup>()
-            .register::<ResizablePanel>();
+            .register::<ResizablePanel>()
+            // MagicTutor fork: 注册独立 ResizeHandle 组件以支持自由组合分栏手柄；退场条件：上游默认注册 ResizeHandle。
+            .register::<crate::ResizeHandle>();
     }
 
     /// Charts' parts, a module of their own: `nsh/base/plot`.
@@ -1001,6 +1009,7 @@ pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("SplitView", "dock"),
     ("ResizablePanel", "resizable"),
     ("ResizablePanelGroup", "resizable"),
+    ("ResizeHandle", "resizable"),
     #[cfg(feature = "term")]
     ("Terminal", "term"),
 ];

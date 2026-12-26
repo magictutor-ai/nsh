@@ -106,6 +106,9 @@ pub struct SheetProps {
     pub grabber_style: Prop<Style>,
     /// Decoration inside the grabber, separate from its touch and accessibility frame.
     pub grabber_content: Prop<Option<Slot>>,
+    // MagicTutor fork: 暴露抽屉拖拽抓手稳定 test_id，供 CUA 定位与验证；退场条件：上游 SheetProps 原生支持 grabber_test_id。
+    /// Stable identity of the grabber.
+    pub grabber_test_id: Prop<Option<SharedString>>,
     /// What screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What shows at the bottom of the panel, after the content (an input
@@ -499,6 +502,7 @@ struct Detents {
     grabber_style: Prop<Style>,
     grabber_content: Prop<Option<Slot>>,
     grabber_label: Prop<Option<SharedString>>,
+    grabber_test_id: Prop<Option<SharedString>>,
     cx: Scope<SheetEvent>,
     motion: SheetMotion,
     /// Its own detent, while `detent` is not set.
@@ -577,6 +581,7 @@ impl Detents {
             grabber_style: props.grabber_style,
             grabber_content: props.grabber_content,
             grabber_label: props.grabber_accessibility_label,
+            grabber_test_id: props.grabber_test_id,
             cx,
             motion,
             own,
@@ -903,6 +908,7 @@ impl Detents {
     /// The grabber: the app's look, a handle screen readers adjust.
     fn grabber(self) -> impl IntoElement {
         view()
+            .test_id_with(self.grabber_test_id)
             .app_class(self.grabber_class)
             .inline_style(self.grabber_style)
             .accessible(true)

@@ -507,6 +507,9 @@ pub struct DatePickerProps {
     pub previous_accessibility_label: Prop<Option<SharedString>>,
     /// What screen readers say for the calendar's Next.
     pub next_accessibility_label: Prop<Option<SharedString>>,
+    // MagicTutor fork: 透传日历项 test_id 前缀、非交互内容样式与清空按钮 test_id，供 CUA 精确定位与定制日期格子样式；退场条件：上游 DatePickerProps 原生支持这些属性。
+    /// Prefix for the stable identifiers of the calendar items.
+    pub item_test_id_prefix: Prop<Option<SharedString>>,
     /// The calendar's header classes (`Calendar`'s `headerClass`).
     pub header_class: Prop<Option<SharedString>>,
     /// The calendar's header style.
@@ -536,6 +539,8 @@ pub struct DatePickerProps {
     /// The style of each item, its text styles too.
     #[prop(default)]
     pub item_style: Prop<TextPartStyle>,
+    /// Optional style on the non-interactive content of each actionable item.
+    pub item_content_style: Prop<Option<Style>>,
     /// Draws each item of the calendar from what it is, never its state
     /// (`Calendar`'s `renderItem`).
     pub render_item: Prop<Option<Renderer<CalendarEntry>>>,
@@ -573,6 +578,8 @@ pub struct DatePickerProps {
     /// The inline style of the clear button, over its classes.
     #[prop(default)]
     pub clear_button_style: Prop<Style>,
+    /// Stable identifier of the clear button.
+    pub clear_button_test_id: Prop<Option<SharedString>>,
     /// The content of the clear button.
     pub clear_button: Prop<Option<Slot>>,
     /// What screen readers call the clear button.
@@ -843,6 +850,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         year_range: props.year_range,
         previous_accessibility_label: props.previous_accessibility_label,
         next_accessibility_label: props.next_accessibility_label,
+        item_test_id_prefix: props.item_test_id_prefix,
         header_class: props.header_class,
         header_style: props.header_style,
         body_class: props.body_class,
@@ -853,6 +861,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         row_style: props.row_style,
         item_class: props.item_class,
         item_style: props.item_style,
+        item_content_style: props.item_content_style,
         render_item: props.render_item,
     };
     let field_config = FieldConfig {
@@ -921,7 +930,10 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                     // End) move between the presets, Return / Space
                     // chooses one (WAI-ARIA's dialog has every control in
                     // the tab sequence).
-                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical));
+                    let group = Roving::new(Pattern::Toolbar {
+                        axis: Axis::Vertical,
+                        focus_selected: false,
+                    });
                     let buttons = presets
                         .into_iter()
                         .map(|p| {
@@ -1085,6 +1097,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             view()
                 .role(AccessibilityRole::Button)
                 .optional_label(props.clear_button_accessibility_label)
+                .test_id_with(props.clear_button_test_id)
                 .focusable(false)
                 .disabled(props.disabled)
                 .on_press(move || clear())

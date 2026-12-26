@@ -569,6 +569,10 @@ pub struct DataTableProps {
     pub render_cell: Prop<Option<Renderer<DataTableCell>>>,
     /// A title drawn by the app, across its cell.
     pub render_header_cell: Prop<Option<Renderer<DataTableHeaderCell>>>,
+    // MagicTutor fork: 支持自定义排序指示器图标 render_sort_indicator，同时保留原生排序按钮交互与无障碍；退场条件：上游 DataTableProps 原生支持 render_sort_indicator。
+    /// Draws the artwork inside a sortable title's existing sort button.
+    /// The button still handles sorting and accessibility.
+    pub render_sort_indicator: Prop<Option<Renderer<DataTableHeaderCell>>>,
     /// What shows when there are no rows.
     pub empty: Prop<Option<Slot>>,
     /// What shows over the rows while `loading`.

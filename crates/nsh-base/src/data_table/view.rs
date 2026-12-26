@@ -1331,6 +1331,11 @@ fn body_row(
     let props = dt.props;
     let (top_dt, height_dt, width_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (row_selected, list) = row_parts(&dt, row);
+    // MagicTutor fork: 解析每行稳定 row_key 并透传给 cell，以生成 cell:{row}:{key} 稳定 test_id；退场条件：上游 DataTable 原生暴露单元格稳定 test_id。
+    let row_key = computed(move || {
+        let offset = row.get()?.checked_sub(props.data_start.get() as usize)?;
+        props.data.with(|data| data.row_key(offset))
+    });
     // Its `hover:` classes and the `group-hover:` classes of the cells in
     // it, in every region, follow the hit layer's hovered row.
     let row_hovered = {
@@ -1408,6 +1413,7 @@ fn body_row(
                     cell(
                         dt.clone(),
                         row,
+                        row_key,
                         computed(move || Some(def)),
                         which,
                         w,
@@ -1429,7 +1435,7 @@ fn body_row(
                         (display < st.columns.len()).then(|| st.columns.def(display))
                     })
                 };
-                cell(dt.clone(), row, def, which, w, row_hash)
+                cell(dt.clone(), row, row_key, def, which, w, row_hash)
             },
         )),
     }
@@ -1493,13 +1499,14 @@ fn next_cell_key() -> u64 {
 fn cell(
     dt: Dt,
     row: Memo<Option<usize>>,
+    row_key: Memo<Option<SharedString>>,
     def: Memo<Option<usize>>,
     which: Region,
     w: Windows,
     row_hash: Option<Memo<u64>>,
 ) -> impl IntoElement {
     let Some(row_hash) = row_hash else {
-        return cell_content(dt, row, def, which, w, None).into_element();
+        return cell_content(dt, row, row_key, def, which, w, None).into_element();
     };
     let custom = {
         let dt = dt.clone();
@@ -1521,9 +1528,9 @@ fn cell(
     let native_dt = dt.clone();
     when(
         move || custom.get(),
-        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
+        move || cell_content(dt.clone(), row, row_key, def, which, w, Some(row_hash)),
     )
-    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
+    .otherwise(move || cell_content(native_dt.clone(), row, row_key, def, which, w, None))
     .into_element()
 }
 
@@ -1533,6 +1540,7 @@ fn cell(
 fn cell_content(
     dt: Dt,
     row: Memo<Option<usize>>,
+    row_key: Memo<Option<SharedString>>,
     def: Memo<Option<usize>>,
     which: Region,
     w: Windows,
@@ -1594,8 +1602,18 @@ fn cell_content(
         cleanup(move || cells.borrow_mut().remove(key));
         view_ref
     });
+    let identity_dt = dt.clone();
     let el = column_parts(
         view()
+            // MagicTutor fork: 为每个单元格暴露 cell:{row}:{key} 稳定 test_id，供 CUA 自动化精确定位；退场条件：上游 DataTable 原生暴露单元格 test_id。
+            .test_id_with(move || {
+                let row = row_key.get()?;
+                let column = def.get()?;
+                identity_dt.layout_rev.get();
+                let state = identity_dt.st.borrow();
+                let key = &state.defs.get(column)?.key;
+                Some(format!("cell:{row}:{key}").into())
+            })
             .map(move |v| match &view_ref {
                 Some(r) => v.element_ref(r),
                 None => v,
@@ -2111,8 +2129,11 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     let moved = Rc::new(Cell::new(false));
     let (down_moved, up_moved) = (moved.clone(), moved.clone());
     let col_dt = dt.clone();
+    let key = dt.st.borrow().defs[def].key.clone();
     let el = column_parts(
         view()
+            // MagicTutor fork: 为列头暴露 column:{key} 稳定 test_id，供 CUA 自动化精确定位；退场条件：上游 DataTable 原生暴露列头 test_id。
+            .test_id(&format!("column:{key}"))
             .role(AccessibilityRole::ColumnHeader)
             .accessibility_state(move || AccessibilityState {
                 selected: selected.get(),
@@ -2300,6 +2321,41 @@ fn sort_button(
 ) -> impl IntoElement {
     let props = dt.props;
     let id = format!("sort:{}", dt.st.borrow().defs[def].key);
+    // MagicTutor fork: 支持自定义排序指示器 render_sort_indicator，保留原生排序按钮交互与无障碍；退场条件：上游 DataTable 原生支持 render_sort_indicator。
+    let render_dt = dt.clone();
+    let icon = if props.render_sort_indicator.get_untracked().is_some() {
+        let el = dynamic(move || {
+            let render = props.render_sort_indicator.get()?;
+            render_dt.layout_rev.get();
+            let (key, title) = {
+                let state = render_dt.st.borrow();
+                let column = state.defs.get(def)?;
+                (
+                    column.key.clone(),
+                    column.title.clone().unwrap_or_else(|| column.key.clone()),
+                )
+            };
+            Some(
+                view()
+                    .accessible(false)
+                    .pointer_events(PointerEvents::None)
+                    .child(render.render(
+                        format!("sort-indicator:{key}"),
+                        DataTableHeaderCell {
+                            column: def as u32,
+                            key,
+                            title,
+                            sort: sorted.get(),
+                            selected: sorted.get().is_some(),
+                        },
+                    )),
+            )
+        })
+        .into_element();
+        vec![el]
+    } else {
+        sort_icons(props, sorted)
+    };
     part(
         view()
             .relative()
@@ -2312,7 +2368,7 @@ fn sort_button(
             .test_id(&id)
             .focusable(false)
             .on_press(move || dt.sort_next(def))
-            .children(sort_icons(props, sorted)),
+            .children(icon),
         props,
         DataTablePart::SortIndicator,
     )

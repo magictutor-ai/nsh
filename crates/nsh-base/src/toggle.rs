@@ -75,7 +75,8 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
     // The toolbar pattern: an arrow key only moves the focus, so moving to
     // a toggle presses nothing.
     let (view, disabled) = bar_item(view(), Some(pressed), props.disabled);
-    view.disabled(disabled)
+    view
+        .disabled(disabled)
         .role(AccessibilityRole::Button)
         .optional_label(props.accessibility_label)
         .accessibility_state(move || AccessibilityState {
@@ -109,6 +110,9 @@ pub struct ToggleGroupProps {
     /// the arrow keys have nothing to move to.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    // MagicTutor fork: 为 ToggleGroup 暴露 accessibility_label，满足分段开关组无障碍语义；退场条件：上游 ToggleGroupProps 原生支持 accessibility_label。
+    /// What screen readers call the group ("Text alignment", "View switcher").
+    pub accessibility_label: Prop<Option<SharedString>>,
     /// The toggles of the group, and whatever the app lays out between
     /// them (a separator).
     pub children: Prop<Children>,
@@ -156,6 +160,7 @@ pub fn ToggleGroup(props: ToggleGroupProps, _cx: Scope<NoEvent>) -> impl IntoEle
     provide_bar(bar);
     view()
         .role(role)
+        .optional_label(props.accessibility_label)
         .when_some(orientation, |v, axis| {
             v.accessibility_orientation(Some(axis))
         })

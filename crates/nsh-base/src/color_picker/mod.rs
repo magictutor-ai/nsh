@@ -337,6 +337,9 @@ pub struct ColorAreaProps {
     /// The style of the thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    // MagicTutor fork: 暴露色域拇指稳定 test_id；退场条件：上游 ColorAreaProps 原生支持 thumb_test_id。
+    /// Stable identity of the color thumb.
+    pub thumb_test_id: Prop<Option<SharedString>>,
     /// The thumb's background is the color.
     #[prop(default)]
     pub fill_thumb: Prop<bool>,
@@ -471,7 +474,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 .gradient_to(AdaptiveColor::from(black())),
         );
     let thumb = view()
-        .element_ref(&thumb_ref)
+        .test_id_with(props.thumb_test_id)
         .absolute()
         .translate_x(relative(-0.5))
         .translate_y(relative(-0.5))
@@ -488,6 +491,11 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             }
         })
         .pointer_events(PointerEvents::None)
+        .app_class(props.thumb_class)
+        .inline_style(props.thumb_style);
+    // MagicTutor fork: 将 ColorArea 的焦点与无障碍 Adjustable 属性提升到外层交互容器，使键盘/AX 聚焦后直接拖拽保持同一原生响应者；退场条件：上游 ColorArea 将焦点与拖拽统一到同一节点。
+    view()
+        .element_ref(&thumb_ref)
         .disabled(disabled)
         .accessible(true)
         .role(AccessibilityRole::Adjustable)
@@ -508,8 +516,8 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             "decrement" => nudge(Nudge::Y(-1.0)),
             _ => {}
         })
-        // A press makes it a stop of the keyboard focus on the platforms
-        // that move it between pressables; the drag is the area's.
+        // It also owns the pointer drag, so focusing via keyboard or AX
+        // and then dragging keeps the same native responder.
         .on_press(|| {})
         .on_focus(move || {
             if untracked(disabled) {
@@ -519,10 +527,6 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             focused.set(true);
         })
         .on_blur(move || focused.set(false))
-        .app_class(props.thumb_class)
-        .inline_style(props.thumb_style);
-    view()
-        .disabled(disabled)
         .on_layout(move |frame: &Bounds<Points>| {
             size.replace(frame.size);
         })
@@ -610,6 +614,11 @@ pub struct ColorSliderProps {
     /// The style of the thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    // MagicTutor fork: 暴露颜色滑块拇指非交互内层样式与稳定 test_id；退场条件：上游 ColorSliderProps 原生支持 thumb_content_style/thumb_test_id。
+    /// Optional style for the non-interactive color fill inside the thumb.
+    pub thumb_content_style: Prop<Option<Style>>,
+    /// Stable identity of the color thumb.
+    pub thumb_test_id: Prop<Option<SharedString>>,
     /// The thumb's background is the color (with its alpha on an alpha
     /// slider).
     #[prop(default)]
@@ -927,7 +936,18 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
             false,
         ))
         .child(colors);
+    // MagicTutor fork: ColorSlider 指定 thumb_content_style 时将 fill_thumb 渲染在内层视觉节点，分离命中区与视觉圆环；退场条件：上游 ColorSlider 原生支持 thumb_content_style。
+    let visual = props.thumb_content_style.get_untracked().is_some();
+    let fill = move || {
+        let m = ctl.picker.get();
+        AdaptiveColor::from(if ctl.pair().1 == ColorChannel::Alpha {
+            m.hsla()
+        } else {
+            m.opaque()
+        })
+    };
     let thumb = view()
+        .test_id_with(props.thumb_test_id)
         .element_ref(&focus_ref)
         .absolute()
         .translate_x(relative(-0.5))
@@ -944,16 +964,11 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
                     .top(px(rail.origin.y.0 + (1.0 - f) * rail.size.height.0))
                     .left(px(rail.origin.x.0 + rail.size.width.0 / 2.0)),
             };
-            if !props.fill_thumb.get() {
-                return s;
-            }
-            let m = ctl.picker.get();
-            let fill = if ctl.pair().1 == ColorChannel::Alpha {
-                m.hsla()
+            if !visual && props.fill_thumb.get() {
+                s.bg(fill())
             } else {
-                m.opaque()
-            };
-            s.bg(AdaptiveColor::from(fill))
+                s
+            }
         })
         .disabled(move || ctl.disabled())
         .accessible(true)
@@ -996,7 +1011,23 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         .on_responder_release(move |_: &ResponderEvent| ctl.release())
         .on_responder_terminate(move |_: &ResponderEvent| ctl.release())
         .app_class(props.thumb_class)
-        .inline_style(props.thumb_style);
+        .inline_style(props.thumb_style)
+        .when(visual, |thumb| {
+            thumb.child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .style_with(move |s| {
+                        if props.fill_thumb.get() {
+                            s.bg(fill())
+                        } else {
+                            s
+                        }
+                    })
+                    .inline_style(move || props.thumb_content_style.get().unwrap_or_default()),
+            )
+        });
     view()
         .disabled(move || ctl.disabled())
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
@@ -1215,11 +1246,28 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
         (Some(color), Some(picker)) => Color::from(color).0 == Color::from(picker.get().hsla()).0,
         _ => false,
     };
+    // MagicTutor fork: 无 color 的纯预览色块设为非交互 Image 角色且不拦截指针，避免误暴露为空按钮；退场条件：上游 ColorSwatch 区分预览态与按钮态无障碍角色。
+    let can_press = move || props.color.get().is_some();
+    let has_label = move || props.accessibility_label.with(Option::is_some);
     view()
         .overflow_hidden()
         .disabled(disabled)
-        .accessible(true)
-        .role(AccessibilityRole::Button)
+        .accessible(move || can_press() || has_label())
+        .accessibility_elements_hidden(move || !can_press() && !has_label())
+        .role(move || {
+            if can_press() {
+                AccessibilityRole::Button
+            } else {
+                AccessibilityRole::Image
+            }
+        })
+        .pointer_events(move || {
+            if can_press() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
         .optional_label(move || {
             props
                 .accessibility_label
@@ -1233,7 +1281,7 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
         .selected_style(props.selected_style)
         // A preview (no `color`) has nothing to press: no Tab stop, which
         // would hold the focus where no key does anything.
-        .focusable(move || props.color.get().is_some())
+        .focusable(can_press)
         .on_press(move |_: &()| {
             if untracked(disabled) {
                 return;
@@ -1293,6 +1341,9 @@ pub enum ColorEyeDropperEvent {
     /// cancelled.
     #[args(color)]
     Pick(Hsla),
+    // MagicTutor fork: 采样器取消时派发 Cancel 事件，供宿主恢复状态；退场条件：上游 ColorEyeDropperEvent 原生提供 Cancel。
+    /// The sampler closed without accepting a color.
+    Cancel,
 }
 
 /// A button that picks a color anywhere on the screen: a press shows the
@@ -1312,7 +1363,8 @@ pub fn ColorEyeDropper(
         props.disabled.get() || !can_pick_screen_color() || picker.is_some_and(|p| p.disabled())
     };
     view()
-        .disabled(disabled)
+        // MagicTutor fork: 吸管采样期间禁用按钮并 detach 异步任务，确保组件卸载或弹层关闭时系统采样器回调仍可安全收尾并派发 Cancel/Pick；退场条件：上游 ColorEyeDropper 原生支持采样中禁用、Cancel 事件与 detach。
+        .disabled(move || disabled() || picking.get())
         .accessible(true)
         .role(AccessibilityRole::Button)
         .optional_label(props.accessibility_label)
@@ -1324,17 +1376,17 @@ pub fn ColorEyeDropper(
             spawn(async move {
                 let color = pick_screen_color().await;
                 picking.set(false);
-                let Some(color) = color else {
+                let Some(color) = color.filter(|_| !untracked(disabled)) else {
+                    cx.emit(ColorEyeDropperEvent::Cancel);
                     return;
                 };
-                if let Some(picker) = picker
-                    && !untracked(|| picker.disabled())
-                {
+                if let Some(picker) = picker {
                     picker.set(picker.now().follow(color));
                     picker.end();
                 }
                 cx.emit(ColorEyeDropperEvent::Pick(color));
-            });
+            })
+            .detach();
         })
         .child(props.children)
 }

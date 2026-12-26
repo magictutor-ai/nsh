@@ -249,6 +249,11 @@ pub struct SliderProps {
     /// The style of each thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    // MagicTutor fork: 分离滑块原生拇指命中区与内层非交互视觉样式，并为单/末端拇指暴露稳定 test_id；退场条件：上游 SliderProps 原生支持 thumb_content_style 与 thumb_test_id。
+    /// Optional style for a non-interactive visual inside the native thumb.
+    pub thumb_content_style: Prop<Option<Style>>,
+    /// Stable identity of the single or end thumb.
+    pub thumb_test_id: Prop<Option<SharedString>>,
     /// Draws content in each thumb (`gpui-base`'s `SliderThumb` children)
     /// from which thumb it is, never its state: a value bubble above it,
     /// which moves with the thumb in the same frame as the pointer, and
@@ -786,6 +791,9 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         };
         let said = stored(None::<AccessibilityValue>);
         view()
+            .when(matches!(which, Thumb::End), |v| {
+                v.test_id_with(props.thumb_test_id)
+            })
             .element_ref(&thumb_ref)
             .absolute()
             .map(|v| match grid {
@@ -878,6 +886,17 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
                     .project_data("dragging", move || ctl.dragging.get() == Some(which))
                     .app_class(props.thumb_class)
                     .inline_style(props.thumb_style)
+                    .when(props.thumb_content_style.get_untracked().is_some(), |v| {
+                        v.child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .pointer_events(PointerEvents::None)
+                                .inline_style(move || {
+                                    props.thumb_content_style.get().unwrap_or_default()
+                                }),
+                        )
+                    })
                     .child(dynamic(move || {
                         props.render_thumb.get().map(|render| {
                             let (key, start) = match which {

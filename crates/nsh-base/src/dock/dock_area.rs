@@ -88,7 +88,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
     element::{
-        Renderer, Style,
+        LayoutAnimation, LayoutCurve, LayoutTransition, Renderer, Style,
         desktop::{WindowRef, current_window},
         watch_measure,
     },
@@ -140,6 +140,11 @@ pub struct DockTab {
     pub closable: bool,
     /// Its group is zoomed.
     pub zoomed: bool,
+    // MagicTutor fork: 拖拽预览需要源标签的实测尺寸，避免浮动预览与原标签尺寸跳变；退场条件：上游 DockTab 原生透传拖拽预览尺寸。
+    /// Source tab width while rendering a drag preview, otherwise zero.
+    pub drag_width: f32,
+    /// Source tab height while rendering a drag preview, otherwise zero.
+    pub drag_height: f32,
 }
 
 /// Where a drag would land, as `renderDropIndicator` renders it.
@@ -191,6 +196,13 @@ impl Default for DockInfo {
 pub struct DockPanelOptions {
     /// The panel's key.
     pub id: PanelId,
+    // MagicTutor fork: 暴露标签的自定义无障碍名称与稳定 test_id，供 CUA 自动化精确定位与语义断言；退场条件：上游 DockPanelOptions 原生支持 tab_label/tab_test_id。
+    /// The application-facing name announced for the tab.
+    #[prop(skip_none)]
+    pub tab_label: Option<SharedString>,
+    /// The application's stable test id for the tab.
+    #[prop(skip_none)]
+    pub tab_test_id: Option<SharedString>,
     /// It may be closed (default true).
     #[prop(skip_none)]
     pub closable: Option<bool>,
@@ -284,6 +296,10 @@ pub struct DockAreaProps {
     /// the tab, so a row of a title and a close button is a `flex-row` view
     /// of them.
     pub render_tab: Prop<Option<Renderer<DockTab>>>,
+    // MagicTutor fork: 在标签列表末尾、可拖拽标签外部挂载操作区（如新建标签按钮）；退场条件：上游 DockArea 原生支持按 group id 渲染 tab_bar_end。
+    /// Content following the tabs, outside every draggable tab. Receives
+    /// the stable group id (zero for the combined compact bar).
+    pub render_tab_bar_end: Prop<Option<Renderer<u64>>>,
     /// The toolbar at the end of a tab group's tab bar, given its displayed
     /// tab: that panel's actions (as a GPUI dock panel's toolbar buttons).
     pub render_toolbar: Prop<Option<Renderer<DockTab>>>,
@@ -314,6 +330,31 @@ pub struct DockAreaProps {
     /// The style of each tab bar.
     #[prop(default)]
     pub tab_bar_style: Prop<Style>,
+    // MagicTutor fork: 桌面浏览器级标签栏交互（压缩不滚动、双域宽分配、重排缓动、按下即选、栏内约束拖拽与声明式拓扑动画）；退场条件：上游 DockArea 原生支持同类标签栏交互策略。
+    /// Shrink tabs to share the bar when their requested widths exceed it
+    /// (default false). Tabs remain in one fixed row; the bar never scrolls.
+    #[prop(default)]
+    pub tab_bar_shrink: Prop<bool>,
+    /// Explicit two-domain width allocation for regular horizontal tab bars.
+    /// Unset keeps the app's intrinsic and flex sizing.
+    pub tab_sizing: Prop<Option<super::DockTabSizing>>,
+    /// Use a quadratic ease-out reorder animation of this duration in
+    /// milliseconds. Without a value, tabs use the default spring.
+    pub tab_reorder_duration_ms: Prop<Option<f32>>,
+    /// Select tabs on press-down rather than release. Cancelling a drag
+    /// restores the selection from before that press.
+    #[prop(default)]
+    pub tab_select_on_press_down: Prop<bool>,
+    /// While dragging over the source horizontal bar, constrain the preview
+    /// to its baseline and edges and omit the pane drop indicator there.
+    #[prop(default)]
+    pub tab_drag_in_bar: Prop<bool>,
+    // MagicTutor fork: 声明式局部拓扑布局动画时长（毫秒）：覆盖分屏展开/坍缩、标签增删与关闭宽冻结解冻，自动跳过首帧挂载与连续分隔条拖拽；退场条件：上游 DockArea 原生支持 layout_animation_duration_ms。
+    /// Duration in milliseconds for scoped topological layout animations
+    /// (split expand/collapse, tab insert/remove, and post-close tab unfreeze).
+    /// `None` disables layout animations; continuous handle resizing and
+    /// initial mount never animate.
+    pub layout_animation_duration_ms: Prop<Option<f32>>,
     /// The classes of each tab (`selected:` for the displayed one).
     pub tab_class: Prop<Option<SharedString>>,
     /// The style of each tab.
@@ -427,6 +468,14 @@ pub struct DockAreaApi {
 
 #[methods]
 impl DockAreaApi {
+    // MagicTutor fork: 实时查询标签拖拽或落位动画是否进行中，供宿主在交互期间抑制 hover 高亮闪烁；退场条件：上游 DockAreaApi 原生暴露 tab_motion_active。
+    /// Whether a tab is being dragged or its drop/cancel preview is settling.
+    /// Reads the live signals so custom tab styles can suppress hover until
+    /// the entire pointer interaction has finished.
+    pub fn tab_motion_active(&self) -> bool {
+        self.a.drag.with(Option::is_some) || self.a.settling.with(Option::is_some)
+    }
+
     /// The layout shown.
     pub fn layout(&self) -> DockAreaLayout {
         self.a.area.get_untracked().to_layout()
@@ -457,8 +506,57 @@ impl DockAreaApi {
     /// nothing beside it.
     pub fn close_panel(&self, panel: PanelId) {
         if self.a.has_panel("closePanel", &panel) {
+            // MagicTutor fork: 非指针关闭立即解除标签宽冻结；退场条件：上游 DockArea 原生支持双域标签宽冻结策略。
+            if let Some(group) = self
+                .a
+                .area
+                .with_untracked(|area| area.group_of_panel(panel.as_str()))
+            {
+                self.a.clear_group_frozen(group);
+            }
             self.a.close(&panel);
         }
+    }
+
+    // MagicTutor fork: 指针点击关闭标签时按 Chrome/Safari 习惯冻结剩余标签宽度，保持后续关闭按钮位置不变，指针离开关闭区再解冻；非悬停/触控指针跳过冻结避免移动端永久锁死；退场条件：上游 DockArea 原生支持指针关闭冻结。
+    /// Close a tab from a pointer action, keeping following close targets
+    /// in place until the pointer leaves the bar's closing region.
+    pub fn close_panel_from_pointer(&self, panel: PanelId) {
+        if !self.a.has_panel("closePanelFromPointer", &panel)
+            || !untracked(|| self.a.closable(&panel))
+        {
+            return;
+        }
+        let group = self.a.area.with_untracked(|area| {
+            area.group_of_panel(panel.as_str())
+                .and_then(|node| area.group(node))
+        });
+        if let (Some(group), Some(policy)) = (group, self.a.props.tab_sizing.get_untracked())
+            && let Some(sizing) = self.a.group_sizing_of(group.node)
+        {
+            let can_freeze = is_desktop()
+                || crate::terminal::is_terminal()
+                || sizing.pointer_hovered.get();
+            if can_freeze {
+                let panels: Vec<_> = group
+                    .panels
+                    .iter()
+                    .filter(|panel| untracked(|| self.a.visible(panel)))
+                    .collect();
+                if let Some(index) = panels.iter().position(|id| **id == panel) {
+                    let active = group
+                        .active()
+                        .and_then(|active| panels.iter().position(|id| **id == *active))
+                        .unwrap_or(0);
+                    sizing.frozen.set(policy.after_pointer_close(
+                        &sizing.widths.get_untracked(),
+                        index,
+                        active,
+                    ));
+                }
+            }
+        }
+        self.a.close(&panel);
     }
 
     /// Moves panel `panel` to `target` (a panel the area does not hold yet
@@ -626,11 +724,19 @@ pub(crate) fn area_view(a: AreaCx) -> View {
         .when(crate::terminal::is_terminal(), |v| v.flex_grow(1.0))
         .on_layout(move |frame: &Bounds<Points>| a.size.set(frame.size))
         .child(
-            when(
-                move || a.compact.get(),
-                move || super::compact::compact_view(a),
-            )
-            .otherwise(move || regular_view(a)),
+            // MagicTutor fork: 包裹内容根节点以承载局部拓扑 LayoutAnimation，不影响上层拖拽预览与落区指示层；退场条件：上游 DockArea 原生支持局部布局动画。
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .element_ref(&a.content_ref)
+                .child(
+                    when(
+                        move || a.compact.get(),
+                        move || super::compact::compact_view(a),
+                    )
+                    .otherwise(move || regular_view(a)),
+                ),
         )
         .child(super::tab_group::drop_indicator(a))
         .child(super::tab_group::drop_line(a))
@@ -647,7 +753,25 @@ pub(crate) struct TabDrag {
     pub(crate) source: Option<NodeId>,
     /// The pointer, in the root view's coordinates.
     pub(crate) pointer: Point<Points>,
+    // MagicTutor fork: 记录拖拽起点、源标签几何、按下前激活面板以及异步测量中的延迟落位，防止快速拖放因测量未完成而静默取消；退场条件：上游 TabDrag 原生维护这些字段。
+    pub(crate) origin: Point<Points>,
+    pub(crate) source_bounds: Option<Bounds<Points>>,
+    pub(crate) original_active: Option<PanelId>,
+    pub(crate) measuring: bool,
+    pub(crate) pending_drop: Option<Point<Points>>,
     pub(crate) target: Option<DropAt>,
+}
+
+// MagicTutor fork: 标签放下/取消后的落位缓动状态与相邻标签布局补偿；退场条件：上游 DockArea 原生支持拖拽预览落位动画。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettlingTab {
+    pub(crate) panel: PanelId,
+    pub(crate) source_bounds: Bounds<Points>,
+    pub(crate) start: Point<Points>,
+    pub(crate) target: Option<Point<Points>>,
+    pub(crate) generation: u64,
+    pub(crate) committed: bool,
+    pub(crate) layout_offsets: Vec<(PanelId, Point<Points>)>,
 }
 
 /// Where a drag would land.
@@ -656,6 +780,10 @@ pub(crate) struct DropAt {
     pub(crate) group: NodeId,
     pub(crate) side: Option<Placement>,
     pub(crate) index: Option<usize>,
+    // MagicTutor fork: 记录视觉标签栏内的槽位索引，供实时重排位移动画与双域宽补偿计算；退场条件：上游 DropAt 原生区分视觉栏槽位。
+    /// The slot among every tab in the visual bar. It differs from
+    /// `index` in compact mode, where one bar lists several groups.
+    pub(crate) bar_index: Option<usize>,
     /// The group's content frame, in the root view's coordinates.
     pub(crate) content: Bounds<Points>,
     /// Over a tab bar (`index` some): the insertion line at the slot, in
@@ -672,6 +800,14 @@ pub(crate) struct GroupRefs {
     pub(crate) bar: ElementRef,
     pub(crate) content: Option<ElementRef>,
     pub(crate) tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+}
+
+// MagicTutor fork: 标签组双域宽分配、指针关闭冻结与悬停指针状态；退场条件：上游 DockArea 原生内置双域宽分配。
+#[derive(Clone, Copy)]
+pub(crate) struct GroupTabSizing {
+    pub(crate) frozen: Signal<Option<f32>>,
+    pub(crate) widths: Memo<Vec<f32>>,
+    pub(crate) pointer_hovered: Stored<bool>,
 }
 
 /// A group's measured views, in the root view's coordinates.
@@ -724,6 +860,8 @@ pub(crate) struct AreaBounds {
 /// What the area's views and listeners share (`Copy`: handles).
 #[derive(Clone, Copy)]
 pub(crate) struct AreaCx {
+    // MagicTutor fork: 保留组件 Owner 供取消拖拽后的异步测量任务在有效响应式作用域内 spawn；退场条件：上游 AreaCx 原生处理落位异步测量作用域。
+    pub(crate) owner: Owner,
     pub(crate) props: DockAreaProps,
     emit: Stored<AreaEmit>,
     /// The user resizes the splits and the docks by their handles. Off for
@@ -735,8 +873,13 @@ pub(crate) struct AreaCx {
     own: Signal<Area>,
     pub(crate) zoomed: Signal<Option<NodeId>>,
     pub(crate) drag: Signal<Option<TabDrag>>,
+    // MagicTutor fork: 拖拽落位动画状态与拖拽代次计数，防止异步测量竞态污染后续拖拽；退场条件：上游 DockArea 原生支持落位动画与代次防护。
+    pub(crate) settling: Signal<Option<SettlingTab>>,
+    pub(crate) drag_generation: Stored<u64>,
     pub(crate) zones: Stored<Vec<Zone>>,
     pub(crate) refs: Stored<Vec<GroupRefs>>,
+    // MagicTutor fork: 独立登记各常规标签组的双域宽分配状态，保持 GroupRefs 与 compact.rs 与上游完全一致；退场条件：上游 DockArea 原生内置双域宽分配。
+    group_sizing: Stored<Vec<(NodeId, GroupTabSizing)>>,
     pub(crate) compact: Memo<bool>,
     /// Compact: the center group shown.
     pub(crate) current: Signal<Option<NodeId>>,
@@ -770,6 +913,8 @@ pub(crate) struct AreaCx {
     window: Stored<WindowRef>,
     /// Optional per-column min/max bounds (`SplitView`).
     bounds: Option<Memo<AreaBounds>>,
+    // MagicTutor fork: 指向内容区根节点以派发局部作用域 LayoutAnimation，不影响浮动拖拽预览与落区指示层；退场条件：上游 DockArea 原生支持局部布局动画。
+    content_ref: ElementRef,
 }
 
 impl AreaCx {
@@ -833,6 +978,7 @@ impl AreaCx {
         });
         let emit: AreaEmit = Rc::new(emit);
         Self {
+            owner: Owner::current(),
             props,
             emit: stored(emit),
             resizable,
@@ -840,8 +986,11 @@ impl AreaCx {
             own,
             zoomed: signal(None),
             drag: signal(None),
+            settling: signal(None),
+            drag_generation: stored(0),
             zones: stored(Vec::new()),
             refs: stored(Vec::new()),
+            group_sizing: stored(Vec::new()),
             compact,
             current: signal(None),
             presented: signal(None),
@@ -854,6 +1003,7 @@ impl AreaCx {
             root: stored(Size::default()),
             window: stored(current_window()),
             bounds,
+            content_ref: element_ref(),
         }
     }
 
@@ -978,6 +1128,47 @@ impl AreaCx {
             self.emit(DockAreaEvent::PanelRemove(panel));
         }
         true
+    }
+
+    // MagicTutor fork: 登记与查询常规标签组的双域标签宽状态，并在组卸载时清理；退场条件：上游 DockArea 原生支持双域标签宽分配。
+    pub(crate) fn register_sizing(self, group: NodeId, sizing: GroupTabSizing) {
+        self.group_sizing.with(|all| {
+            all.retain(|(id, _)| *id != group);
+            all.push((group, sizing));
+        });
+        cleanup(move || {
+            self.group_sizing.with(|all| {
+                all.retain(|(id, entry)| !(*id == group && entry.frozen == sizing.frozen));
+            });
+        });
+    }
+
+    pub(crate) fn group_sizing_of(self, group: NodeId) -> Option<GroupTabSizing> {
+        self.group_sizing.with(|all| {
+            all.iter()
+                .find(|(id, _)| *id == group)
+                .map(|(_, sizing)| *sizing)
+        })
+    }
+
+    pub(crate) fn clear_group_frozen(self, group: NodeId) {
+        if let Some(sizing) = self.group_sizing_of(group) {
+            sizing.frozen.set(None);
+        }
+    }
+
+    // MagicTutor fork: 读取指定面板的 DockPanelOptions（供标签读取 tab_label 与 tab_test_id）；退场条件：上游 DockPanelOptions 原生暴露标签身份与无障碍名。
+    pub(crate) fn options(self, panel: &PanelId) -> DockPanelOptions {
+        self.props.panels.with(|panels| {
+            panels
+                .iter()
+                .find(|p| p.id == *panel)
+                .cloned()
+                .unwrap_or_else(|| DockPanelOptions {
+                    id: panel.clone(),
+                    ..Default::default()
+                })
+        })
     }
 
     /// Panel `panel`'s flag `flag` (tracked): on unless `panels` lists the
@@ -1129,6 +1320,48 @@ impl AreaCx {
             self.area.with(|_| ());
             self.pending.replace(None);
         });
+        // MagicTutor fork: 统一观察 DockArea 拓扑变化（含外部 layout 变更与内部关窗/拆合），按粒度派发局部作用域 LayoutAnimation，自动跳过首帧挂载与连续分隔条拖拽；退场条件：上游 DockArea 原生支持 layout_animation_duration_ms。
+        let prev_topology = stored(None::<AreaTopologySnapshot>);
+        effect(move || {
+            let now = self.area.with(AreaTopologySnapshot::from_area);
+            let Some(old) = prev_topology.replace(Some(now.clone())) else {
+                return;
+            };
+            if old == now {
+                return;
+            }
+            untracked(|| {
+                let Some(ms) = self
+                    .props
+                    .layout_animation_duration_ms
+                    .get()
+                    .filter(|ms| *ms > 0.0)
+                else {
+                    return;
+                };
+                if self.drag.with(Option::is_some) || self.dock_drag.with(Option::is_some) {
+                    return;
+                }
+                let split_changed = old.center_empty != now.center_empty
+                    || old.docks_open != now.docks_open
+                    || old.groups.len() != now.groups.len()
+                    || old
+                        .groups
+                        .iter()
+                        .zip(&now.groups)
+                        .any(|((a_id, _), (b_id, _))| a_id != b_id);
+                if split_changed {
+                    self.content_ref
+                        .animate_layout_with(split_layout_animation(ms));
+                } else if self.settling.with(Option::is_none) {
+                    for ((gid, old_panels), (_, now_panels)) in old.groups.iter().zip(&now.groups) {
+                        if old_panels != now_panels {
+                            self.animate_group_bar(*gid, tab_layout_animation(ms));
+                        }
+                    }
+                }
+            });
+        });
         // Entering or leaving the compact presentation presents nothing,
         // but a dock opened in the turn it becomes compact (#5386).
         let was_compact = stored(None::<bool>);
@@ -1223,6 +1456,67 @@ impl AreaCx {
                 untracked(|| self.cancel_drag());
             }
         });
+    }
+
+    fn animate_group_bar(self, group_id: NodeId, animation: LayoutAnimation) {
+        self.refs.with(|refs| {
+            if let Some(entry) = refs.iter().find(|r| r.group == Some(group_id)) {
+                entry.bar.animate_layout_with(animation);
+            }
+        });
+    }
+}
+
+// MagicTutor fork: DockArea 声明式拓扑快照与局部布局动画曲线；退场条件：上游 DockArea 原生支持 layout_animation_duration_ms。
+#[derive(Clone, PartialEq)]
+struct AreaTopologySnapshot {
+    groups: Vec<(NodeId, Vec<PanelId>)>,
+    docks_open: [bool; 3],
+    center_empty: bool,
+}
+
+impl AreaTopologySnapshot {
+    fn from_area(area: &Area) -> Self {
+        Self {
+            groups: area
+                .groups()
+                .into_iter()
+                .map(|g| (g.node, g.panels))
+                .collect(),
+            docks_open: DockPlacement::DOCKS.map(|p| area.is_dock_open(p)),
+            center_empty: area.center.panels().next().is_none(),
+        }
+    }
+}
+
+fn split_layout_animation(ms: f32) -> LayoutAnimation {
+    LayoutAnimation {
+        create: Some(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            (ms * 0.8).max(120.0),
+        )),
+        update: Some(LayoutTransition::new(LayoutCurve::EaseOut, ms)),
+        delete: Some(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            (ms * 0.9).max(120.0),
+        )),
+    }
+}
+
+fn tab_layout_animation(ms: f32) -> LayoutAnimation {
+    LayoutAnimation {
+        create: Some(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            (ms * 0.75).max(110.0),
+        )),
+        update: Some(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            (ms * 0.85).max(120.0),
+        )),
+        delete: Some(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            (ms * 0.75).max(110.0),
+        )),
     }
 }
 
@@ -1652,17 +1946,59 @@ fn end_dock_drag(a: AreaCx, placement: DockPlacement, raw: Points) {
 /// [`AreaCx::indicator_shown`] (a region run again would keep its node and
 /// its place), so it stays on top (the indicator's outline would cross the
 /// dragged tab's label in a terminal).
+// MagicTutor fork: 拖拽预览支持源标签几何对齐、落位缓动动画、drag_width/drag_height 透传与稳定 test_id("dock-drag-preview")；退场条件：上游 DockArea 原生支持拖拽预览落位动画与尺寸透传。
 fn drag_preview(a: AreaCx) -> AnyElement {
     let shown = computed(move || {
-        a.drag.with(|drag| drag.is_some()) && a.props.render_drag_preview.with(Option::is_some)
+        a.drag.with(|drag| {
+            drag.as_ref()
+                .is_some_and(|drag| drag.source_bounds.is_some())
+        }) || a.settling.with(Option::is_some)
     });
-    let dragged = computed(move || a.drag.with(|drag| drag.as_ref().map(|d| d.panel.clone())));
+    let shown = computed(move || shown.get() && a.props.render_drag_preview.with(Option::is_some));
+    let dragged = computed(move || {
+        a.drag
+            .with(|drag| drag.as_ref().map(|d| d.panel.clone()))
+            .or_else(|| {
+                a.settling
+                    .with(|settling| settling.as_ref().map(|settling| settling.panel.clone()))
+            })
+    });
     let x = animated_value(0.0);
     let y = animated_value(0.0);
     effect(move || {
-        if let Some(at) = a.drag.with(|drag| drag.as_ref().map(|d| d.pointer)) {
+        if let Some(at) = a
+            .drag
+            .with(|drag| drag.as_ref().map(|drag| a.preview_origin(drag)))
+        {
             x.set(at.x.0);
             y.set(at.y.0);
+            return;
+        }
+        if let Some(settling) = a.settling.get() {
+            let Some(target) = settling.target else {
+                x.set(settling.start.x.0);
+                y.set(settling.start.y.0);
+                return;
+            };
+            let duration = if reduce_motion() {
+                0.0
+            } else {
+                a.props.tab_reorder_duration_ms.get().unwrap_or(0.0)
+            };
+            let easing = Easing::Curve(Curve::Quad, EaseMode::Out);
+            let horizontal = x.timing(target.x.0, duration, easing);
+            let vertical = y.timing(target.y.0, duration, easing);
+            spawn(async move {
+                let _ = horizontal.await;
+                let _ = vertical.await;
+                if a.settling.with_untracked(|current| {
+                    current
+                        .as_ref()
+                        .is_some_and(|current| current.generation == settling.generation)
+                }) {
+                    a.settling.set(None);
+                }
+            });
         }
     });
     // One row while the drag shows its preview, keyed by the indicator's
@@ -1685,7 +2021,22 @@ fn preview(
     x: AnimatedValue,
     y: AnimatedValue,
 ) -> impl IntoElement {
+    let size = computed(move || {
+        a.drag
+            .with(|drag| {
+                drag.as_ref()
+                    .and_then(|drag| drag.source_bounds.map(|bounds| bounds.size))
+            })
+            .or_else(|| {
+                a.settling.with(|settling| {
+                    settling
+                        .as_ref()
+                        .map(|settling| settling.source_bounds.size)
+                })
+            })
+    });
     overlay()
+        .test_id("dock-drag-preview")
         .pointer_events(PointerEvents::None)
         .focusable(false)
         .left(Points::ZERO)
@@ -1694,7 +2045,11 @@ fn preview(
         .bind_translate_y(&y)
         .child(dynamic(move || {
             let panel = dragged.get()?;
-            let tab = untracked(|| super::tab_group::tab_value(a, &panel))?;
+            let mut tab = untracked(|| super::tab_group::tab_value(a, &panel))?;
+            if let Some(size) = size.get() {
+                tab.drag_width = size.width.0;
+                tab.drag_height = size.height.0;
+            }
             a.props
                 .render_drag_preview
                 .get()

@@ -1,6 +1,10 @@
 //! The `TextView` component: a [`Document`] shown with the primitives.
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use nsh_core::{
     ResizeMode,
@@ -314,6 +318,10 @@ pub enum TextViewEvent {
     /// its part): its id, and the link's URL when it was opened on one.
     #[args(event)]
     ContextMenuSelect(TextViewContextMenuSelectEvent),
+    // MagicTutor fork: 流式逐字/块级淡入动画的活跃状态变化（`true` 进行中 / `false` 全部落定），供宿主精确驱动收尾；退场条件：上游 TextView 原生支持流式淡入状态事件。
+    /// Whether the streaming reveal animation is currently active.
+    #[args(animating)]
+    RevealAnimatingChange(bool),
 }
 
 /// The methods of a [`TextView`]'s ref.
@@ -611,6 +619,19 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     let math_loaded = signal(false);
+    // MagicTutor fork: 流式逐字 60fps 淡入动画的共享时钟与跨块接力排队状态；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    let reveal_clock = RevealClock::new();
+    {
+        let anim_sig = reveal_clock.animating;
+        let last_emitted = Cell::new(false);
+        effect(move || {
+            let now_anim = anim_sig.get();
+            if now_anim != last_emitted.replace(now_anim) {
+                cx.emit(TextViewEvent::RevealAnimatingChange(now_anim));
+            }
+        });
+    }
+    let row_reveal_clock = reveal_clock.clone();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
         document,
@@ -671,6 +692,34 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             move |row, _| {
                 let plugins = row_plugins.clone();
                 let found = row_found.clone();
+                // MagicTutor fork: 每个块行持有独立的逐字淡入批次状态并共享文档级 RevealClock，结构化块（代码块/表格/公式/分割线）流式挂载时做轻柔整块淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                let is_streaming_mount = props.options.get_untracked().streaming;
+                let is_structural_block = row.with_untracked(|r| {
+                    matches!(
+                        &*r.block,
+                        Block::CodeBlock(_) | Block::Table(_) | Block::Math { .. } | Block::Rule
+                    )
+                });
+                let row_mount_op = (is_streaming_mount && is_structural_block && !is_terminal())
+                    .then(|| {
+                        let op = animated_value(0.0_f32);
+                        op.timing_with(
+                            1.0_f32,
+                            Timing::new(320.0, Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+                        );
+                        row_reveal_clock
+                            .schedule_until(Instant::now() + std::time::Duration::from_millis(340));
+                        let op_stop = op.clone();
+                        cleanup(move || op_stop.stop());
+                        op
+                    });
+                let reveal_state = Rc::new(RefCell::new(RowRevealState::new(
+                    is_streaming_mount,
+                    row_reveal_clock.clone(),
+                )));
+                let block_reveal_clock = row_reveal_clock.clone();
+                // MagicTutor fork: 流式多行数学块缓存上一帧可排版的 TeX，防止半截命令导致单帧闪回灰底源码框；退场条件：上游 TextView 原生支持流式未闭合公式容错。
+                let last_valid_math: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
                 // The row's root, kept for `revealRange` by its block's place.
                 let root = element_ref();
                 let index = row.with_untracked(|r| r.index);
@@ -743,8 +792,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 view()
                     .__pass_position(true)
                     .element_ref(&root)
+                    .when_some(row_mount_op, |v, op| v.bind_opacity(&op))
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        let mut cx = Cx::read(
+                            &props,
+                            cx,
+                            plugins.clone(),
+                            math_loaded,
+                            found.clone(),
+                            block_reveal_clock.clone(),
+                        );
                         if !is_terminal()
                             && props.options.get().streaming
                             && cx.render_table_actions.is_none()
@@ -761,6 +818,18 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             return cx.streaming_code(row, code, shape);
                         }
                         let row = row.get();
+                        // MagicTutor fork: 推进当前块的流式逐字淡入批次并绑定帧时钟与字符游标；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                        let streaming = props.options.get().streaming;
+                        let (active_batches, tick) = reveal_state.borrow_mut().advance(
+                            block_char_count(&row.block),
+                            streaming,
+                            row.last,
+                        );
+                        cx.reveal_batches = active_batches;
+                        cx.reveal_tick = tick;
+                        cx.reveal_cursor.set(0);
+                        cx.streaming_mode = streaming;
+                        cx.last_valid_math = last_valid_math.clone();
                         cx.task.set(row.tasks_before);
                         if !props.options.get().streaming
                             && let Some(list) = cx.deferred_list(&row, &shown)
@@ -776,7 +845,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+            let cx = Cx::read(
+                &props,
+                cx,
+                plugins.clone(),
+                math_loaded,
+                found.clone(),
+                reveal_clock.clone(),
+            );
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -868,6 +944,11 @@ impl std::fmt::Debug for CodeHighlighter {
     }
 }
 
+use super::reveal::{
+    REVEAL_MAX_SUB_UNITS, RevealBatch, RevealClock, RowRevealState, block_char_count,
+    inlines_char_count, list_item_char_count, repair_streaming_math_candidates,
+};
+
 /// What the blocks of one run are made with: the props read.
 #[derive(Clone)]
 struct Cx {
@@ -913,6 +994,13 @@ struct Cx {
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
+    // MagicTutor fork: 文档级共享淡入时钟、当前块活跃淡入批次、帧时钟与字符游标以及流式数学容错缓存；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    reveal_clock: RevealClock,
+    reveal_batches: Vec<RevealBatch>,
+    reveal_tick: Signal<u64>,
+    reveal_cursor: Rc<Cell<usize>>,
+    streaming_mode: bool,
+    last_valid_math: Rc<RefCell<Option<String>>>,
 }
 
 impl Cx {
@@ -922,7 +1010,9 @@ impl Cx {
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
         found: Found,
+        reveal_clock: RevealClock,
     ) -> Self {
+        let reveal_tick = reveal_clock.tick;
         Self {
             classes: props.classes.get(),
             styles: props.styles.get(),
@@ -952,6 +1042,142 @@ impl Cx {
             context_menu: props.context_menu.get(),
             scope,
             found,
+            reveal_clock,
+            reveal_batches: Vec::new(),
+            reveal_tick,
+            reveal_cursor: Rc::new(Cell::new(0)),
+            streaming_mode: false,
+            last_valid_math: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    // MagicTutor fork: 查询字符位置 `char_idx` 是否处于活跃淡入批次中，供列表圆点、复选框与引用竖线同步淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    fn reveal_alpha_at(&self, char_idx: usize) -> Option<(RevealBatch, Signal<u64>, usize)> {
+        if self.reveal_batches.is_empty() {
+            return None;
+        }
+        self.reveal_batches
+            .iter()
+            .find(|b| char_idx >= b.start_char && char_idx < b.end_char)
+            .copied()
+            .map(|b| (b, self.reveal_tick, char_idx))
+    }
+
+    // MagicTutor fork: 按活跃 Chunk 批次切分文本并驱动 text_color alpha 60fps 线性淡入（单批内部按词/CJK 边界错峰）；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    fn revealed_text(&self, s: &str) -> Text {
+        let len_chars = s.chars().count();
+        let base = self.reveal_cursor.get();
+        let end = base + len_chars;
+        self.reveal_cursor.set(end);
+
+        if self.reveal_batches.is_empty() || len_chars == 0 {
+            return text(s.to_owned());
+        }
+        let first_active = self.reveal_batches[0].start_char;
+        if end <= first_active {
+            return text(s.to_owned());
+        }
+
+        let chars: Vec<char> = s.chars().collect();
+        let mut offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+        offsets.push(s.len());
+
+        let tick = self.reveal_tick;
+        let mut container = text("");
+        let mut local = 0_usize;
+        for batch in &self.reveal_batches {
+            if batch.end_char <= base + local {
+                continue;
+            }
+            if batch.start_char >= end {
+                break;
+            }
+            let rel_start = batch.start_char.saturating_sub(base).min(len_chars);
+            let rel_end = batch.end_char.saturating_sub(base).min(len_chars);
+            if rel_start > local {
+                container = container.child(text(s[offsets[local]..offsets[rel_start]].to_owned()));
+            }
+            if rel_end > rel_start {
+                let b = *batch;
+                let slice_chars = rel_end - rel_start;
+                let sub_units = if b.has_sweep() {
+                    slice_chars.clamp(1, REVEAL_MAX_SUB_UNITS)
+                } else {
+                    1
+                };
+                let step = slice_chars.div_ceil(sub_units);
+                let mut cur = rel_start;
+                while cur < rel_end {
+                    let mut sub_end = (cur + step).min(rel_end);
+                    // 尽量不把英文单词/数字从中间劈成两半淡入（±3 字符内贴齐空白或标点）
+                    if sub_end < rel_end
+                        && chars[sub_end - 1].is_ascii_alphanumeric()
+                        && chars[sub_end].is_ascii_alphanumeric()
+                    {
+                        let fwd_limit = (sub_end + 3).min(rel_end);
+                        let mut snapped = None;
+                        for k in sub_end..fwd_limit {
+                            if !chars[k].is_ascii_alphanumeric() {
+                                snapped = Some(k);
+                                break;
+                            }
+                        }
+                        if snapped.is_none() && sub_end > cur + 1 {
+                            let back_limit = sub_end.saturating_sub(3).max(cur + 1);
+                            for k in (back_limit..sub_end).rev() {
+                                if !chars[k - 1].is_ascii_alphanumeric() {
+                                    snapped = Some(k);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(k) = snapped {
+                            sub_end = k;
+                        }
+                    }
+                    let char_pos = base + cur;
+                    container = container.child(
+                        text(s[offsets[cur]..offsets[sub_end]].to_owned()).text_color(move || {
+                            let _ = tick.get();
+                            let a = b.alpha_at_char(char_pos, Instant::now());
+                            theme().foreground.opacity(a)
+                        }),
+                    );
+                    cur = sub_end;
+                }
+                local = rel_end;
+            }
+        }
+        if local < len_chars {
+            container = container.child(text(s[offsets[local]..].to_owned()));
+        }
+        container
+    }
+
+    // MagicTutor fork: 行内代码 / 键盘胶囊整体随文字批次同步淡入，杜绝文字 0% 时先露空灰底块；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+    fn revealed_code_span(&self, s: &str, part: Part) -> AnyElement {
+        let len_chars = s.chars().count();
+        let base = self.reveal_cursor.get();
+        let end = base + len_chars;
+        let active_batch = if !self.reveal_batches.is_empty() && len_chars > 0 {
+            self.reveal_batches
+                .iter()
+                .find(|b| b.end_char > base && b.start_char < end)
+                .copied()
+        } else {
+            None
+        };
+        let span = self.part(code_span(self.revealed_text(s)), part);
+        if let Some(b) = active_batch {
+            let tick = self.reveal_tick;
+            span.bg(move || {
+                let _ = tick.get();
+                let a = b.alpha_at_char(base, Instant::now());
+                theme().foreground.opacity(0.055 * a)
+            })
+            .into_element()
+        } else {
+            span.into_element()
         }
     }
 
@@ -961,6 +1187,34 @@ impl Cx {
             return None;
         }
         super::formula::formula(tex, display, size)
+    }
+
+    // MagicTutor fork: 流式块级公式三层容错排版：直接尝试原始 TeX -> 自动补齐未闭合环境与花括号 -> 回放上一帧有效公式缓存；退场条件：上游 TextView 原生支持流式未闭合公式容错。
+    fn streaming_display_formula(&self, tex: &str, size: f32) -> Option<AnyElement> {
+        if !super::formula::ready(self.math_loaded) {
+            return None;
+        }
+        if let Some(el) = super::formula::formula(tex, true, size) {
+            if self.streaming_mode {
+                *self.last_valid_math.borrow_mut() = Some(tex.to_owned());
+            }
+            return Some(el);
+        }
+        if !self.streaming_mode {
+            return None;
+        }
+        for candidate in repair_streaming_math_candidates(tex) {
+            if let Some(el) = super::formula::formula(&candidate, true, size) {
+                *self.last_valid_math.borrow_mut() = Some(candidate);
+                return Some(el);
+            }
+        }
+        if let Some(cached) = self.last_valid_math.borrow().as_deref()
+            && let Some(el) = super::formula::formula(cached, true, size)
+        {
+            return Some(el);
+        }
+        None
     }
 
     /// What a press on a link to `url` does: reported, and opened outside
@@ -1226,16 +1480,22 @@ impl Cx {
                         key,
                         tail,
                     )),
-                    false => self.blocks(
-                        column
+                    false => {
+                        // MagicTutor fork: 引用竖线随首个字符批次同步淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                        let quote_reveal = self.reveal_alpha_at(self.reveal_cursor.get());
+                        let styled_col = column
                             .text_color(move || theme().foreground.opacity(0.8))
                             .border_s(px(2.0))
-                            .border_color(strong_border)
-                            .ps(px(BODY_SIZE * 0.9)),
-                        children,
-                        key,
-                        tail,
-                    ),
+                            .border_color(move || match quote_reveal {
+                                Some((b, tick, pos)) => {
+                                    let _ = tick.get();
+                                    strong_border().opacity(b.alpha_at_char(pos, Instant::now()))
+                                }
+                                None => strong_border(),
+                            })
+                            .ps(px(BODY_SIZE * 0.9));
+                        self.blocks(styled_col, children, key, tail)
+                    }
                 };
                 self.part(quote, Part::Blockquote).into_element()
             }
@@ -1278,8 +1538,10 @@ impl Cx {
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
                 // (#2121).
-                None if let Some(formula) = self.formula(tex, true, BODY_SIZE * 1.1) => self
-                    .part(
+                None if let Some(formula) =
+                    self.streaming_display_formula(tex, BODY_SIZE * 1.1) =>
+                {
+                    self.part(
                         scroll().horizontal().scrollbar(false).child(
                             view()
                                 .flex_row()
@@ -1296,6 +1558,23 @@ impl Cx {
                                     ),
                                 ),
                         ),
+                        Part::MathBlock,
+                    )
+                    .into_element()
+                }
+                // MagicTutor fork: 流式首行尚未成型时使用语言无关的轻居中占位符 `…`，避免弹出灰底源码框或硬编码中文破坏英文 i18n；流式结束后仍非法再回退源码盒；退场条件：上游 TextView 原生支持流式公式占位。
+                None if self.streaming_mode => self
+                    .part(
+                        view()
+                            .w_full()
+                            .py(px(14.0))
+                            .flex_row()
+                            .justify_center()
+                            .child(
+                                text("…")
+                                    .text_size(px(SMALL_SIZE))
+                                    .text_color(move || theme().muted_foreground.opacity(0.65)),
+                            ),
                         Part::MathBlock,
                     )
                     .into_element(),
@@ -1462,6 +1741,8 @@ impl Cx {
         ) -> E {
             marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
         }
+        // MagicTutor fork: 列表项圆点、序号与复选框随本项首个字符批次同步淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+        let item_reveal = self.reveal_alpha_at(self.reveal_cursor.get());
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1539,7 +1820,16 @@ impl Cx {
                 } else {
                     marker.border_color(move || theme().muted_foreground)
                 };
-                self.parts(pressable(marker, press), &parts).into_element()
+                let marker = self.parts(pressable(marker, press), &parts);
+                match item_reveal {
+                    Some((b, tick, pos)) => marker
+                        .opacity(move || {
+                            let _ = tick.get();
+                            b.alpha_at_char(pos, Instant::now())
+                        })
+                        .into_element(),
+                    None => marker.into_element(),
+                }
             }
             None => {
                 let marker = if ordered {
@@ -1564,7 +1854,15 @@ impl Cx {
                     .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
-                    .text_color(move || theme().muted_foreground);
+                    .text_color(move || match item_reveal {
+                        Some((b, tick, pos)) => {
+                            let _ = tick.get();
+                            theme()
+                                .muted_foreground
+                                .opacity(b.alpha_at_char(pos, Instant::now()))
+                        }
+                        None => theme().muted_foreground,
+                    });
                 self.part(marker, Part::ListMarker).into_element()
             }
         };
@@ -2343,6 +2641,11 @@ impl Cx {
                             let text_key = format!("{key}.{r}.{c}");
                             let alignment = align.get(c).copied().unwrap_or_default();
                             let cell = cx.grid_cell(r, line, c, 1);
+                            // MagicTutor fork: 让 v0.11.0 新增的 streaming_grid 快速路径接入共享 RevealClock 批次，不绕过逐字淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                            let cell_reveal = Rc::new(RefCell::new(RowRevealState::new(
+                                true,
+                                cx.reveal_clock.clone(),
+                            )));
                             cells.push(
                                 cell.child(dynamic(move || {
                                     item.with(|record| {
@@ -2350,15 +2653,19 @@ impl Cx {
                                         if end {
                                             cx.caret_placed.set(false);
                                         }
-                                        cx.grid_content(
-                                            record
-                                                .cells
-                                                .get(c)
-                                                .map_or(&[], |cell| cell.content.as_slice()),
-                                            &text_key,
-                                            end,
-                                            alignment,
-                                        )
+                                        let content = record
+                                            .cells
+                                            .get(c)
+                                            .map_or(&[][..], |cell| cell.content.as_slice());
+                                        let (active_batches, tick) = cell_reveal
+                                            .borrow_mut()
+                                            .advance(inlines_char_count(content), true, record.tail);
+                                        let mut cell_cx = cx.clone();
+                                        cell_cx.reveal_batches = active_batches;
+                                        cell_cx.reveal_tick = tick;
+                                        cell_cx.reveal_cursor = Rc::new(Cell::new(0));
+                                        cell_cx.streaming_mode = true;
+                                        cell_cx.grid_content(content, &text_key, end, alignment)
                                     })
                                 }))
                                 .into_element(),
@@ -2453,13 +2760,28 @@ impl Cx {
             move |item, _| {
                 let cx = cx.clone();
                 let key = key.clone();
+                // MagicTutor fork: 让 v0.11.0 新增的 streaming_list 快速路径按列表项接入共享 RevealClock 批次，不绕过逐字淡入；退场条件：上游 TextView 原生支持流式逐字淡入动效。
+                let item_reveal = Rc::new(RefCell::new(RowRevealState::new(
+                    true,
+                    cx.reveal_clock.clone(),
+                )));
                 dynamic(move || {
                     item.with(|r| {
+                        let mut item_cx = cx.clone();
+                        let (active_batches, tick) = item_reveal.borrow_mut().advance(
+                            list_item_char_count(&r.item),
+                            true,
+                            r.tail,
+                        );
+                        item_cx.reveal_batches = active_batches;
+                        item_cx.reveal_tick = tick;
+                        item_cx.reveal_cursor = Rc::new(Cell::new(0));
+                        item_cx.streaming_mode = true;
                         if r.tail {
-                            cx.caret_placed.set(false);
+                            item_cx.caret_placed.set(false);
                         }
-                        cx.list_depth.set(depth.saturating_add(1));
-                        let el = cx.list_item(
+                        item_cx.list_depth.set(depth.saturating_add(1));
+                        let el = item_cx.list_item(
                             (ordered, start, loose),
                             &r.item,
                             r.index,
@@ -2467,18 +2789,18 @@ impl Cx {
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
-                        cx.list_depth.set(depth);
+                        item_cx.list_depth.set(depth);
                         // An empty tail item runs no block whose fallback
                         // takes the caret: as in `Cx::block` it goes on a
                         // line of its own after the list. Decided here, in
                         // the item's own render pass, so no state read
                         // across passes can race it.
-                        if r.tail && cx.caret.is_some() && !cx.caret_placed.get() {
+                        if r.tail && item_cx.caret.is_some() && !item_cx.caret_placed.get() {
                             return view()
                                 .flex_col()
                                 .__pass_position(true)
                                 .child(el)
-                                .child(cx.caret_after(cx.chrome(text("")), true))
+                                .child(item_cx.caret_after(item_cx.chrome(text("")), true))
                                 .into_element();
                         }
                         el.into_element()
@@ -2692,7 +3014,7 @@ impl Cx {
 
     fn inline(&self, inline: &Inline, key: &str) -> AnyElement {
         match inline {
-            Inline::Text { text: t } => text(t.clone()).into_element(),
+            Inline::Text { text: t } => self.revealed_text(t).into_element(),
             Inline::Strong { content } => self
                 .part(
                     self.span(content, key).font_weight(FontWeight::SEMIBOLD),
@@ -2771,12 +3093,8 @@ impl Cx {
             Inline::Small { content } => self
                 .part(self.span(content, key).text_size(px(13.0)), Part::Small)
                 .into_element(),
-            Inline::Code { code } => self
-                .part(code_span(text(code.clone())), Part::Code)
-                .into_element(),
-            Inline::Keyboard { text: keys } => self
-                .part(code_span(text(keys.clone())), Part::Keyboard)
-                .into_element(),
+            Inline::Code { code } => self.revealed_code_span(code, Part::Code),
+            Inline::Keyboard { text: keys } => self.revealed_code_span(keys, Part::Keyboard),
             Inline::Link {
                 url,
                 title,
