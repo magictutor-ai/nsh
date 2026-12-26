@@ -67,6 +67,12 @@ pub(crate) trait Driver: Send {
         let _ = (selector, by, options);
         Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
     }
+    // MagicTutor fork: 支持在 dragAndHold 后连续拖动多段而不松手，用于画布与阅读器连续手势测试；退场条件：上游 Driver 原生支持 move_held 后可移除。
+    /// Continues the held pointer along another segment.
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        let _ = by;
+        Err("moving a held pointer is not supported on this target".into())
+    }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
@@ -352,6 +358,9 @@ impl Driver for Headless {
     }
     fn compose(&mut self, selector: &str, text: &str) -> Result<(), String> {
         Headless::compose(self, selector, text)
+    }
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        Headless::move_held(self, by)
     }
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
@@ -738,6 +747,8 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::PressAt { selector, x, y } => {
             format!("press({selector}, {}, {})", Points(*x), Points(*y))
         }
+        // MagicTutor fork: 为新增的原生回放步骤提供 --trace 名称；退场条件：上游支持对应 TestStep 后可移除。
+        TestStep::DoubleClickAt { selector, at } => format!("doubleClickAt({selector}, {at:?})"),
         TestStep::PressButton {
             selector,
             button,
@@ -931,6 +942,12 @@ impl Driver for Remote {
         self.action(TestStep::DragAndHold {
             hold_ms: options.hold_ms(),
             selector: selector.into(),
+            x: by.x.0,
+            y: by.y.0,
+        })
+    }
+    fn move_held(&mut self, by: Point<Points>) -> Result<(), String> {
+        self.action(TestStep::MoveHeld {
             x: by.x.0,
             y: by.y.0,
         })

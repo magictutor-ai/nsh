@@ -375,8 +375,8 @@ impl Headless {
         let at = self
             .screen
             .match_inside(&parsed, target)
-            .and_then(|inner| self.screen.bounds_in_root(inner))
-            .or_else(|| self.screen.bounds_in_root(target));
+            .and_then(|inner| self.screen.visual_bounds_in_root(inner))
+            .or_else(|| self.screen.visual_bounds_in_root(target));
         let (uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let payload = match at {
             _ if !links.is_empty() => EventPayload::FileContents(Box::new(
@@ -384,10 +384,16 @@ impl Headless {
                     .with_uris(uris)
                     .with_links(links),
             )),
-            Some(b) => EventPayload::FileDropAt {
-                uris,
-                page_position: b.center(),
-            },
+            Some(b) => {
+                let page_position = b.center();
+                // MagicTutor fork: 补充 FileDropAt 的局部坐标 position，适配 nsh-core 新增字段；退场条件：上游 FileDropAt 原生支持局部坐标后可移除。
+                let position = self.screen.local_point(id, page_position);
+                EventPayload::FileDropAt {
+                    uris,
+                    page_position,
+                    position,
+                }
+            }
             None => EventPayload::FileDrop(uris),
         };
         self.send(id, EventKind::FileDrop, payload);

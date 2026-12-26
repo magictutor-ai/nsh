@@ -851,6 +851,23 @@ pub struct AccessibilityNode {
     pub children: Vec<AccessibilityNode>,
 }
 
+// MagicTutor fork: 扩展原生测试协议以支持只读结构化观察等待（7b8f89610）；退场条件：上游 nsh-dev 协议原生支持结构化观察后可移除。
+/// A read-only observation that a native plan can await.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "observe", rename_all = "snake_case")]
+pub enum TestObservation {
+    /// Whether a visible control is enabled.
+    Enabled {
+        /// The view selector.
+        selector: String,
+    },
+    /// Paths submitted by the renderer for the selected canvas.
+    CanvasPaths {
+        /// The canvas view selector.
+        selector: String,
+    },
+}
+
 /// A step of a test on a host's app, named as `nsh/test` names them: views
 /// are found by selectors (`id:save`, `text:Add`, `role:button[Save]`), and
 /// actions are native input at the view the selector names.
@@ -879,6 +896,15 @@ pub enum TestStep {
         /// Points below its top edge.
         #[serde(deserialize_with = "float::f32")]
         y: f32,
+    },
+    // MagicTutor fork: 支持在目标视图指定比例坐标发送原生双击并上报耗时；退场条件：上游 TestStep 原生支持 DoubleClickAt 后可移除。
+    /// Sends a native double click inside the selected view and reports its timing.
+    DoubleClickAt {
+        /// The view containing the two presses.
+        selector: String,
+        /// Fractions of the selected view from its left and top.
+        #[serde(deserialize_with = "float::f32x2")]
+        at: [f32; 2],
     },
     /// Presses the view with a non-primary mouse `button` (`app.press`'s
     /// `button`), at `x`, `y` points from its top left corner when given,
@@ -933,6 +959,21 @@ pub enum TestStep {
         /// Points; negative scrolls back.
         #[serde(deserialize_with = "float::f32")]
         distance: f32,
+    },
+    // MagicTutor fork: 支持对视图通过平台变换路由回放捏合缩放手势，用于阅读器与画布真机回放（7b8f89610）；退场条件：上游 TestStep 原生支持 Pinch 后可移除。
+    /// Replays a pinch over a view through the platform transform router.
+    Pinch {
+        /// The view.
+        selector: String,
+        /// Fraction of the selected view from its left and top.
+        #[serde(deserialize_with = "float::f32x2")]
+        at: [f32; 2],
+        /// Cumulative scale samples relative to the beginning of the gesture.
+        #[serde(deserialize_with = "float::vec_f32")]
+        scales: Vec<f32>,
+        /// Whether the gesture ends cancelled instead of committed.
+        #[serde(default)]
+        cancelled: bool,
     },
     /// Drags the view: a finger (or the mouse) on its middle moves by
     /// `x`, `y` points and lifts (`app.drag`).
@@ -1051,6 +1092,35 @@ pub enum TestStep {
         )]
         hold_ms: Option<f64>,
     },
+    // MagicTutor fork: 支持从视图内指定局部坐标起拖并保持按住，以及持续拖动多段（MoveHeld）；退场条件：上游 TestStep 支持 DragAndHoldAt 与 MoveHeld 后可移除。
+    /// Drags from a point inside a view, in that view's local points,
+    /// and keeps the pointer down. The selector still resolves the real
+    /// view and its current native bounds, including scrolling.
+    DragAndHoldAt {
+        /// The view that owns the gesture.
+        selector: String,
+        /// Start from the view's left edge, in points.
+        #[serde(deserialize_with = "float::f32")]
+        from_x: f32,
+        /// Start from the view's top edge, in points.
+        #[serde(deserialize_with = "float::f32")]
+        from_y: f32,
+        /// Move rightwards, in points.
+        #[serde(deserialize_with = "float::f32")]
+        x: f32,
+        /// Move downwards, in points.
+        #[serde(deserialize_with = "float::f32")]
+        y: f32,
+    },
+    /// Moves the held pointer without pressing again (`app.moveHeld`).
+    MoveHeld {
+        /// Rightwards delta in points.
+        #[serde(deserialize_with = "float::f32")]
+        x: f32,
+        /// Downwards delta in points.
+        #[serde(deserialize_with = "float::f32")]
+        y: f32,
+    },
     /// Lets go of the pointer `DragAndHold` left down (`app.drop`).
     Drop,
     /// An input method composes `text` in the input (`app.compose`):
@@ -1096,6 +1166,22 @@ pub enum TestStep {
         timeout_ms: u64,
         /// Until none matches.
         gone: bool,
+    },
+    // MagicTutor fork: 支持在原生测试计划中等待只读观察值满足精确条件（7b8f89610）；退场条件：上游 TestStep 支持结构化观察等待后可移除。
+    /// Observes a committed value until it satisfies an exact condition.
+    WaitForObservation {
+        /// A query that never delivers input again.
+        observation: TestObservation,
+        /// Optional JSON pointer into the observation.
+        #[serde(default)]
+        pointer: String,
+        /// Test the length of the selected array.
+        #[serde(default)]
+        length: bool,
+        /// Exact expected scalar or JSON value.
+        equals: serde_json::Value,
+        /// Maximum real time spent waiting.
+        timeout_ms: u64,
     },
     /// Waits for the next batch, `timeout_ms` at most: what polling a
     /// condition waits for between looks (`app.waitUntil`).
@@ -1337,6 +1423,23 @@ pub enum SceneQuery {
         /// The view.
         id: u32,
     },
+    // MagicTutor fork: 支持按选择器查询单个/批量视图原生边界以及原生画布提交路径；退场条件：上游 SceneQuery 支持视图边界批量采样与画布路径观察后可移除。
+    /// A uniquely named view's native bounds, in window-content points.
+    ViewBounds {
+        /// The view selector.
+        selector: String,
+    },
+    /// Native bounds of several displayed views in one platform sample.
+    ViewBoundsBatch {
+        /// View selectors, in result order.
+        selectors: Vec<String>,
+    },
+    /// The filled and stroked paths currently submitted to a native canvas.
+    /// The path coordinates are local to the canvas, before any transform.
+    CanvasPaths {
+        /// The canvas view selector.
+        selector: String,
+    },
     /// Where characters `start..end` (UTF-16 units) of text view `id` are
     /// on screen, as [`SceneQuery::Bounds`]: their first box.
     TextBounds {
@@ -1349,6 +1452,9 @@ pub enum SceneQuery {
     },
     /// The viewport's size in points.
     Viewport,
+    // MagicTutor fork: 支持查询焦点输入框及其原生 IME 候选框锚点几何；退场条件：上游 SceneQuery 支持 IME 几何采样后可移除。
+    /// The focused input's displayed box and native IME candidate anchor.
+    FocusedInputGeometry,
     /// The text view showing span `id` (a nested text that takes presses)
     /// and where in its text it is: `[view, start, end]` (UTF-16 units),
     /// or `null` for a view.
@@ -1579,6 +1685,16 @@ mod float {
         Float::deserialize(d).map(|f| f.0 as f32)
     }
 
+    // MagicTutor fork: 为 Pinch/DoubleClickAt 坐标与采样序列提供兼容任意精度 JSON 数字的反序列化；退场条件：上游 float 模块内置该辅助函数后可移除。
+    pub(super) fn f32x2<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 2], D::Error> {
+        <[Float; 2]>::deserialize(d).map(|values| values.map(|value| value.0 as f32))
+    }
+
+    pub(super) fn vec_f32<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+        Vec::<Float>::deserialize(d)
+            .map(|values| values.into_iter().map(|value| value.0 as f32).collect())
+    }
+
     pub(super) fn option_f32<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
         Option::<Float>::deserialize(d).map(|f| f.map(|f| f.0 as f32))
     }
@@ -1634,6 +1750,9 @@ pub enum PickTarget {
     LongPressable,
     /// An input.
     Input,
+    // MagicTutor fork: 区分按键盘焦点解析的输入框，即便指针点击会被遮罩拦截也允许键盘操作（1ef40c5ae）；退场条件：上游 PickTarget 区分键盘输入目标后可移除。
+    /// An input for keyboard actions, even if a press would be intercepted.
+    KeyboardInput,
     /// A scroll view.
     ScrollView,
     /// The view itself (a drag lands on it).

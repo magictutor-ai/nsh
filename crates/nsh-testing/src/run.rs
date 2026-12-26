@@ -144,7 +144,7 @@ impl BailCounter {
         file: &Path,
         report: &mut dyn FnMut(&TestResult),
     ) -> Result<Vec<TestResult>, String> {
-        run_file_inner(run, file, Some(self), report)
+        run_file_inner(run, file, Some(self), report, None)
     }
 }
 
@@ -513,7 +513,18 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
-    run_file_inner(run, file, None, report)
+    run_file_inner(run, file, None, report, None)
+}
+
+// MagicTutor fork: 为无窗口测试提供按次隔离的 EngineContext 工厂（05794c559），确保并行测试不共享宿主数据目录；退场条件：上游 run_file 支持上下文工厂后可移除。
+pub(super) fn run_file_with_context(
+    run: &TestRun,
+    file: &Path,
+    bail: Option<&BailCounter>,
+    report: &mut dyn FnMut(&TestResult),
+    context: Option<fn(PathBuf) -> nsh_core::element::EngineContext>,
+) -> Result<Vec<TestResult>, String> {
+    run_file_inner(run, file, bail, report, context)
 }
 
 fn run_file_inner(
@@ -521,6 +532,7 @@ fn run_file_inner(
     file: &Path,
     bail: Option<&BailCounter>,
     report: &mut dyn FnMut(&TestResult),
+    context: Option<fn(PathBuf) -> nsh_core::element::EngineContext>,
 ) -> Result<Vec<TestResult>, String> {
     let filter = TestFilter::new(&run.filters);
     let only_tests = run
@@ -536,6 +548,7 @@ fn run_file_inner(
     let session = Arc::new(Session {
         dir: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
         run: run.clone(),
+        context,
         filter,
         only_tests,
         bail,
@@ -972,6 +985,8 @@ pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
     dir: PathBuf,
     run: TestRun,
+    // MagicTutor fork: 保存无窗口测试的引擎上下文工厂，在每次 open() 时创建隔离数据目录；退场条件：上游支持无窗口测试上下文工厂后可移除。
+    context: Option<fn(PathBuf) -> nsh_core::element::EngineContext>,
     filter: TestFilter,
     only_tests: Option<HashSet<String>>,
     bail: Option<BailCounter>,
@@ -1185,6 +1200,16 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
+        // MagicTutor fork: 若配置了 headlessTestContext，为每个打开的无窗口应用分配独立 tempdir 并保持到引擎停止（05794c559）；退场条件：上游原生提供无窗口测试上下文工厂后可移除。
+        if let Some(context) = self.context {
+            let data = tempfile::Builder::new()
+                .prefix("nsh-test-")
+                .tempdir()
+                .map_err(|error| {
+                    format!("open({entry:?}): create an isolated data directory: {error}")
+                })?;
+            config.context = context(data.path().to_path_buf()).with(data);
+        }
         // The link that launched it, there before the app's code runs. A
         // size the test gave (both sides) is the size of a desktop app's
         // window.

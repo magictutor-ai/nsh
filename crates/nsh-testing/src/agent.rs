@@ -42,6 +42,7 @@ use nsh_dev::protocol::{
     TestClipboardItem, TestStep, ViewLayout, ViewStyle,
 };
 
+mod ext;
 mod forward;
 
 pub use self::forward::{Outgoing, Send as SendOutgoing};
@@ -1155,7 +1156,8 @@ impl Scene for Model {
         let picked = match target {
             PickTarget::Pressable => screen.pressable(&parsed),
             PickTarget::LongPressable => screen.long_pressable(&parsed),
-            PickTarget::Input => screen.input_view(&parsed),
+            // MagicTutor fork: KeyboardInput 与 Input 共享输入框查找，但跳过指针遮罩检查（1ef40c5ae）；退场条件：上游 PickTarget 区分键盘输入目标后可移除。
+            PickTarget::Input | PickTarget::KeyboardInput => screen.input_view(&parsed),
             PickTarget::ScrollView => screen.scroll_view(&parsed),
             PickTarget::View => screen.view(&parsed),
         };
@@ -1518,7 +1520,11 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
                 .map(|()| Value::Null),
             SceneQuery::OpenedUrls => Ok(Value::from(model.opened_urls())),
             SceneQuery::Bounds { .. }
+            | SceneQuery::ViewBounds { .. }
+            | SceneQuery::ViewBoundsBatch { .. }
+            | SceneQuery::CanvasPaths { .. }
             | SceneQuery::TextBounds { .. }
+            | SceneQuery::FocusedInputGeometry
             | SceneQuery::Viewport
             | SceneQuery::InputText { .. }
             | SceneQuery::Animating
@@ -1770,6 +1776,22 @@ pub trait Native: Send + Sync {
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.bounds(id)
     }
+    // MagicTutor fork: 扩展 Native trait，支持批量采样原生边界、查询原生画布路径与宿主剪贴板观察；退场条件：上游 Native trait 内置上述能力后可移除。
+    /// Reads several bounds in one platform sample.
+    fn bounds_batch(&self, ids: &[NodeId]) -> Option<Vec<Option<Bounds<Points>>>> {
+        let _ = ids;
+        None
+    }
+    /// Paths submitted to the native canvas on this view, when supported.
+    fn canvas_paths(&self, id: NodeId) -> Option<serde_json::Value> {
+        let _ = id;
+        None
+    }
+    /// Reads the test's clipboard. Platforms with an isolated native
+    /// pasteboard can observe it in place of the scene's test clipboard.
+    fn clipboard(&self, scene: &dyn Scene) -> Result<Option<String>, String> {
+        scene.clipboard()
+    }
     /// How far scroll view `id` can still scroll along its axis
     /// (`horizontal`): back towards its start and on towards its end.
     /// `None` where the platform does not say: the agent's gestures find
@@ -1864,6 +1886,12 @@ pub trait Native: Send + Sync {
         let _ = (text, start, end);
         None
     }
+    // MagicTutor fork: 暴露当前焦点输入框与原生 IME 候选框锚点几何，用于真机输入法定位验收；退场条件：上游 Native trait 支持 IME 几何采样后可移除。
+    /// The focused input and the rectangle its native text client gives the
+    /// input method, in the window's content coordinates.
+    fn focused_input_geometry(&self) -> Option<(Bounds<Points>, Bounds<Points>)> {
+        None
+    }
     /// The size of the window's content, in points.
     fn viewport(&self) -> Size<Points>;
     /// A press (a click, a tap) at `at`.
@@ -1873,6 +1901,11 @@ pub trait Native: Send + Sync {
     /// Scrolls what is at `at` by `delta` points (positive: down or right,
     /// towards the content's end), as a trackpad or a finger does.
     fn scroll(&self, at: Point<Points>, delta: Point<Points>);
+    // MagicTutor fork: 支持在原生测试驱动中回放捏合缩放手势（7b8f89610）；退场条件：上游 Native trait 支持 pinch 后可移除。
+    /// Replays a native pinch gesture at `at`.
+    fn pinch(&self, _at: Point<Points>, _scales: &[f32], _cancelled: bool) -> Result<(), String> {
+        Err("the platform does not support native pinch replay".into())
+    }
     /// Drags from `from` to `to`: a finger (on a desktop, the mouse's
     /// button) down at `from`, resting there for `options.hold` ([`LANDING`]
     /// by default), moving along [`drag_path`] a display frame at a time and
@@ -2008,6 +2041,12 @@ pub trait Native: Send + Sync {
     ) -> Result<(), String> {
         let _ = (from, to, options);
         Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
+    }
+    // MagicTutor fork: 支持在按住指针期间续拖多段而不重新按下；退场条件：上游 Native trait 支持 move_held 后可移除。
+    /// Moves a held pointer without another down/up pair.
+    fn move_held(&self, from: Point<Points>, to: Point<Points>) -> Result<(), String> {
+        let _ = (from, to);
+        Err("moving a held pointer is not supported on this target".into())
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
@@ -2467,6 +2506,25 @@ impl Agent {
             TestStep::PressAt { selector, x, y } => {
                 done(self.press(&selector, Some(point(px(x), px(y)))))
             }
+            // MagicTutor fork: 支持在目标视图指定比例坐标发送原生双击并上报耗时（7b8f89610）；退场条件：上游 Agent 支持 DoubleClickAt 后可移除。
+            TestStep::DoubleClickAt { selector, at } => {
+                let at = self.transform_point(&selector, at)?;
+                let dwell = Duration::from_millis(20);
+                let start = Instant::now();
+                self.native.long_press(at, dwell);
+                let released = Instant::now();
+                std::thread::sleep(Duration::from_millis(45));
+                let second = Instant::now();
+                self.native.long_press(at, dwell);
+                let end = Instant::now();
+                self.settled()?;
+                Ok(serde_json::json!({
+                    "first_press_ms": released.duration_since(start).as_secs_f64() * 1_000.,
+                    "between_presses_ms": second.duration_since(released).as_secs_f64() * 1_000.,
+                    "second_press_ms": end.duration_since(second).as_secs_f64() * 1_000.,
+                    "total_ms": end.duration_since(start).as_secs_f64() * 1_000.,
+                }))
+            }
             TestStep::PressButton {
                 selector,
                 button,
@@ -2491,6 +2549,15 @@ impl Agent {
             TestStep::Type { selector, text } => done(self.type_text(&selector, &text)),
             TestStep::Submit { selector } => done(self.submit(&selector)),
             TestStep::Clear { selector } => done(self.clear(&selector)),
+            // MagicTutor fork: 执行原生捏合缩放手势回放（7b8f89610）；退场条件：上游 Agent 支持 Pinch 后可移除。
+            TestStep::Pinch {
+                selector,
+                at,
+                scales,
+                cancelled,
+            } => self
+                .pinch(&selector, at, &scales, cancelled)
+                .map(|p| serde_json::json!([p.x.0, p.y.0])),
             TestStep::Scroll { selector, distance } => done(self.scroll(&selector, distance)),
             TestStep::Drag {
                 selector,
@@ -2524,7 +2591,8 @@ impl Agent {
             }
             TestStep::ChooseMenuItem { label } => done(self.choose_menu_item(&label)),
             TestStep::CloseMenu => done(self.close_menu()),
-            TestStep::Clipboard => self.scene.clipboard().map(Value::from),
+            // MagicTutor fork: 剪贴板读取优先走 Native::clipboard 以支持平台隔离剪贴板；退场条件：上游通过 Native::clipboard 读取后可移除。
+            TestStep::Clipboard => self.native.clipboard(&*self.scene).map(Value::from),
             TestStep::ClipboardItem => {
                 serde_json::to_value(self.scene.clipboard_item()?).map_err(|e| e.to_string())
             }
@@ -2540,6 +2608,15 @@ impl Agent {
                 y,
                 hold_ms,
             } => done(self.drag_and_hold(&selector, x, y, DragOptions::from_ms(hold_ms)?)),
+            // MagicTutor fork: 支持从视图局部坐标起拖并续拖多段（DragAndHoldAt/MoveHeld）；退场条件：上游 Agent 支持上述步骤后可移除。
+            TestStep::DragAndHoldAt {
+                selector,
+                from_x,
+                from_y,
+                x,
+                y,
+            } => done(self.drag_and_hold_at(&selector, from_x, from_y, x, y)),
+            TestStep::MoveHeld { x, y } => done(self.move_held(x, y)),
             TestStep::Drop => done(self.drop_held()),
             TestStep::Compose { selector, text } => done(self.compose(&selector, &text)),
             TestStep::DropFiles { selector, uris } => done(
@@ -2573,6 +2650,56 @@ impl Agent {
             } => done(
                 wire_time(timeout_ms).and_then(|timeout| self.wait_for(&selector, timeout, gone)),
             ),
+            // MagicTutor fork: 轮询只读结构化观察值直到满足精确条件（7b8f89610）；退场条件：上游 Agent 支持 WaitForObservation 后可移除。
+            TestStep::WaitForObservation {
+                observation,
+                pointer,
+                length,
+                equals,
+                timeout_ms,
+            } => {
+                let timeout = wire_time(timeout_ms)?;
+                let started = Instant::now();
+                let mut moved = (self.scene.manual_clock() && !self.scene.clock_held())
+                    .then_some(Duration::ZERO);
+                loop {
+                    let seen = self.scene.activity()?.batches;
+                    let value = match &observation {
+                        nsh_dev::protocol::TestObservation::Enabled { selector } => {
+                            self.scene.enabled(selector).map(Value::from)
+                        }
+                        nsh_dev::protocol::TestObservation::CanvasPaths { selector } => self
+                            .scene_query(SceneQuery::CanvasPaths {
+                                selector: selector.clone(),
+                            }),
+                    };
+                    self.check()?;
+                    if let Ok(value) = &value
+                        && let Some(actual) = value.pointer(&pointer)
+                        && if length {
+                            actual.as_array().map(Vec::len).map(Value::from).as_ref()
+                                == Some(&equals)
+                        } else {
+                            actual == &equals
+                        }
+                    {
+                        break Ok(value.clone());
+                    }
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        break Err(format!(
+                            "observation {observation:?} at {pointer:?} did not become {equals} in {timeout_ms} ms: {value:?}"
+                        ));
+                    }
+                    if let Some(moved) = moved.as_mut()
+                        && *moved < timeout
+                    {
+                        *moved += self.next_frame(seen, timeout - *moved)?;
+                    } else {
+                        self.scene.wait_for_batch(seen, remaining.min(POLL));
+                    }
+                }
+            }
             TestStep::NextChange { timeout_ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
@@ -2785,7 +2912,8 @@ impl Agent {
             SceneQuery::Answered => scene.answered().map(|()| Value::Null),
             SceneQuery::Menu => scene.menu().and_then(|m| json(to_value(m.map(menu_value)))),
             SceneQuery::MenuClosed => scene.menu_closed().map(|()| Value::Null),
-            SceneQuery::Clipboard => scene.clipboard().map(Value::from),
+            // MagicTutor fork: 剪贴板读取优先走 Native::clipboard 以支持平台隔离剪贴板；退场条件：上游通过 Native::clipboard 读取后可移除。
+            SceneQuery::Clipboard => self.native.clipboard(scene).map(Value::from),
             SceneQuery::ClipboardItem => {
                 scene.clipboard_item().and_then(|item| json(to_value(item)))
             }
@@ -2810,11 +2938,60 @@ impl Agent {
                     [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
                 })))
             }
+            // MagicTutor fork: 响应按选择器的单/批量原生边界、原生画布路径与焦点 IME 几何查询；退场条件：上游 SceneQuery 原生支持上述查询后可移除。
+            SceneQuery::ViewBounds { selector } => {
+                let pick = scene.pick(&selector, PickTarget::View)?;
+                if pick == Pick::None {
+                    return Ok(Value::Null);
+                }
+                let id = self.picked(pick, &selector, "view")?;
+                json(to_value(self.native.bounds(id).map(|b| {
+                    [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
+                })))
+            }
+            SceneQuery::ViewBoundsBatch { selectors } => {
+                let ids = selectors
+                    .iter()
+                    .map(|selector| {
+                        self.picked(scene.pick(selector, PickTarget::View)?, selector, "view")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bounds = self
+                    .native
+                    .bounds_batch(&ids)
+                    .ok_or("this host cannot sample several native view bounds together")?;
+                let rects = bounds
+                    .into_iter()
+                    .map(|item| {
+                        item.map(|b| [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0])
+                    })
+                    .collect::<Vec<_>>();
+                json(to_value(rects))
+            }
+            SceneQuery::CanvasPaths { selector } => {
+                let id = self.picked(
+                    scene.pick(&selector, PickTarget::View)?,
+                    &selector,
+                    "canvas",
+                )?;
+                self.native
+                    .canvas_paths(id)
+                    .ok_or_else(|| format!("`{selector}` has no inspectable native canvas drawing"))
+            }
             SceneQuery::TextBounds { id, start, end } => {
                 json(to_value(self.native.text_bounds(id, start, end).map(|b| {
                     [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
                 })))
             }
+            SceneQuery::FocusedInputGeometry => Ok(self.native.focused_input_geometry().map_or(
+                Value::Null,
+                |(input, candidate)| {
+                    let rect = |b: Bounds<Points>| {
+                        [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
+                    };
+                    serde_json::json!({ "input": rect(input), "candidate": rect(candidate) })
+                },
+            )),
             SceneQuery::Viewport => {
                 let v = self.native.viewport();
                 json(to_value([v.width.0, v.height.0]))
@@ -3452,12 +3629,8 @@ impl Agent {
     }
 
     fn type_text(&self, selector: &str, text: &str) -> Result<(), String> {
-        // As the user types in the field they are in: a press first would
-        // move its caret, collapsing a selection the typing replaces.
-        let (id, _) = self.find(selector, "input", PickTarget::Input)?;
-        if self.native.focused() != Some(id) {
-            self.focus(selector)?;
-        }
+        // MagicTutor fork: 已有键盘焦点时走 KeyboardInput 判重，避免浮层遮挡误拦键盘输入（1ef40c5ae）；退场条件：上游区分键盘焦点解析后可移除。
+        self.ensure_input_focus(selector)?;
         // A line break is the return key, as the headless driver types it.
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
@@ -3498,20 +3671,14 @@ impl Agent {
     fn paste(&self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), String> {
         // As the user pastes into the field they are in: a press first
         // would move its caret, collapsing a selection the paste replaces.
-        let (id, _) = self.find(selector, "input", PickTarget::Input)?;
-        if self.native.focused() != Some(id) {
-            self.focus(selector)?;
-        }
+        self.ensure_input_focus(selector)?;
         self.native.paste(content)?;
         self.settled()
     }
 
     fn compose(&self, selector: &str, text: &str) -> Result<(), String> {
         // In the field the user is in: a press would commit what it composes.
-        let (id, _) = self.find(selector, "input", PickTarget::Input)?;
-        if self.native.focused() != Some(id) {
-            self.focus(selector)?;
-        }
+        self.ensure_input_focus(selector)?;
         self.native.compose(text)?;
         self.settled()
     }
@@ -5242,26 +5409,46 @@ mod tests {
         }
         model.apply(&MountBatch { items });
         let did = Arc::new(Mutex::new(Vec::new()));
+        // MagicTutor fork: Clear 与未聚焦时的 Type 仍走 PickTarget::Input 拒绝遮挡；已聚焦时的 Type 走 PickTarget::KeyboardInput 允许继续接收键盘输入（1ef40c5ae）；退场条件：上游区分键盘输入焦点后可移除。
         let agent = Agent::new(
-            model,
+            model.clone(),
             Box::new(Field {
                 did: did.clone(),
                 focused: Mutex::new(true),
             }),
         );
-        for step in [
-            TestStep::Clear {
+        assert!(matches!(
+            agent.take(TestStep::Clear {
                 selector: "view:2".into(),
-            },
-            TestStep::Type {
+            }),
+            StepOutcome::Failed { message } if message.contains("is covered") && message.contains("view:3")
+        ));
+        assert!(did.lock().unwrap().is_empty());
+        assert_eq!(
+            agent.take(TestStep::Type {
                 selector: "view:2".into(),
                 text: "X".into(),
-            },
-        ] {
-            assert!(
-                matches!(agent.take(step), StepOutcome::Failed { message } if message.contains("is covered") && message.contains("view:3"))
-            );
-        }
+            }),
+            StepOutcome::Done {
+                value: serde_json::Value::Null
+            }
+        );
+        assert_eq!(*did.lock().unwrap(), vec!["type X".to_owned()]);
+        did.lock().unwrap().clear();
+        let unfocused = Agent::new(
+            model,
+            Box::new(Field {
+                did: did.clone(),
+                focused: Mutex::new(false),
+            }),
+        );
+        assert!(matches!(
+            unfocused.take(TestStep::Type {
+                selector: "view:2".into(),
+                text: "Y".into(),
+            }),
+            StepOutcome::Failed { message } if message.contains("is covered") && message.contains("view:3")
+        ));
         assert!(did.lock().unwrap().is_empty());
     }
 

@@ -19,11 +19,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use nsh_core::element::{Registry, Root};
+use nsh_core::element::{EngineContext, Registry, Root};
 use nsh_engine::Bundle;
 use serde::{Deserialize, Serialize};
 
-use crate::run::{BailCounter, Built, Entry, TestResult, TestRun, run_file};
+use crate::run::{BailCounter, Built, Entry, TestResult, TestRun, run_file_with_context};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
@@ -197,6 +197,25 @@ impl log::Log for ForwardLogger {
 /// for an app of Rust only, its `root`, reporting on standard error as the
 /// module docs say.
 pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
+    run(ui_sets, root, None)
+}
+
+// MagicTutor fork: 为配置了 headlessTestContext 的应用提供带隔离上下文工厂的无窗口测试运行器入口（05794c559）；退场条件：上游 nsh_testing::runner 原生支持上下文工厂后可移除。
+/// Runs the app's headless tests with a typed context for every opened app.
+/// Each context receives a fresh temporary data directory kept until that engine stops.
+pub fn runner_with_context(
+    ui_sets: Vec<Registry>,
+    root: Option<fn() -> Root>,
+    context: fn(PathBuf) -> EngineContext,
+) -> ExitCode {
+    run(ui_sets, root, Some(context))
+}
+
+fn run(
+    ui_sets: Vec<Registry>,
+    root: Option<fn() -> Root>,
+    context: Option<fn(PathBuf) -> EngineContext>,
+) -> ExitCode {
     let fail = |message: String| {
         send(&RunnerMessage::Failed {
             file: PathBuf::new(),
@@ -327,10 +346,7 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                 result: result.clone(),
             });
         };
-        let ran = match &bail {
-            Some(counter) => counter.run_file(&run, file, &mut report),
-            None => run_file(&run, file, &mut report),
-        };
+        let ran = run_file_with_context(&run, file, bail.as_ref(), &mut report, context);
         if let Err(message) = ran {
             if let Some(counter) = &bail {
                 counter.record_failure();
