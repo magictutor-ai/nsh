@@ -1921,6 +1921,16 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
     }
 }
 
+// MagicTutor fork: 暴露平台排版引擎产出的逐字符渲染包围盒，用于阅读器文本选区/高亮精确对齐与排版校验；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+/// Rendered bounding box of a single character in a laid-out text subtree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextGlyphRect {
+    /// The character text.
+    pub text: String,
+    /// Exact rendered bounding box produced by the platform [`TextEngine`].
+    pub bounds: Bounds<Points>,
+}
+
 /// One line of laid-out text (`onTextLayout`), in the content box (y
 /// down, points).
 #[derive(Debug, Clone, PartialEq, Default)]

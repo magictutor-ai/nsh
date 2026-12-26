@@ -1720,6 +1720,8 @@ pub(super) struct Components {
     /// Elements whose text to tell once this commit is applied
     /// ([`crate::element::ElementRef::text_content`]).
     pub(super) text_contents: Vec<(NodeId, AnswerSlot<String>)>,
+    // MagicTutor fork: 待在本次提交布局完成后回传的文本逐字符包围盒查询；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+    pub(super) text_glyph_rects: Vec<(NodeId, AnswerSlot<Vec<crate::TextGlyphRect>>)>,
     /// Presses to pass on inside elements once this commit is laid out
     /// ([`crate::element::ElementRef::press_at`]).
     pub(super) presses: Vec<(NodeId, crate::PressEvent, AnswerSlot<bool>)>,
@@ -1912,6 +1914,7 @@ impl Default for Components {
             list_row_measurements: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
+            text_glyph_rects: Vec::new(),
             presses: Vec::new(),
             hovers: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
@@ -9057,6 +9060,9 @@ impl<M: TextEngine> Core<M> {
                 self.components.transition_times.push((id, answer))
             }
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
+            Action::TextGlyphRects(id, answer) => {
+                self.components.text_glyph_rects.push((id, answer))
+            }
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
             Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
             Action::ImageInfo(uri, answer) => {

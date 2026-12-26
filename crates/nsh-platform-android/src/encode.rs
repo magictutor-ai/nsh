@@ -85,6 +85,9 @@ pub(crate) enum Obj {
     Str(String),
     /// A sound's bytes (`Audio.java`), a `byte[]` on the Java side.
     Bytes(nsh_core::image::ImageData),
+    // MagicTutor fork: 传递 DrawRgba 原始预乘 RGBA8 像素数组至 Android CanvasPainter；退场条件：上游 CanvasOp 原生提供同步 RGBA 绘制后可移除。
+    /// Raw premultiplied RGBA8 pixel bytes (`CanvasPainter.java`), a `byte[]` on the Java side.
+    RawBytes(std::sync::Arc<[u8]>),
     Layout(GlobalRef),
 }
 
@@ -2314,6 +2317,22 @@ fn canvas(e: &mut Encoded, d: &nsh_core::canvas::Drawing) {
                 e.float(image.density());
                 e.nums(dest);
             }
+            // MagicTutor fork: 同步 RGBA 光栅块绘制（opcode 44）；DrawGpuSurface 在非 Apple 端安全 no-op。
+            Op::DrawRgba {
+                width,
+                height,
+                pixels,
+                dest,
+            } => {
+                e.int(44);
+                e.int(*width as i32);
+                e.int(*height as i32);
+                let index = e.objects.len() as i32;
+                e.objects.push(Obj::RawBytes(pixels.clone()));
+                e.int(index);
+                e.nums(dest);
+            }
+            Op::DrawGpuSurface { .. } => {}
         }
     }
     let words = ((e.bytes.len() - at - 4) / 4) as i32;

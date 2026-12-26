@@ -3012,6 +3012,31 @@ impl Painter {
             dest: nums(dest),
         })
     }
+
+    // MagicTutor fork: 同步 RGBA 光栅块绘制与零拷贝 GPU 表面合成原语，供 tutorlang-reader 3D/仿真渲染与 PDF 瓦片使用；退场条件：上游 Painter 原生提供同步 RGBA 与 GPU 表面绘制后可移除。
+    /// Synchronously draws a premultiplied sRGB RGBA8 pixel buffer into `dest`.
+    pub fn draw_rgba(
+        self,
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+        dest: Bounds<Points>,
+    ) -> Self {
+        self.op(CanvasOp::DrawRgba {
+            width,
+            height,
+            pixels,
+            dest: nums(dest),
+        })
+    }
+
+    /// Zero-copy displays a platform GPU surface handle (e.g. Apple `IOSurfaceID`, WebGL canvas handle) in `dest`.
+    pub fn draw_gpu_surface(self, id: u32, dest: Bounds<Points>) -> Self {
+        self.op(CanvasOp::DrawGpuSurface {
+            id,
+            dest: nums(dest),
+        })
+    }
 }
 
 /// `[x, y, w, h]` of `rect`, as a recorded rectangle's numbers.

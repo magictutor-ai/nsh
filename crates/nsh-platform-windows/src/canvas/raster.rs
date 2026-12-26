@@ -96,6 +96,8 @@ fn eligible(ops: &[CanvasOp], size: (f32, f32)) -> bool {
                 CanvasOp::FillText { .. }
                     | CanvasOp::StrokeText { .. }
                     | CanvasOp::DrawImage { .. }
+                    | CanvasOp::DrawRgba { .. }
+                    | CanvasOp::DrawGpuSurface { .. }
                     | CanvasOp::Composite(_)
                     | CanvasOp::ClearRect(_)
             )

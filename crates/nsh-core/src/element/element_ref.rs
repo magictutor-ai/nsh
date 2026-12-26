@@ -876,6 +876,22 @@ impl ElementRef {
         }
         answer
     }
+
+    // MagicTutor fork: 查询文本子树内每个字符经平台排版引擎算出的渲染包围盒，供阅读器选区/高亮对齐；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+    /// Rendered bounding boxes of every character in laid-out `Text` leaves
+    /// under this element, relative to this element's border box (y down),
+    /// queried directly from the platform [`crate::TextEngine`].
+    pub fn text_glyph_rects(&self) -> Answer<Vec<crate::TextGlyphRect>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::TextGlyphRects(node, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Vec::new());
+        }
+        answer
+    }
 }
 
 impl ElementRef {

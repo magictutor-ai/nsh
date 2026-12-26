@@ -341,6 +341,8 @@ pub(crate) enum Action {
     /// The text the node shows with the commit the action goes out with;
     /// the text resolves the slot.
     TextContent(NodeId, AnswerSlot<String>),
+    // MagicTutor fork: 文本子树逐字符渲染包围盒查询动作；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+    TextGlyphRects(NodeId, AnswerSlot<Vec<crate::TextGlyphRect>>),
     /// Presses what a pointer at the press's page position would inside
     /// the node, with the layout of the commit the action goes out with;
     /// whether a view took it resolves the slot.
@@ -417,6 +419,8 @@ pub(crate) enum FileAnswer {
     /// Paths picked in a multi-select open dialog (`open_files`,
     /// `open_folders`), empty when cancelled.
     MultiplePaths(AnswerSlot<Result<Vec<std::path::PathBuf>, String>>),
+    // MagicTutor fork: 过渡兼容旧版 `element::pick_paths` 返回 `Option<Vec<PathBuf>>`；退场条件：消费方全部迁移至 `file_dialog().open_*()` 后可移除。
+    OpenDialog(AnswerSlot<Result<Option<Vec<std::path::PathBuf>>, String>>),
     /// The path opened or showed in the file manager, or why not.
     Done(AnswerSlot<Result<(), String>>),
     /// Where the trashed item went, or why it was not.
@@ -435,6 +439,10 @@ impl FileAnswer {
             FileAnswer::MultiplePaths(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
                 None => Ok(paths),
+            }),
+            FileAnswer::OpenDialog(slot) => slot.borrow_mut().deliver(match error {
+                Some(error) => Err(error),
+                None => Ok((!paths.is_empty()).then_some(paths)),
             }),
             FileAnswer::Done(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),

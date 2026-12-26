@@ -853,6 +853,30 @@ pub enum CanvasOp {
         /// Where it goes.
         dest: [Num; 4],
     },
+    // MagicTutor fork: 新增 DrawRgba / DrawGpuSurface 画布原语，分别用于同步 RGBA 光栅块绘制与零拷贝 GPU 表面合成（tutorlang-reader 3D/仿真渲染与 PDF 渲染）；退场条件：上游 CanvasOp 原生提供同步 RGBA 与零拷贝 GPU 表面绘制后可移除。
+    /// Synchronously blits a premultiplied sRGB RGBA8 pixel buffer into `dest`
+    /// without async image loading or URI caching.
+    #[op(code = CV_DRAW_RGBA, with = crate::js::canvas::decode_draw_rgba)]
+    DrawRgba {
+        /// Buffer width in pixels.
+        width: u32,
+        /// Buffer height in pixels.
+        height: u32,
+        /// Premultiplied sRGB RGBA8 bytes (`width * height * 4`).
+        pixels: Arc<[u8]>,
+        /// Destination rectangle `[x, y, w, h]` in canvas points.
+        dest: [Num; 4],
+    },
+    /// Zero-copy GPU surface handle composited directly on GPU:
+    /// - macOS / iOS: `IOSurfaceID` via Core Animation `CALayer.contents`
+    /// - Web: offscreen WebGL 2 `<canvas>` handle in `globalThis.__nshGpuSurfaces`
+    #[op(code = CV_DRAW_GPU_SURFACE, with = crate::js::canvas::decode_draw_gpu_surface)]
+    DrawGpuSurface {
+        /// Platform-native GPU surface handle.
+        id: u32,
+        /// Destination rectangle `[x, y, w, h]` in canvas points.
+        dest: [Num; 4],
+    },
 }
 
 impl CanvasOp {
@@ -869,6 +893,8 @@ impl CanvasOp {
                 | CanvasOp::FillText { .. }
                 | CanvasOp::StrokeText { .. }
                 | CanvasOp::DrawImage { .. }
+                | CanvasOp::DrawRgba { .. }
+                | CanvasOp::DrawGpuSurface { .. }
         )
     }
 }

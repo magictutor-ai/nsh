@@ -908,6 +908,67 @@ impl<M: TextEngine> Core<M> {
         text
     }
 
+    // MagicTutor fork: 遍历子树内已排版文本叶子节点并查询平台 TextEngine 的逐字符渲染包围盒；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+    pub(super) fn text_glyph_rects(&self, id: NodeId) -> Vec<crate::TextGlyphRect> {
+        let mut out = Vec::new();
+        let Ok(root_key) = self.key(id) else {
+            return out;
+        };
+        let mut buf = Vec::new();
+        let mut stack = vec![(root_key, 0.0_f32, 0.0_f32)];
+        while let Some((k, ox, oy)) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+                continue;
+            }
+            let (nx, ny) = if k == root_key {
+                (0.0, 0.0)
+            } else if valid(&node.frame) {
+                (ox + node.frame.origin.x.0, oy + node.frame.origin.y.0)
+            } else {
+                (ox, oy)
+            };
+            if let Some(layout_id) = node.layout
+                && let Some(super::LeafContext::Text(cx)) = self.layout.get_node_context(layout_id)
+                && let Some(laid) = &cx.laid_out
+            {
+                let base_x = nx + laid.content.origin.x.0;
+                let base_y = ny + laid.content.origin.y.0;
+                let mut utf16 = 0u32;
+                for ch in laid.text.text.chars() {
+                    let len16 = ch.len_utf16() as u32;
+                    let next_utf16 = utf16 + len16;
+                    if ch != '\u{FFFC}' && ch != '\n' && ch != '\r' {
+                        buf.clear();
+                        self.text_engine
+                            .range_rects(&laid.layout, utf16..next_utf16, &mut buf);
+                        if let Some(rect) = buf.first()
+                            && rect.size.width.0 > 0.0
+                            && rect.size.height.0 > 0.0
+                        {
+                            out.push(crate::TextGlyphRect {
+                                text: ch.to_string(),
+                                bounds: Bounds::new(
+                                    Point::new(
+                                        Points(base_x + rect.origin.x.0),
+                                        Points(base_y + rect.origin.y.0),
+                                    ),
+                                    rect.size,
+                                ),
+                            });
+                        }
+                    }
+                    utf16 = next_utf16;
+                }
+                continue;
+            }
+            for &child in node.children.iter().rev() {
+                stack.push((child, nx, ny));
+            }
+        }
+        out
+    }
+
     /// The content offset `scroll` shows with this commit: the platform's
     /// last report, plus the instant scrolls the core sent or queued which
     /// that report does not count yet. An animated scroll not applied yet

@@ -412,6 +412,10 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.text_contents) {
             answer.borrow_mut().deliver(self.text_content(id));
         }
+        // MagicTutor fork: 在本轮提交布局完成后回传文本子树逐字符渲染包围盒；退场条件：上游 ElementRef 原生提供字形几何查询后可移除。
+        for (id, answer) in std::mem::take(&mut self.components.text_glyph_rects) {
+            answer.borrow_mut().deliver(self.text_glyph_rects(id));
+        }
         // Into the scroll commands of the scroll views around, in place,
         // with this commit's layout and the scrolls of the commands before.
         if self

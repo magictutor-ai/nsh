@@ -254,6 +254,62 @@ pub struct OpenDialog {
     pub directory: Option<PathBuf>,
 }
 
+// MagicTutor fork: 保留 v0.10 `OpenDialog` 构造与链式配置兼容层，供 `tutorlang-reader` 与 `magictutor` 平滑过渡至 `file_dialog()`；退场条件：所有消费方迁移至 `file_dialog().open_*()` 后可移除。
+impl OpenDialog {
+    /// A dialog picking a file.
+    pub fn files() -> Self {
+        Self::default()
+    }
+
+    /// A dialog picking a folder.
+    pub fn folders() -> Self {
+        OpenDialog {
+            kind: OpenDialogKind::Folders,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the user may pick several.
+    pub fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = multiple;
+        self
+    }
+
+    /// Offers the file types of `filter`, after those given before.
+    pub fn filter(mut self, filter: FileFilter) -> Self {
+        push_filter(&mut self.filters, filter);
+        self
+    }
+
+    /// The dialog's title.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// The label of the button that confirms.
+    pub fn button_label(mut self, label: impl Into<String>) -> Self {
+        self.button_label = Some(label.into());
+        self
+    }
+
+    /// The folder the dialog starts in.
+    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Whether the user picks folders.
+    pub fn picks_folders(&self) -> bool {
+        self.kind == OpenDialogKind::Folders
+    }
+
+    /// Whether the user picks files.
+    pub fn picks_files(&self) -> bool {
+        self.kind == OpenDialogKind::Files
+    }
+}
+
 /// The save dialog request a platform carries out, built by
 /// [`FileDialog::save_file`]; backends read its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -270,6 +326,44 @@ pub struct SaveDialog {
     pub button_label: Option<String>,
     /// The folder the dialog starts in; `None`: the system's choice.
     pub directory: Option<PathBuf>,
+}
+
+// MagicTutor fork: 保留 v0.10 `SaveDialog` 构造与链式配置兼容层，供 `tutorlang-reader` 与 `magictutor` 平滑过渡至 `file_dialog().save_file()`；退场条件：所有消费方迁移后可移除。
+impl SaveDialog {
+    /// A save dialog with the system's defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The file name suggested.
+    pub fn file_name(mut self, name: impl Into<String>) -> Self {
+        self.file_name = Some(name.into());
+        self
+    }
+
+    /// Offers the file types of `filter`, after those given before.
+    pub fn filter(mut self, filter: FileFilter) -> Self {
+        push_filter(&mut self.filters, filter);
+        self
+    }
+
+    /// The dialog's title.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// The label of the button that confirms.
+    pub fn button_label(mut self, label: impl Into<String>) -> Self {
+        self.button_label = Some(label.into());
+        self
+    }
+
+    /// The folder the dialog starts in.
+    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
 }
 
 /// The file extensions of all `filters`, each once, for platforms whose

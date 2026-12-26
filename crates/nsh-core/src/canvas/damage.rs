@@ -535,7 +535,13 @@ impl DamageScan {
                 {
                     None
                 }
-                CanvasOp::DrawImage { .. } if !per_op && state.alpha_noop() => None,
+                CanvasOp::DrawImage { .. }
+                | CanvasOp::DrawRgba { .. }
+                | CanvasOp::DrawGpuSurface { .. }
+                    if !per_op && state.alpha_noop() =>
+                {
+                    None
+                }
                 CanvasOp::Fill(p, _) => {
                     let (bounds, d) = shape(p.as_deref(), &path, &state, &n, &path_dep);
                     (all || d || state.alpha_dep || state.fill_dep).then_some(bounds)
@@ -679,7 +685,9 @@ impl DamageScan {
                         }
                     })
                 }
-                CanvasOp::DrawImage { dest, .. } => {
+                CanvasOp::DrawImage { dest, .. }
+                | CanvasOp::DrawRgba { dest, .. }
+                | CanvasOp::DrawGpuSurface { dest, .. } => {
                     let d = all || dest.iter().any(dep) || state.ctm_dep || state.alpha_dep;
                     if d {
                         let [x, y, w, h] = dest.map(n);
@@ -777,7 +785,9 @@ pub fn first_animated(ops: &[CanvasOp]) -> usize {
             }
             CanvasOp::FillStyle(p) | CanvasOp::StrokeStyle(p) => paint(p),
             CanvasOp::FillText { x, y, .. } | CanvasOp::StrokeText { x, y, .. } => dep(x) || dep(y),
-            CanvasOp::DrawImage { dest, .. } => dest.iter().any(dep),
+            CanvasOp::DrawImage { dest, .. }
+            | CanvasOp::DrawRgba { dest, .. }
+            | CanvasOp::DrawGpuSurface { dest, .. } => dest.iter().any(dep),
             CanvasOp::Save
             | CanvasOp::Restore
             | CanvasOp::BeginPath

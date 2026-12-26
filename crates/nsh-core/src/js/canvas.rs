@@ -51,6 +51,9 @@ codes! { CODES:
     CV_STROKE_TEXT = 41,
     CV_DRAW_IMAGE = 42,
     CV_FONT_VARIANT_NUMERIC = 43,
+    // MagicTutor fork: 同步 RGBA 与零拷贝 GPU 表面画布指令码；退场条件：上游提供官方原语后可移除。
+    CV_DRAW_RGBA = 45,
+    CV_DRAW_GPU_SURFACE = 46,
     /// SVG path data, parsed natively (`new Path2D("M0 0 L10 10")`)
     CV_SVG_PATH = 50,
 }
@@ -88,6 +91,65 @@ impl Recording {
     fn slot(&mut self, node: crate::animation::NodeId) -> Option<u16> {
         self.slots.slot(&mut self.drawing.slots, node)
     }
+}
+
+// MagicTutor fork: 解码 DrawRgba / DrawGpuSurface 画布原语；退场条件：上游 CanvasOp 原生提供同步 RGBA 与零拷贝 GPU 表面绘制后可移除。
+/// Reads the dimensions, bytes and destination of the raw RGBA operation.
+pub(crate) fn decode_draw_rgba<L: HostList<Item: HostInput>>(
+    reader: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    let dimension = |value: Option<f64>| {
+        value
+            .filter(|n| (1.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0)
+            .map(|n| n as u32)
+    };
+    let width = dimension(reader.arg()?.as_number());
+    let height = dimension(reader.arg()?.as_number());
+    let pixels = reader.arg()?.as_list();
+    let dest = <[Num; 4]>::read(reader, rec)?;
+    let (Some(width), Some(height), Some(pixels), Some(dest)) = (width, height, pixels, dest)
+    else {
+        return Ok(None);
+    };
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if count != Some(pixels.len()) {
+        return Ok(None);
+    }
+    let bytes: Option<Vec<u8>> = (0..pixels.len())
+        .map(|i| {
+            pixels
+                .item(i)?
+                .as_number()
+                .filter(|n| (0.0..=255.0).contains(n) && n.fract() == 0.0)
+                .map(|n| n as u8)
+        })
+        .collect();
+    Ok(bytes.map(|pixels| CanvasOp::DrawRgba {
+        width,
+        height,
+        pixels: pixels.into(),
+        dest,
+    }))
+}
+
+/// Reads a platform GPU surface handle (`IOSurfaceID` on Apple, WebGL canvas ID on Web, etc.)
+/// and destination rectangle for zero-copy GPU direct display.
+pub(crate) fn decode_draw_gpu_surface<L: HostList<Item: HostInput>>(
+    reader: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    let id = reader
+        .arg()?
+        .as_number()
+        .filter(|n| (1.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0)
+        .map(|n| n as u32);
+    let dest = <[Num; 4]>::read(reader, rec)?;
+    Ok(id
+        .zip(dest)
+        .map(|(id, dest)| CanvasOp::DrawGpuSurface { id, dest }))
 }
 
 /// Reads drawing `list[start..end]` (what a `draw` callback recorded).

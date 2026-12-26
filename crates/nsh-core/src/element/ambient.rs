@@ -1110,6 +1110,53 @@ pub(crate) fn save_dialog(
     )
 }
 
+// MagicTutor fork: 保留 v0.10 `pick_paths` / `pick_save_path` 过渡转发 shim，100% 转发至 v0.11 `file_dialog()` 管线，供 `tutorlang-reader` 与 `magictutor` 平滑过渡；退场条件：所有消费方迁移至 `file_dialog()` 后可移除。
+/// Shows the system's open dialog and gives the paths the user picked
+/// (`None` when cancelled).
+/// 过渡转发 shim（CP-2 退场目标：`file_dialog().open_file()` / `open_files()` / `open_folder()` / `open_folders()`）。
+pub fn pick_paths(
+    dialog: crate::file_dialog::OpenDialog,
+) -> Answer<Result<Option<Vec<PathBuf>>, String>> {
+    let mut fd = file_dialog().filters(dialog.filters);
+    if let Some(title) = dialog.title {
+        fd = fd.title(title);
+    }
+    if let Some(label) = dialog.button_label {
+        fd = fd.button_label(label);
+    }
+    if let Some(directory) = dialog.directory {
+        fd = fd.directory(directory);
+    }
+    file_request(
+        crate::file_dialog::FileRequest::OpenDialog(
+            fd.into_open_dialog(dialog.kind, dialog.multiple),
+        ),
+        FileAnswer::OpenDialog,
+    )
+}
+
+/// Shows the system's save dialog and gives the path the user chose to save
+/// to (`None` when cancelled). The file is not created.
+/// 过渡转发 shim（CP-2 退场目标：`file_dialog().save_file()`）。
+pub fn pick_save_path(
+    dialog: crate::file_dialog::SaveDialog,
+) -> Answer<Result<Option<PathBuf>, String>> {
+    let mut fd = file_dialog().filters(dialog.filters);
+    if let Some(file_name) = dialog.file_name {
+        fd = fd.file_name(file_name);
+    }
+    if let Some(title) = dialog.title {
+        fd = fd.title(title);
+    }
+    if let Some(label) = dialog.button_label {
+        fd = fd.button_label(label);
+    }
+    if let Some(directory) = dialog.directory {
+        fd = fd.directory(directory);
+    }
+    fd.save_file()
+}
+
 /// Opens the local file or folder at `path` (absolute) in its default app
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a

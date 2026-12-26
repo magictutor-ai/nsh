@@ -1421,6 +1421,7 @@ impl<'a> Replay<'a> {
                     .map(|s| [s.origin.x, s.origin.y, s.size.width, s.size.height].map(|v| v.0));
                 self.image(&image.uri, image.density(), source, dest)
             }
+            CanvasOp::DrawRgba { .. } | CanvasOp::DrawGpuSurface { .. } => {}
         }
     }
 

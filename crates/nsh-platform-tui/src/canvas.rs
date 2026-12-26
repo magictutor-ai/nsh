@@ -1007,7 +1007,9 @@ impl<'a> Replay<'a> {
             | CanvasOp::ShadowBlur(_)
             | CanvasOp::ShadowOffset(_)
             | CanvasOp::FontVariantNumeric(_)
-            | CanvasOp::DrawImage { .. } => {}
+            | CanvasOp::DrawImage { .. }
+            | CanvasOp::DrawRgba { .. }
+            | CanvasOp::DrawGpuSurface { .. } => {}
         }
     }
 }

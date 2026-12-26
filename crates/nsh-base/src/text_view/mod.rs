@@ -24,6 +24,17 @@ mod view;
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
+// MagicTutor fork: 导出底层数学公式渲染入口 render_math_formula，供宿主与 tutorlang-reader 复用 KaTeX 渲染器；退场条件：上游公开公式渲染 API。
+/// Typesets and renders a TeX math formula as an element using the built-in
+/// KaTeX renderer (`None` when the TeX cannot be parsed).
+#[cfg(feature = "math")]
+pub fn render_math_formula(
+    tex: &str,
+    display: bool,
+    size: f32,
+) -> Option<nsh_core::prelude::AnyElement> {
+    self::math::formula(tex, display, size)
+}
 pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
     document::{

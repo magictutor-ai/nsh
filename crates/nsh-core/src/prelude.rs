@@ -289,6 +289,9 @@ pub use crate::element::{host_call, host_call_with, host_post, on_host_event};
 /// System file and folder dialogs, started with [`file_dialog()`] ([`crate::file_dialog`]; TS:
 /// `nsh/desktop`'s `FileDialog`).
 pub use crate::file_dialog::{FileDialog, FileFilter};
+// MagicTutor fork: 保留旧版 `pick_paths` / `pick_save_path` prelude 过渡导出；退场条件：所有消费方迁移至 `file_dialog()` 后可移除。
+#[allow(deprecated)]
+pub use crate::element::{pick_paths, pick_save_path};
 /// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
 pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};
 /// The app's page in the system's settings ([`crate::mobile`]).
