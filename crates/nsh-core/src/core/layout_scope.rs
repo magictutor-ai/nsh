@@ -30,26 +30,34 @@
 use super::{Core, Key, NO_KEY};
 use crate::{LayoutAnimation, LayoutTransition, MountItem, NodeId, text::TextEngine};
 
-/// A node whose change animates the frames it moves, with `transition`.
+/// A node whose change animates the frames it moves, with `animation`.
 struct Scope {
     key: Key,
     /// Its ancestors, nearest first; none when it animates its own frame
     /// alone.
     ancestors: Vec<Key>,
-    transition: LayoutTransition,
+    animation: LayoutAnimation,
 }
 
 impl<M: TextEngine> Core<M> {
-    /// Node `id`'s change animates the frames it moves in the next commit
-    /// with `transition`.
-    pub(super) fn scope_layout_animation(&mut self, id: NodeId, transition: LayoutTransition) {
-        self.scoped_layout.push((id, transition, false));
+    // MagicTutor fork: 局部布局作用域支持完整的 LayoutAnimation（create/update/delete），让 DockArea 等容器在不波及全窗口的前提下原生驱动子节点入场与退场动画；退场条件：上游 ElementRef::animate_layout 原生支持局部 create/delete 作用域。
+    /// Node `id`'s change animates its subtree's insertions, removals, and the
+    /// frames it moves in the next commit with `animation`.
+    pub(super) fn scope_layout_animation(&mut self, id: NodeId, animation: LayoutAnimation) {
+        self.scoped_layout.push((id, animation, false));
     }
 
     /// Node `id`'s own frame (and its subtree's) animates in the next
     /// commit with `transition`, and nothing it moves.
     pub(super) fn scope_frame_animation(&mut self, id: NodeId, transition: LayoutTransition) {
-        self.scoped_layout.push((id, transition, true));
+        self.scoped_layout.push((
+            id,
+            LayoutAnimation {
+                update: Some(transition),
+                ..LayoutAnimation::default()
+            },
+            true,
+        ));
     }
 
     /// The frame of `key` changes in this commit, and its size with it when
@@ -61,26 +69,32 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Node `key` lost a child in this commit: noted while a scoped layout
-    /// animation waits.
+    /// Node `key` lost a child in this commit.
     #[inline]
     pub(super) fn note_restructured(&mut self, key: Key) {
-        if !self.scoped_layout.is_empty() {
-            self.restructured.push(key);
-        }
+        self.restructured.push(key);
     }
 
-    /// Leads each run of frames in the batch with the layout animation it
-    /// takes: a scope's for the frames its node moves, an empty one for
-    /// the others. Nothing while no scope waits, or when the batch animates
-    /// all of its layout already.
+    // MagicTutor fork: 无条件记录同帧被移除节点的原父节点（无论 Command::LayoutAnimation 在同提交中先于还是晚于 RemoveChild 到达均生效）；退场条件：上游原生支持局部 delete 作用域。
+    #[inline]
+    pub(super) fn note_removed(&mut self, id: NodeId, parent: Key) {
+        self.removed_parents.push((id, parent));
+    }
+
+    /// Leads each run of frames, insertions, and removals in the batch with the
+    /// layout animation it takes: a scope's for what its node covers, an empty
+    /// one for the others. Nothing while no scope waits, or when the batch
+    /// animates all of its layout already.
     pub(super) fn split_scoped_frames(&mut self) {
         if self.scoped_layout.is_empty() {
+            self.restructured.clear();
+            self.removed_parents.clear();
             return;
         }
         let requested = std::mem::take(&mut self.scoped_layout);
         let mut resized = std::mem::take(&mut self.resized);
         let mut restructured = std::mem::take(&mut self.restructured);
+        let mut removed_parents = std::mem::take(&mut self.removed_parents);
         if self
             .mount
             .iter()
@@ -90,11 +104,13 @@ impl<M: TextEngine> Core<M> {
             self.resized = resized;
             restructured.clear();
             self.restructured = restructured;
+            removed_parents.clear();
+            self.removed_parents = removed_parents;
             return;
         }
         let scopes: Vec<Scope> = requested
             .into_iter()
-            .filter_map(|(id, transition, own)| {
+            .filter_map(|(id, animation, own)| {
                 let key = self.key(id).ok()?;
                 let mut ancestors = Vec::new();
                 let mut k = self.nodes[key as usize].parent;
@@ -105,18 +121,30 @@ impl<M: TextEngine> Core<M> {
                 Some(Scope {
                     key,
                     ancestors,
-                    transition,
+                    animation,
                 })
             })
             .collect();
+        let has_create = scopes.iter().any(|s| s.animation.create.is_some());
+        let has_delete = scopes.iter().any(|s| s.animation.delete.is_some());
+        let mut created_ids: Vec<NodeId> = Vec::new();
         // A view whose children changed does not carry a size change into
         // them: those that gained or lost a child are dropped from `resized`.
         for item in &self.mount {
-            if let MountItem::Insert { parent, .. } = item
-                && let Ok(key) = self.key(*parent)
-            {
-                restructured.push(key);
+            match item {
+                MountItem::Insert { parent, .. } => {
+                    if let Ok(key) = self.key(*parent) {
+                        restructured.push(key);
+                    }
+                }
+                MountItem::Create { id, .. } if has_create => {
+                    created_ids.push(*id);
+                }
+                _ => {}
             }
+        }
+        if has_create {
+            created_ids.sort_unstable();
         }
         restructured.sort_unstable();
         restructured.dedup();
@@ -126,29 +154,81 @@ impl<M: TextEngine> Core<M> {
         if !scopes.is_empty() {
             let items = std::mem::take(&mut self.mount);
             let mut out = Vec::with_capacity(items.len() + 2);
-            // What the platform animates the next frame with.
-            let mut current = None;
+            // What the platform animates the next item with.
+            let mut current = LayoutAnimation::default();
             for item in items {
-                if let MountItem::Frame { id, .. } = item {
-                    let wanted = self.key(id).ok().and_then(|key| {
-                        scopes
+                let wanted = match &item {
+                    MountItem::Frame { id, .. } => Some(
+                        self.key(*id)
+                            .ok()
+                            .and_then(|key| {
+                                scopes
+                                    .iter()
+                                    .find(|s| {
+                                        s.animation.update.is_some()
+                                            && self.moves(s, key, &resized)
+                                    })
+                                    .map(|s| LayoutAnimation {
+                                        update: s.animation.update,
+                                        ..LayoutAnimation::default()
+                                    })
+                            })
+                            .unwrap_or_default(),
+                    ),
+                    // 仅对挂载到已有父节点的入场子树根触发 create 动画，避免新子树内层节点逐级叠乘透明度/缩放。
+                    MountItem::Insert { parent, .. } if has_create => Some(
+                        if created_ids.binary_search(parent).is_err() {
+                            self.key(*parent)
+                                .ok()
+                                .and_then(|parent_key| {
+                                    scopes
+                                        .iter()
+                                        .find(|s| {
+                                            s.animation.create.is_some()
+                                                && self.in_subtree(s.key, parent_key)
+                                        })
+                                        .map(|s| LayoutAnimation {
+                                            create: s.animation.create,
+                                            ..LayoutAnimation::default()
+                                        })
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            LayoutAnimation::default()
+                        },
+                    ),
+                    MountItem::Remove { id } | MountItem::Delete { id } if has_delete => Some(
+                        removed_parents
                             .iter()
-                            .find(|s| self.moves(s, key, &resized))
-                            .map(|s| s.transition)
-                    });
-                    if wanted != current {
-                        out.push(MountItem::LayoutAnimation(LayoutAnimation {
-                            update: wanted,
-                            ..LayoutAnimation::default()
-                        }));
-                        current = wanted;
-                    }
+                            .rev()
+                            .find(|(removed_id, _)| removed_id == id)
+                            .and_then(|&(_, parent_key)| {
+                                scopes
+                                    .iter()
+                                    .find(|s| {
+                                        s.animation.delete.is_some()
+                                            && self.in_subtree(s.key, parent_key)
+                                    })
+                                    .map(|s| LayoutAnimation {
+                                        delete: s.animation.delete,
+                                        ..LayoutAnimation::default()
+                                    })
+                            })
+                            .unwrap_or_default(),
+                    ),
+                    _ => None,
+                };
+                if let Some(wanted) = wanted
+                    && wanted != current
+                {
+                    out.push(MountItem::LayoutAnimation(wanted));
+                    current = wanted;
                 }
                 out.push(item);
             }
             // Close any open scoped run so a later commit merged into the same
             // engine frame (such as list cell binds) does not inherit it.
-            if current.is_some() {
+            if current != LayoutAnimation::default() {
                 out.push(MountItem::LayoutAnimation(LayoutAnimation::default()));
             }
             self.mount = out;
@@ -157,6 +237,23 @@ impl<M: TextEngine> Core<M> {
         self.resized = resized;
         restructured.clear();
         self.restructured = restructured;
+        removed_parents.clear();
+        self.removed_parents = removed_parents;
+    }
+
+    fn in_subtree(&self, root: Key, mut key: Key) -> bool {
+        loop {
+            if key == root {
+                return true;
+            }
+            let Some(node) = self.nodes.get(key as usize) else {
+                return false;
+            };
+            if node.parent == NO_KEY {
+                return false;
+            }
+            key = node.parent;
+        }
     }
 
     /// Whether `scope`'s change moves the frame of `key`: `key` is in its

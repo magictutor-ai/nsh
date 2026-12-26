@@ -2094,6 +2094,13 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            // MagicTutor fork: 记录文本节点的输入诊断印记并触发文本块重建，用于端到端输入延迟测量；退场条件：上游原生支持文本内容溯源印记后可移除。
+            Prop::TextContentStamp(value) => {
+                if node.kind == Kind::Text && node.rare().text_content_stamp != value {
+                    node.set_rare(value, |r| &mut r.text_content_stamp);
+                    rebuild_span = true;
+                }
+            }
             Prop::ClearsKeyboard(value) => {
                 if node.rare().clears_keyboard != value {
                     // The `env()` terms in its subtree may come to
@@ -2445,6 +2452,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
+                    // MagicTutor fork: 将 HoldPosition 属性同步到 OverlayConfig；退场条件：上游 OverlayProp 原生支持 HoldPosition 后可移除。
+                    OverlayProp::HoldPosition(v) => c.hold_position = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)

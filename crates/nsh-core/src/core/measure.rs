@@ -14,6 +14,7 @@ use crate::{
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     props::EdgeInsets,
     text::TextEngine,
+    transform::Matrix,
 };
 
 /// The offset that places the range `start..start + len` of a scroll
@@ -137,9 +138,21 @@ enum HitColumn {
 }
 
 impl super::Node {
-    fn clips_hits(&self) -> bool {
+    // MagicTutor fork: 区分开启 overflow_visible 的父视口列表，使其行单元格外伸控件在命中测试与溢出计算中不被裁剪；退场条件：上游 VirtualList 原生支持 overflow_visible 后可移除。
+    pub(super) fn open_parent_list(&self) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.parent && !list.clip_rows)
+    }
+
+    pub(super) fn clips_children(&self) -> bool {
         self.view_style.overflow_hidden
-            || matches!(self.kind, Kind::Scroll | Kind::List | Kind::Stack)
+            || matches!(self.kind, Kind::Scroll | Kind::Stack)
+            || (self.kind == Kind::List && !self.open_parent_list())
+    }
+
+    fn clips_hits(&self) -> bool {
+        self.clips_children()
     }
 
     fn hit_slop(&self) -> EdgeInsets {
@@ -843,8 +856,12 @@ impl<M: TextEngine> Core<M> {
                 else {
                     continue;
                 };
-                self.nodes[key as usize].passed_hover = true;
+                let was_hovered =
+                    std::mem::replace(&mut self.nodes[key as usize].passed_hover, true);
                 self.states_changed(key);
+                if !was_hovered {
+                    self.notify_hover_entered_descendants(key);
+                }
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseEnter)
@@ -1340,6 +1357,128 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    // MagicTutor fork: 计算节点经所有祖先 transform 与滚动缩放后的视觉包围盒，供 Overlay 锚定缩放画布内的元素；退场条件：上游 Overlay 定位原生基于变换后视觉边界后可移除。
+    /// The axis-aligned box `id` draws in the root view, after the
+    /// transforms (and scroll zoom) of every view around it. Overlay
+    /// anchors use this visual box: a menu anchored inside a scaled board
+    /// belongs beside what the user sees, rather than at the unscaled
+    /// layout coordinate `measure` reports to `ref.measure()`.
+    pub(super) fn visual_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        if !node.created || node.layout.is_none() || !valid(&node.frame) {
+            return None;
+        }
+        if key != self.root && !self.in_tree(key) {
+            return None;
+        }
+
+        let mut points = [
+            [0.0_f64, 0.0, 0.0],
+            [f64::from(node.frame.size.width.0), 0.0, 0.0],
+            [
+                f64::from(node.frame.size.width.0),
+                f64::from(node.frame.size.height.0),
+                0.0,
+            ],
+            [0.0, f64::from(node.frame.size.height.0), 0.0],
+        ];
+        let mut k = key;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            // Modals (and the views UIKit places) are root views of their
+            // own: positions are in them.
+            if self.own_root_view(k) {
+                break;
+            }
+            let style = self.mounted_view_style(k);
+            if !style.transform.ops().is_empty() {
+                let (offset, _) = style.transform_origin.offset(n.frame.size);
+                let origin = point(
+                    n.frame.size.width / 2.0 + offset.x,
+                    n.frame.size.height / 2.0 + offset.y,
+                );
+                let matrix = transform_about_origin(
+                    &style.transform.matrix(|i| {
+                        n.rare()
+                            .animated
+                            .iter()
+                            .find(|(p, _)| {
+                                *p == crate::animation::AnimationProp::Transform(i as u8)
+                            })
+                            .and_then(|&(_, id)| self.reach.value(id))
+                    }),
+                    origin,
+                );
+                for p in &mut points {
+                    *p = project_point(&matrix, *p);
+                }
+            }
+            if n.layout.is_some() && valid(&n.frame) {
+                for p in &mut points {
+                    p[0] += f64::from(n.frame.origin.x.0);
+                    p[1] += f64::from(n.frame.origin.y.0);
+                }
+            }
+            // An overlay is placed in its root view.
+            if n.is_overlay() {
+                break;
+            }
+            let parent = n.parent;
+            if parent == NO_KEY {
+                break;
+            }
+            // In a scroll view's content: where the content is now (including
+            // in-flight instant scrolls / resize anchors in the same commit).
+            let parent_node = &self.nodes[parent as usize];
+            if let Some(scroll) = parent_node.scroll.as_deref() {
+                let offset = self.content_offset(parent_node, scroll);
+                for p in &mut points {
+                    p[0] = p[0] * f64::from(scroll.zoom) - f64::from(offset.0);
+                    p[1] = p[1] * f64::from(scroll.zoom) - f64::from(offset.1);
+                }
+            }
+            k = parent;
+        }
+        let finite = points
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+        if !finite {
+            return None;
+        }
+        let x0 = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let y0 = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let x1 = points
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let y1 = points
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some(rect(
+            x0 as f32,
+            y0 as f32,
+            (x1 - x0) as f32,
+            (y1 - y0) as f32,
+        ))
+    }
+
+    // MagicTutor fork: 查询虚拟列表指定项的主轴内容范围，供 ElementRef::measure_list_row 回传；退场条件：上游提供官方行范围查询 API 后可移除。
+    pub(super) fn list_item_range(
+        &self,
+        id: NodeId,
+        index: u32,
+    ) -> Option<std::ops::Range<Points>> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        if !node.created || !self.in_tree(key) {
+            return None;
+        }
+        let range = node.list.as_ref()?.item_range(index)?;
+        Some(Points(range.start)..Points(range.end))
+    }
+
     /// Answers JS's `ref.measureScrollPosition()` call `call`.
     pub(super) fn answer_scroll_position(&mut self, id: NodeId, call: u32) {
         let value = self
@@ -1359,6 +1498,7 @@ impl<M: TextEngine> Core<M> {
         if !node.created || key == self.root {
             return false;
         }
+        let open_list = node.open_parent_list();
         let extent = if node.clips_hits() || !valid(&node.frame) || node.children.is_empty() {
             None
         } else {
@@ -1366,7 +1506,12 @@ impl<M: TextEngine> Core<M> {
             let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, w, h);
             for &child in &node.children {
                 let c = &self.nodes[child as usize];
-                if c.is_layout_root() || c.layout.is_none() || !c.created || !valid(&c.frame) {
+                let list_cell = open_list && c.kind == Kind::Cell && !c.spare;
+                if (c.is_layout_root() && !list_cell)
+                    || c.layout.is_none()
+                    || !c.created
+                    || !valid(&c.frame)
+                {
                     continue;
                 }
                 let f = c.frame;
@@ -1408,11 +1553,12 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn queue_parent_overflow(&mut self, key: Key) {
         let child = &self.nodes[key as usize];
         let parent = child.parent;
-        if !child.created || parent == NO_KEY || parent == self.root || child.is_layout_root() {
+        if !child.created || parent == NO_KEY || parent == self.root {
             return;
         }
         let node = &self.nodes[parent as usize];
-        if !node.created || node.clips_hits() {
+        let list_cell = node.open_parent_list() && child.kind == Kind::Cell && !child.spare;
+        if (child.is_layout_root() && !list_cell) || !node.created || node.clips_hits() {
             return;
         }
         // An existing area may need to shrink even if the child fits now.
@@ -1448,6 +1594,34 @@ impl<M: TextEngine> Core<M> {
             }
         }
     }
+}
+
+// MagicTutor fork: visual_bounds 使用的矩阵变换辅助函数；退场条件：上游提供公共变换投影工具后可移除。
+/// A row-vector matrix around `origin` in the target view's local space.
+fn transform_about_origin(transform: &Matrix, origin: Point<Points>) -> Matrix {
+    let translation = |x: f64, y: f64| {
+        let mut m = Matrix::IDENTITY;
+        m.0[12] = x;
+        m.0[13] = y;
+        m
+    };
+    translation(-f64::from(origin.x.0), -f64::from(origin.y.0))
+        .mul(transform)
+        .mul(&translation(f64::from(origin.x.0), f64::from(origin.y.0)))
+}
+
+/// Projects the point `p` with a row-vector homogeneous matrix.
+fn project_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
+    let [x, y, z] = p;
+    let w = x * m.0[3] + y * m.0[7] + z * m.0[11] + m.0[15];
+    if w.abs() < 1e-12 {
+        return [f64::NAN; 3];
+    }
+    [
+        (x * m.0[0] + y * m.0[4] + z * m.0[8] + m.0[12]) / w,
+        (x * m.0[1] + y * m.0[5] + z * m.0[9] + m.0[13]) / w,
+        (x * m.0[2] + y * m.0[6] + z * m.0[10] + m.0[14]) / w,
+    ]
 }
 
 #[cfg(test)]

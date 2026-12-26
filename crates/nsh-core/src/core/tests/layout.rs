@@ -892,6 +892,152 @@ fn a_scoped_layout_animation_closes_before_the_batch_ends() {
 }
 
 #[test]
+fn a_scoped_layout_animation_covers_subtree_insert_and_remove_without_leaking() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    let enter = crate::LayoutTransition::new(crate::LayoutCurve::EaseOut, 180.0);
+    let move_t = crate::LayoutTransition::new(crate::LayoutCurve::EaseOut, 220.0);
+    let leave = crate::LayoutTransition::new(crate::LayoutCurve::EaseOut, 200.0);
+    let full = crate::LayoutAnimation {
+        create: Some(enter),
+        update: Some(move_t),
+        delete: Some(leave),
+    };
+    // Remove node 3 inside scope 2, insert new subtree (6 -> 7) into scope 2,
+    // and remove unrelated node 5 outside scope 2 in the same commit; also send
+    // Command::LayoutAnimation AFTER Remove to verify order-independence.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 3,
+            },
+            Op::Release { id: 3 },
+            Op::Remove {
+                parent: 4,
+                child: 5,
+            },
+            Op::Release { id: 5 },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+            Op::Command {
+                id: 2,
+                command: Command::LayoutAnimation(full),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let mut current = crate::LayoutAnimation::default();
+    let mut inserts = Vec::new();
+    let mut removes = Vec::new();
+    let mut deletes = Vec::new();
+    for item in &batch.items {
+        match *item {
+            MountItem::LayoutAnimation(a) => current = a,
+            MountItem::Insert { child, .. } => inserts.push((child, current.create)),
+            MountItem::Remove { id } => removes.push((id, current.delete)),
+            MountItem::Delete { id } => deletes.push((id, current.delete)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        inserts.iter().find(|&&(id, _)| id == 6).map(|&(_, t)| t),
+        Some(Some(enter)),
+        "entering subtree root inside scope should get create transition: {inserts:?}"
+    );
+    assert_eq!(
+        inserts.iter().find(|&&(id, _)| id == 7).map(|&(_, t)| t),
+        Some(None),
+        "inner child of newly-created subtree must not double-animate create: {inserts:?}"
+    );
+    assert_eq!(
+        removes.iter().find(|&&(id, _)| id == 3).map(|&(_, t)| t),
+        Some(Some(leave)),
+        "removed node inside scope should get delete transition: {removes:?}"
+    );
+    assert_eq!(
+        deletes.iter().find(|&&(id, _)| id == 3).map(|&(_, t)| t),
+        Some(Some(leave)),
+        "deleted node inside scope should keep delete transition: {deletes:?}"
+    );
+    assert_eq!(
+        removes.iter().find(|&&(id, _)| id == 5).map(|&(_, t)| t),
+        Some(None),
+        "removed node outside scope must not inherit delete transition: {removes:?}"
+    );
+    assert_eq!(
+        deletes.iter().find(|&&(id, _)| id == 5).map(|&(_, t)| t),
+        Some(None),
+        "deleted node outside scope must not inherit delete transition: {deletes:?}"
+    );
+    assert_eq!(
+        current,
+        crate::LayoutAnimation::default(),
+        "scoped layout animation must reset before batch ends"
+    );
+}
+
+#[test]
 fn modals_lay_out_at_the_reported_size() {
     let mut c = core();
     apply(

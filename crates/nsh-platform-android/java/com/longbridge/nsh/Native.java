@@ -120,6 +120,11 @@ final class Native {
     static final int AUX_CLICK = 107;
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
+    // MagicTutor fork: 四端事件序号必须严格追加在末尾并与 nsh-core EventKind::ALL 对齐；退场条件：上游合入对应事件后按上游序号对齐。
+    static final int FILE_DRAG_MOVE = 110;
+    static final int PAN_MOVE = 111;
+    static final int PINCH_MOVE = 112;
+    static final int VIEW_CAPTURE = 113;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

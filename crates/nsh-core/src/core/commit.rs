@@ -233,6 +233,8 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        // MagicTutor fork: 在 overlay/fixed 阶段前拦截含独立表面的非法离屏测量子树；退场条件：上游提供官方离屏布局测量能力后可移除。
+        self.reject_non_intrinsic_measurements();
         self.lap(Phase::Components);
         self.flush_detached_all();
         // The children that moved, the app's and those the components just
@@ -294,6 +296,8 @@ impl<M: TextEngine> Core<M> {
             self.sync_relations();
         }
         self.flush_dirty();
+        // MagicTutor fork: 在脏节点与文本构建完成后立即执行离屏固有尺寸测量并销毁临时宿主，避免临时节点进入主布局与挂载批次；退场条件：上游提供官方离屏布局测量能力后可移除。
+        self.finish_layout_measurements();
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
@@ -392,6 +396,13 @@ impl<M: TextEngine> Core<M> {
         }
         for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
             answer.borrow_mut().deliver(self.list_scroll_position(id));
+        }
+        // MagicTutor fork: 在本轮提交布局完成后回传虚拟列表行主轴范围测量结果；退场条件：上游提供官方行范围查询 API 后可移除。
+        for request in std::mem::take(&mut self.components.list_row_measurements) {
+            request
+                .answer
+                .borrow_mut()
+                .deliver(self.list_item_range(request.list, request.index));
         }
         // And their transitions' time, with this commit's styles.
         for (id, answer) in std::mem::take(&mut self.components.transition_times) {
@@ -589,6 +600,8 @@ impl<M: TextEngine> Core<M> {
                 Command::SetClipboard(_)
                 | Command::SetClipboardItem(_)
                 | Command::ReadClipboard { .. }
+                | Command::ReadClipboardItem { .. }
+                | Command::WriteClipboardItem { .. }
                 | Command::SetClipboardImage(_)
                 | Command::ReadClipboardImage { .. }
                 | Command::ReadClipboardFiles { .. }
@@ -599,6 +612,14 @@ impl<M: TextEngine> Core<M> {
                     | Command::ReadClipboardFiles { id: request } = &command
                     {
                         self.answer_clipboard(*request, components::ClipboardAnswer::default());
+                    }
+                    if let Command::ReadClipboardItem { id: request, .. }
+                    | Command::WriteClipboardItem { id: request, .. } = &command
+                    {
+                        self.answer_clipboard_item(
+                            *request,
+                            Err("clipboard capability is not granted".into()),
+                        );
                     }
                     if matches!(
                         command,
@@ -614,6 +635,8 @@ impl<M: TextEngine> Core<M> {
                 Command::SetClipboard(_)
                 | Command::SetClipboardItem(_)
                 | Command::ReadClipboard { .. }
+                | Command::ReadClipboardItem { .. }
+                | Command::WriteClipboardItem { .. }
                 | Command::SetClipboardImage(_)
                 | Command::ReadClipboardImage { .. }
                 | Command::ReadClipboardFiles { .. }
@@ -628,6 +651,17 @@ impl<M: TextEngine> Core<M> {
                         Command::SetClipboardItem(item) => {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
+                        }
+                        Command::ReadClipboardItem {
+                            id: request,
+                            formats,
+                        } => {
+                            let result = clipboard.read_item_formats(formats);
+                            self.answer_clipboard_item(*request, result);
+                        }
+                        Command::WriteClipboardItem { id: request, item } => {
+                            let result = clipboard.write_item_formats(item.clone()).map(|()| None);
+                            self.answer_clipboard_item(*request, result);
                         }
                         Command::SetClipboardImage(_) => clipboard.set_item(None),
                         Command::ReadClipboard {
@@ -648,6 +682,29 @@ impl<M: TextEngine> Core<M> {
                         }
                         _ => {}
                     }
+                    continue;
+                }
+                // MagicTutor fork: 在尚未支持多格式剪贴板的平台显式返回错误，避免静默挂起或降级为纯文本；退场条件：上游全平台支持多格式剪贴板读写后可移除。
+                Command::ReadClipboardItem { id: request, .. }
+                | Command::WriteClipboardItem { id: request, .. }
+                    if self.components.environment.os != crate::platform::Os::MacOs
+                        && !matches!(
+                            (&command, self.components.environment.os),
+                            (
+                                Command::WriteClipboardItem { .. },
+                                crate::platform::Os::Windows | crate::platform::Os::Linux
+                            )
+                        ) =>
+                {
+                    self.answer_clipboard(
+                        *request,
+                        components::ClipboardAnswer {
+                            item_result: Some(Err(
+                                "multi-format clipboard is unsupported on this platform".to_owned(),
+                            )),
+                            ..Default::default()
+                        },
+                    );
                     continue;
                 }
                 // A platform that cannot tell whether the system took a

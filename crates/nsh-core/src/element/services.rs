@@ -119,9 +119,12 @@ impl FetchFailure {
 }
 
 /// Makes `request` through the engine's network stack.
-pub(crate) fn fetch(request: HttpRequest) -> (Fetch, Action) {
+pub(crate) fn fetch(request: HttpRequest, max_bytes: Option<usize>) -> (Fetch, Action) {
     let (answer, slot) = Answer::new();
-    (Fetch(answer), Action::Fetch(Box::new(request), slot))
+    (
+        Fetch(answer),
+        Action::Fetch(Box::new(request), max_bytes, slot),
+    )
 }
 
 /// The screen reader reads `message`.

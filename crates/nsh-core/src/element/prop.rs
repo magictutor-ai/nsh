@@ -170,6 +170,13 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         self.node.with_untracked::<T, R>("a prop", f)
     }
 
+    // MagicTutor fork: 区分 Prop 是否绑定了响应式数据源（Signal/Memo/闭包）而非静态值；退场条件：上游 Prop 原生提供 is_bound() 后可移除。
+    /// Whether this prop was passed a reactive binding (signal / memo / closure)
+    /// rather than a static or default value.
+    pub fn is_bound(&self) -> bool {
+        matches!(self.origin, Origin::Bound | Origin::Held(Some(_)))
+    }
+
     /// Updates the instance's prop from its live parent binding and returns
     /// the value without subscribing.
     #[doc(hidden)]

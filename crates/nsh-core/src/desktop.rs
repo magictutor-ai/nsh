@@ -1311,6 +1311,12 @@ impl MenuRole {
 /// window and what is the app's: menus, the tray, global shortcuts).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesktopCommand {
+    // MagicTutor fork: 通知 macOS 平台应用内分栏拖宽期间进入/退出交互式 live resize，推迟离屏视图几何提交以保 120Hz（桌面专属，移动端忽略）；退场条件：上游支持应用内交互式 resize 节流命令后可移除。
+    /// Starts or ends an interactive resize of the window's content
+    /// (a panel divider dragged inside it, not the window's own edge).
+    /// macOS defers the frames of off-screen views until the resize ends,
+    /// as it does for a window's live resize. Other platforms ignore it.
+    SetLiveResize(bool),
     /// Shows the dialog root the command is addressed to in a window of its
     /// own, until the node is removed. Sent before the node is inserted; a
     /// platform without windows of its own ignores it (the runtime does not

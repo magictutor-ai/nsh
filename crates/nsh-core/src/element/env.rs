@@ -37,6 +37,13 @@ pub struct Environment {
     pub font_scale: f32,
     /// Less motion asked for.
     pub reduce_motion: bool,
+    // MagicTutor fork: 透传系统三项无障碍偏好（全四端一等支持）；退场条件：上游原生包含后可移除。
+    /// Higher visual contrast asked for.
+    pub increase_contrast: bool,
+    /// Reduced translucency asked for.
+    pub reduce_transparency: bool,
+    /// State should not rely on color alone.
+    pub differentiate_without_color: bool,
     /// A screen reader runs.
     pub screen_reader: bool,
     /// The platform's screen readers follow active descendants
@@ -91,6 +98,10 @@ pub struct Environment {
     /// The platform renders canvas drawings offscreen into images
     /// ([`crate::platform::Environment::canvas_render`]).
     pub canvas_render: bool,
+    // MagicTutor fork: 标记平台支持 ElementRef::capture_rgba 离屏视图子树光栅化（全四端一等支持）；退场条件：上游原生提供后可移除。
+    /// The platform rasterizes a mounted view subtree offscreen into premultiplied RGBA
+    /// ([`crate::platform::Environment::view_capture`]).
+    pub view_capture: bool,
     /// The platform opens the app's page in the system's settings
     /// ([`crate::platform::Environment::app_settings`]).
     pub app_settings: bool,
@@ -157,6 +168,9 @@ impl Default for Environment {
             accent_color: None,
             font_scale: 1.0,
             reduce_motion: false,
+            increase_contrast: false,
+            reduce_transparency: false,
+            differentiate_without_color: false,
             screen_reader: false,
             reads_active_descendants: false,
             keyboard_cues: None,
@@ -177,6 +191,7 @@ impl Default for Environment {
             screen_color: false,
             clipboard_write_result: false,
             canvas_render: false,
+            view_capture: false,
             app_settings: false,
             scheme_links: true,
             file_requests: false,

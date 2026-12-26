@@ -845,6 +845,11 @@ impl<M: TextEngine> Core<M> {
                 && branch != state.branch
                 && self.has_shared_ends();
             let flipping = std::mem::replace(&mut self.components.flipping, flip);
+            // MagicTutor fork: 嵌套在 Slot Fill 内的动态区域（when/dynamic/each）继承所属 fill，避免刷新时退回普通 children；退场条件：上游在区域更新时原生保留并恢复 components.filling 后可移除。
+            let prev_filling = std::mem::replace(
+                &mut self.components.filling,
+                state.fill.map(|name| (parent, name)),
+            );
             let matched = if stay == 0 {
                 self.match_children(parent, children, new, host, &mut inst)
             } else {
@@ -853,6 +858,7 @@ impl<M: TextEngine> Core<M> {
                 children.extend(rest);
                 (children, placeholder.map(|at| at + stay))
             };
+            self.components.filling = prev_filling;
             self.components.flipping = flipping;
             matched
         };

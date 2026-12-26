@@ -75,6 +75,20 @@ pub struct RenderRequest {
     pub format: ImageFormat,
 }
 
+// MagicTutor fork: 供统一 GPU 单 Pass 白板将原生已排版视图子树离屏光栅化为预乘 RGBA8 图块，确保静态态与原生编辑/缩放态 0px 同源一致；退场条件：上游 ElementRef 原生提供离屏子树光栅化 API 后可移除。
+/// A mounted view subtree rasterized offscreen into premultiplied sRGB RGBA8 pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedView {
+    /// Width of the bitmap in pixels.
+    pub width: u32,
+    /// Height of the bitmap in pixels.
+    pub height: u32,
+    /// Pixels per point used for rasterization.
+    pub scale: f32,
+    /// Premultiplied sRGB RGBA8 pixel buffer (`width * height * 4` bytes, top row first).
+    pub rgba_premul: std::sync::Arc<[u8]>,
+}
+
 /// Why a platform rendered no image ([`EventPayload::CanvasImage`](crate::EventPayload::CanvasImage)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

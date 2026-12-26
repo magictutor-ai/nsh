@@ -103,8 +103,28 @@ pub(crate) enum Action {
     /// its failure) resolves the slot.
     Fetch(
         Box<crate::platform::HttpRequest>,
+        Option<usize>,
         AnswerSlot<Result<super::services::HttpResponse, super::services::FetchFailure>>,
     ),
+    // MagicTutor fork: 离屏固有尺寸测量、多格式剪贴板与 WebView PDF 打印动作；退场条件：上游提供对应官方原语后可移除。
+    /// Intrinsic layout measurement at a fixed width.
+    MeasureLayout {
+        width: crate::geometry::Points,
+        owner: super::Owner,
+        build: Box<dyn FnOnce() -> super::AnyElement>,
+        answer: AnswerSlot<Option<Size<crate::geometry::Points>>>,
+    },
+    /// Multi-format clipboard read or write.
+    ClipboardItem(ClipboardItemRequest),
+    /// Writes a PDF of the current web document.
+    WebPrint(
+        NodeId,
+        std::path::PathBuf,
+        crate::webview::PrintOptions,
+        AnswerSlot<Result<u64, String>>,
+    ),
+    /// The web print reached its deadline.
+    WebPrintTimeout(u64),
     /// Reads the system clipboard; the answer resolves the slot.
     ReadClipboard(ClipboardRead),
     /// Runs a function on the platform's main thread, after the commit.
@@ -165,6 +185,13 @@ pub(crate) enum Action {
     RenderCanvas(
         Box<crate::canvas::render::RenderRequest>,
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
+    ),
+    // MagicTutor fork: 离屏视图子树捕获动作（全四端一等支持）；退场条件：上游原生支持后可移除。
+    /// Rasterizes a mounted view subtree offscreen into premultiplied RGBA8 pixels.
+    CaptureView(
+        NodeId,
+        Option<f32>,
+        AnswerSlot<Result<crate::canvas::render::CapturedView, super::JsError>>,
     ),
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
@@ -288,6 +315,12 @@ pub(crate) enum Action {
     /// layout of the commit the action goes out with; the position
     /// resolves the slot.
     MeasureScrollPosition(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>),
+    // MagicTutor fork: 虚拟列表行主轴范围测量动作；退场条件：上游提供官方行范围查询 API 后可移除。
+    MeasureListRow(
+        NodeId,
+        u32,
+        AnswerSlot<Option<std::ops::Range<crate::geometry::Points>>>,
+    ),
     /// Evaluates a web view's script within a timeout, with its answer
     /// kept by the core.
     Evaluate(
@@ -300,6 +333,8 @@ pub(crate) enum Action {
     WebEvaluationTimeout(u32),
     /// An offscreen canvas render's deadline passed.
     CanvasRenderTimeout(u32),
+    /// An offscreen view capture's deadline passed.
+    ViewCaptureTimeout(u32),
     /// How long the node's transitions run with the styles of the commit
     /// the action goes out with; the time resolves the slot.
     TransitionTime(NodeId, AnswerSlot<std::time::Duration>),
@@ -411,6 +446,17 @@ impl FileAnswer {
             }),
         }
     }
+}
+
+pub(crate) enum ClipboardItemRequest {
+    Read(
+        Vec<String>,
+        AnswerSlot<Result<Option<crate::clipboard::ClipboardItem>, String>>,
+    ),
+    Write(
+        crate::clipboard::ClipboardItem,
+        AnswerSlot<Result<(), String>>,
+    ),
 }
 
 /// A clipboard read waiting for the platform's answer.

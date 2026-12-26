@@ -40,6 +40,8 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+// MagicTutor fork: 暴露端到端输入延迟追踪模块；退场条件：上游原生提供输入追踪后可移除。
+pub mod input_trace;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
@@ -195,10 +197,10 @@ pub use crate::{
         WorkCounts, set_part_requester,
     },
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipPath, ColorStop, Cursor, Effects,
-        Filter, Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation,
-        Keyframes, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
-        MacOsViewProps, Outline, Transition, TransitionProps, WindowsBackdrop,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipPath, ColorStop, Cursor,
+        CursorImage, Effects, Filter, Glass, GlassEffect, Gradient, GradientKind, GradientSize,
+        KeyframeAnimation, Keyframes, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
+        MacOsBackdropState, MacOsViewProps, Outline, Transition, TransitionProps, WindowsBackdrop,
         WindowsBackdropMaterial, WindowsViewProps, blur_radius, compose_color_matrices,
     },
     geometry::{Bounds, Corners, Edges, Point, Points, Size},
@@ -224,7 +226,8 @@ pub use crate::{
         ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting, SharedResize, SheetDetent,
         SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle, SubmitBehavior, Tag,
         TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback, Viewability, WebElement,
-        WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, dialog_default_button,
+        WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, WheelPhase,
+        dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -246,8 +249,8 @@ pub use crate::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
         ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
-        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
-        font_family, keep_font,
+        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, TextVisualCluster,
+        font_data, font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,

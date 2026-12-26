@@ -106,6 +106,10 @@ pub enum AccessibilityRole {
     /// A column's header cell.
     #[prop(rename = "columnheader")]
     ColumnHeader,
+    // MagicTutor fork: 补充行标题单元格无障碍角色；退场条件：上游 AccessibilityRole 原生支持 RowHeader 后可移除。
+    /// A row's header cell.
+    #[prop(rename = "rowheader")]
+    RowHeader,
     /// A group of a table's rows: its header, body or footer.
     #[prop(rename = "rowgroup")]
     RowGroup,

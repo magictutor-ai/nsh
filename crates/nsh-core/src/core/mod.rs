@@ -54,6 +54,7 @@ mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
+mod web_print;
 mod windows;
 use self::{helpers::*, text_measure::*};
 
@@ -1113,6 +1114,8 @@ struct Rare {
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
+    // MagicTutor fork: 保存文本节点的输入诊断印记（放 Rare 避免膨胀 Node 体积超过 320B 门禁）；退场条件：上游支持文本输入溯源印记后可移除。
+    text_content_stamp: Option<crate::input_trace::ContentStamp>,
     /// The style JS set, for kinds whose taffy style is derived from it
     /// and views made overlays by `position: fixed`; for a span, which has
     /// no layout node, what a layout node takes when it is a block again.
@@ -1184,6 +1187,7 @@ impl Default for Rare {
             windows_backdrop: None,
             attached: Vec::new(),
             paragraph: Paragraph::default(),
+            text_content_stamp: None,
             base_layout: None,
             ranked_children: Vec::new(),
             ranked_ordered: true,
@@ -1286,6 +1290,8 @@ impl Node {
         if !self.pan_enabled {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
+            // MagicTutor fork: 禁用 pan 时一并屏蔽连续 PanMove 事件；退场条件：上游原生支持 PanMove 后可移除。
+            events.set(EventKind::PanMove, false);
         }
         if self
             .root
@@ -1351,7 +1357,8 @@ impl Node {
         style.windows_backdrop = self.rare().windows_backdrop;
         // A list in its parent's viewport is a plain view clipping its
         // cells (a scroll view clips its content).
-        if self.list.as_ref().is_some_and(|l| l.parent) {
+        // MagicTutor fork: 允许父视口虚拟列表通过 overflow_visible 关闭行裁剪，使侧边栏/槽区控件可绘制到列表边界之外；退场条件：上游 VirtualList 原生支持 overflow_visible 后可移除。
+        if self.list.as_ref().is_some_and(|l| l.parent && l.clip_rows) {
             style.overflow_hidden = true;
         }
         if self.spare || self.hidden_in_text {
@@ -2371,11 +2378,13 @@ pub struct Core<M: TextEngine> {
     layout_animation: Option<LayoutAnimation>,
     /// Nodes whose change animates the frames it moves in the next commit,
     /// or their own frame alone when true (`layout_scope.rs`).
-    scoped_layout: Vec<(NodeId, crate::LayoutTransition, bool)>,
+    scoped_layout: Vec<(NodeId, LayoutAnimation, bool)>,
     /// Nodes that changed size while `scoped_layout` waits.
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    // MagicTutor fork: 暂存局部布局作用域下被移除节点的原父节点，供 split_scoped_frames 派发 delete 退场动画；退场条件：上游原生支持局部 delete 作用域。
+    removed_parents: Vec<(NodeId, Key)>,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).

@@ -980,6 +980,7 @@ impl<M: TextEngine> Core<M> {
                 && !self.nodes[key as usize].is_overlay()
             {
                 self.mount.push(MountItem::Remove { id });
+                self.note_removed(id, parent);
                 self.note_restructured(parent);
             }
         }
@@ -1138,6 +1139,8 @@ impl<M: TextEngine> Core<M> {
             run.block = NO_KEY;
         }
         self.cancel_web_evaluations(id);
+        // MagicTutor fork: 节点卸载时取消未完成的 WebView PDF 打印/导出会话并清理临时文件；退场条件：上游 WebView 原生集成 PDF 导出生命周期管理后可移除。
+        self.cancel_web_prints(id);
         self.webview_released(id);
         if key == self.root {
             return Ok(());

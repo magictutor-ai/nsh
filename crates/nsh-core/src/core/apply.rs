@@ -528,14 +528,17 @@ impl<M: TextEngine> Core<M> {
                 self.layout_animation = Some(animation);
                 Ok(())
             }
-            // Sent to a node: the frames its change moves.
+            // Sent to a node: scoped layout animation for its subtree (and moved frames).
             Op::Command {
                 id,
                 command: Command::LayoutAnimation(animation),
             } => {
                 self.key(id)?;
-                if let Some(transition) = animation.update {
-                    self.scope_layout_animation(id, transition);
+                if animation.create.is_some()
+                    || animation.update.is_some()
+                    || animation.delete.is_some()
+                {
+                    self.scope_layout_animation(id, animation);
                 }
                 Ok(())
             }
@@ -613,6 +616,16 @@ impl<M: TextEngine> Core<M> {
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
                 }
+                // MagicTutor fork: 组件封装节点作为其根视图的别名时，将键盘与无障碍焦点命令透传至实际原生视图，避免 ref 聚焦失效；退场条件：上游焦点命令原生解引用组件别名后可移除。
+                let id = if matches!(
+                    command,
+                    Command::Focus | Command::Blur | Command::AccessibilityFocus
+                ) {
+                    let root = self.base_of(id);
+                    self.native_id(root)
+                } else {
+                    id
+                };
                 self.commands.push((id, command));
                 Ok(())
             }

@@ -137,8 +137,11 @@ impl<M: TextEngine> Core<M> {
             let event = self.responder_event_now(about, touch);
             for host in self.touch_hosts(id).into_iter().flatten() {
                 let target = (id, host);
+                let target_idx = path.iter().position(|&item| item == target).unwrap_or(0);
+                let target_order = self.max_order_in_path(&path[..target_idx]);
                 if responder != Some(target)
-                    && let Some(block) = self.claims(target, ClaimPhase::Pan, false, event)
+                    && let Some(block) =
+                        self.claims(target, ClaimPhase::Pan, false, event, target_order)
                 {
                     self.take_over(target, block, responder, about, touch);
                     break;
@@ -241,18 +244,21 @@ impl<M: TextEngine> Core<M> {
                 from += at + 1;
             }
         }
-        let asked = &path[from.min(path.len())..];
+        let start_idx = from.min(path.len());
+        let asked = &path[start_idx..];
         let event = self.responder_event_now(about, touch);
         let mut wanting = None;
-        for &id in asked.iter().rev() {
-            if let Some(block) = self.claims(id, phase, true, event) {
+        for (offset, &id) in asked.iter().enumerate().rev() {
+            let target_order = self.max_order_in_path(&path[..start_idx + offset]);
+            if let Some(block) = self.claims(id, phase, true, event, target_order) {
                 wanting = Some((id, block));
                 break;
             }
         }
         if wanting.is_none() {
-            for &id in asked {
-                if let Some(block) = self.claims(id, phase, false, event) {
+            for (offset, &id) in asked.iter().enumerate() {
+                let target_order = self.max_order_in_path(&path[..start_idx + offset]);
+                if let Some(block) = self.claims(id, phase, false, event, target_order) {
                     wanting = Some((id, block));
                     break;
                 }
@@ -296,6 +302,25 @@ impl<M: TextEngine> Core<M> {
         self.grant(wanting, block, about, touch);
     }
 
+    // MagicTutor fork: 按命中后代链路最高 InteractionOrder 仲裁祖先捕获优先级（全四端一等支持）；退场条件：上游 Responder 协商原生支持层级优先级仲裁后可移除。
+    /// Highest [`crate::element::InteractionOrder`] declared along `descendants`,
+    /// defaulting to [`crate::element::InteractionOrder::DEFAULT`] when none is set.
+    fn max_order_in_path(
+        &self,
+        descendants: &[(NodeId, NodeId)],
+    ) -> crate::element::InteractionOrder {
+        let mut max_order: Option<crate::element::InteractionOrder> = None;
+        for &(id, host) in descendants {
+            if let Some(order) = self.responder_el(host, id).and_then(|el| el.order) {
+                max_order = Some(match max_order {
+                    Some(prev) => prev.max(order),
+                    None => order,
+                });
+            }
+        }
+        max_order.unwrap_or(crate::element::InteractionOrder::DEFAULT)
+    }
+
     /// Whether node `id` claims the touches in `phase` (its claims of that
     /// kind, in order): with whether it blocks native scroll views. An
     /// element waiting for its pan ([`crate::element::TouchClaim::on_pan`]) only
@@ -306,6 +331,7 @@ impl<M: TextEngine> Core<M> {
         phase: ClaimPhase,
         capture: bool,
         event: ResponderEvent,
+        target_order: crate::element::InteractionOrder,
     ) -> Option<bool> {
         let el = self.responder_el(host, id)?;
         let gated = el.claims.iter().any(|c| c.phase == ClaimPhase::Pan);
@@ -317,10 +343,13 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .filter(|c| c.phase == phase && (gated || c.capture == capture))
         {
+            if target_order > claim.order {
+                continue;
+            }
             match &claim.ask {
                 None => return Some(claim.block_native),
                 Some(ask) => {
-                    let request = ClaimRequest::new(event);
+                    let request = ClaimRequest::new(event, target_order);
                     self.run_listener(host, ask, &request);
                     if request.claimed() {
                         return Some(claim.block_native);

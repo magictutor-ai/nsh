@@ -1510,6 +1510,33 @@ impl Default for Outline {
     }
 }
 
+// MagicTutor fork: 自定义静态 PNG 图像光标描述（桌面专属，移动端回退 crosshair）；退场条件：上游 Cursor 原生支持自定义图像光标后可移除。
+/// A static PNG cursor with its size and hotspot in logical points.
+pub struct CursorImage {
+    /// Diagnostic name for this asset.
+    pub name: &'static str,
+    /// PNG bytes, which may be supplied at a higher density than the logical size.
+    pub png: &'static [u8],
+    /// Logical width and height.
+    pub size: [u16; 2],
+    /// The active point measured from the image's top left.
+    pub hotspot: [f32; 2],
+}
+
+impl std::fmt::Debug for CursorImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl PartialEq for CursorImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for CursorImage {}
+
 /// The pointer's look over a view (`cursor`; iPad, Mac Catalyst and
 /// Android with a mouse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1559,6 +1586,9 @@ pub enum Cursor {
     SeResize,
     /// Move the southwest corner (`sw-resize`).
     SwResize,
+    // MagicTutor fork: 支持自定义应用图像光标（如阅读器画笔/橡皮擦/激光笔工具光标，桌面专属、移动端显式降级 crosshair）；退场条件：上游 Cursor 原生支持自定义图像光标后可移除。
+    /// An application image, with a crosshair fallback on unsupported platforms.
+    Image(&'static CursorImage),
 }
 
 impl Cursor {
@@ -1572,7 +1602,7 @@ impl Cursor {
             Cursor::Wait => "wait",
             Cursor::Progress => "progress",
             Cursor::Help => "help",
-            Cursor::Crosshair => "crosshair",
+            Cursor::Crosshair | Cursor::Image(_) => "crosshair",
             Cursor::Move => "move",
             Cursor::Grab => "grab",
             Cursor::Grabbing => "grabbing",

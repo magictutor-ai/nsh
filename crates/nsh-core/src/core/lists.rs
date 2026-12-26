@@ -972,6 +972,13 @@ impl<M: TextEngine> Core<M> {
             if outer_to.is_some() {
                 self.ask_outer(o.view, outer_to, 0.0);
             }
+            // MagicTutor fork: 非裁剪父视口列表的行单元格为独立布局根，行定位后需向上刷新命中溢出范围，确保槽区/外伸控件可交互；退场条件：上游父视口列表原生支持 overflow_visible 命中溢出传播后可移除。
+            if self.nodes[key as usize].open_parent_list() {
+                let mut ancestor = key;
+                while ancestor != NO_KEY && self.update_overflow(ancestor) {
+                    ancestor = self.nodes[ancestor as usize].parent;
+                }
+            }
             self.sync_spacer(key, false);
             return;
         }

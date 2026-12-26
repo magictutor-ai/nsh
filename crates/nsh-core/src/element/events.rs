@@ -25,6 +25,9 @@ pub struct FileDropEvent {
     /// mouse event's `page_position` (TS: `pagePosition`): on AppKit, GTK,
     /// Win32, iOS, Android and the Web; `None` on the GPUI backend.
     pub page_position: Option<Point<Points>>,
+    // MagicTutor fork: 接收视图局部坐标（逆变换后），供画布/阅读器拖放精确定位；退场条件：上游 FileDropEvent 原生提供局部坐标后可移除。
+    /// Where the files were let go in the receiving view, when the backend can locate it.
+    pub position: Option<Point<Points>>,
     /// The dropped regular files with their contents, on backends that hand
     /// over contents instead of paths (the Web, and on macOS files a drag
     /// only promises, such as an image out of a browser's page; `uris` is
@@ -51,6 +54,31 @@ pub struct FileDragEvent {
     pub mime_types: Vec<String>,
     /// The web links offered, as [`FileDropEvent::links`].
     pub links: Vec<String>,
+}
+
+// MagicTutor fork: 桌面文件拖拽悬停移动事件载荷；退场条件：上游原生提供 FileDragMoveEvent 后可移除。
+/// A local file drag moved within a drop destination. A move carries only
+/// geometry; its offered files are reported on entry and again on drop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileDragMoveEvent {
+    /// Where the files are held, in the window's coordinates.
+    pub page_position: Point<Points>,
+    /// Where the files are held in the receiving view, with transforms undone.
+    pub position: Point<Points>,
+}
+
+pub(crate) fn file_drag_move(payload: &EventPayload) -> Option<Cow<'_, FileDragMoveEvent>> {
+    let EventPayload::FileDragMove {
+        page_position,
+        position,
+    } = *payload
+    else {
+        return None;
+    };
+    Some(Cow::Owned(FileDragMoveEvent {
+        page_position,
+        position,
+    }))
 }
 
 /// The MIME types of the files `uris` name, in their order.
@@ -122,6 +150,11 @@ pub struct PanEvent {
 pub struct GestureEvent<T = f32> {
     /// The scale (pinches) or the rotation (rotations).
     pub value: T,
+    // MagicTutor fork: 补充窗口坐标锚点与取消标记，支持连续双指缩放以锚点为中心缩放（全四端一等支持）；退场条件：上游 GestureEvent 原生携带 page_position/cancelled 后可移除。
+    /// Pointer / centroid in window logical points; None on unsupported backends.
+    pub page_position: Option<Point<Points>>,
+    /// Whether the system cancelled the transform.
+    pub cancelled: bool,
     /// Per second.
     pub velocity: f32,
 }
@@ -411,6 +444,9 @@ pub struct OverlayPosition {
     pub bounds: Bounds<Points>,
     /// The room on that side, inside the safe area less the margin.
     pub available: Size<Points>,
+    // MagicTutor fork: 回传 Overlay 锚点在根视图中的视觉包围盒，供箭头/指示器对齐；退场条件：上游 OverlayPosition 原生携带 anchor 后可移除。
+    /// The anchor's frame in the root view.
+    pub anchor: Bounds<Points>,
 }
 
 /// Why a hint asks to show or hide (`Overlay::on_hint_show` /
@@ -561,6 +597,7 @@ pub(crate) fn overlay_position(p: &EventPayload) -> Option<Cow<'_, OverlayPositi
         placement,
         bounds: bounds_field(p, "bounds"),
         available: size_field(p, "available"),
+        anchor: bounds_field(p, "anchor"),
     }))
 }
 
@@ -763,6 +800,11 @@ pub(crate) fn pan(p: &EventPayload) -> Option<Cow<'_, PanEvent>> {
 pub(crate) fn pinch(p: &EventPayload) -> Option<Cow<'_, GestureEvent>> {
     Some(Cow::Owned(GestureEvent {
         value: number(p, "scale"),
+        page_position: field(p, "pagePosition").and_then(|v| match v {
+            PayloadValue::Point(p) => Some(*p),
+            _ => None,
+        }),
+        cancelled: flag(p, "cancelled"),
         velocity: number(p, "velocity"),
     }))
 }
@@ -770,6 +812,11 @@ pub(crate) fn pinch(p: &EventPayload) -> Option<Cow<'_, GestureEvent>> {
 pub(crate) fn rotation(p: &EventPayload) -> Option<Cow<'_, GestureEvent<Radians>>> {
     Some(Cow::Owned(GestureEvent {
         value: Radians(number(p, "rotation")),
+        page_position: field(p, "pagePosition").and_then(|v| match v {
+            PayloadValue::Point(p) => Some(*p),
+            _ => None,
+        }),
+        cancelled: flag(p, "cancelled"),
         velocity: number(p, "velocity"),
     }))
 }
@@ -899,16 +946,19 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: None,
+            position: None,
             files: Vec::new(),
             links: Vec::new(),
         })),
         EventPayload::FileDropAt {
             uris,
             page_position,
+            position,
         } => Some(Cow::Owned(FileDropEvent {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: Some(*page_position),
+            position: *position,
             files: Vec::new(),
             links: Vec::new(),
         })),
@@ -916,6 +966,7 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             uris: c.uris.clone(),
             mime_types: content_mime_types(c),
             page_position: c.page_position,
+            position: None,
             files: c.files.clone(),
             links: c.links.clone(),
         })),
@@ -990,6 +1041,7 @@ mod tests {
         let at = EventPayload::FileDropAt {
             uris: uris.clone(),
             page_position: point(Points(3.0), Points(4.0)),
+            position: None,
         };
         let drop = super::file_drop(&at).unwrap();
         assert_eq!(drop.mime_types, types);

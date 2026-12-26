@@ -384,6 +384,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = AttributedText {
             paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
+            content_stamp: node.rare().text_content_stamp,
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
             locale: Some(self.components.shaping_locale),
@@ -697,6 +698,7 @@ impl<M: TextEngine> Core<M> {
                         out.test_ids.push(crate::text::SpanTestId {
                             start,
                             end: out.len_utf16(),
+                            node: child.id,
                             test_id,
                         });
                     }

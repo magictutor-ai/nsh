@@ -73,6 +73,110 @@ const THUMB_GRAB: f32 = 12.0;
 /// ...and how far past its ends.
 const THUMB_SLOP: f32 = 4.0;
 
+// MagicTutor fork: 流式内容追底（ChaseEnd）临界阻尼软弹簧物理参数与步进函数（CP-2 替换为上游 List::follow_end_animated 前暂保留）；退场条件：CP-2 完成业务侧向 follow_end_animated 迁移后可整体移除。
+/// Critically-damped soft spring angular frequency (rad/s) for `ChaseEnd`,
+/// tuned slightly softer (`omega = 7.5, zeta = 1.0`, settling ~400ms) so
+/// 200–300ms streaming bursts blend continuously without stop-go pulsing.
+pub const CHASE_END_OMEGA: f32 = 7.5;
+/// Critically-damped ratio for `ChaseEnd` (zero overshoot).
+pub const CHASE_END_ZETA: f32 = 1.0;
+/// Distance threshold (points) below which `ChaseEnd` snaps to rest.
+pub const CHASE_END_THRESHOLD: f32 = 0.05;
+/// Grace window (ms) to hold steady when streaming content briefly shrinks
+/// (e.g. closing a LaTeX block or table) to prevent backward reversals.
+pub const CHASE_END_SHRINK_HOLD_MS: f64 = 450.0;
+/// Stick-to-end tolerance (points) for continuing `ChaseEnd` on content growth.
+pub const CHASE_END_STICK_TOLERANCE: f32 = 2.5;
+
+/// Result of advancing a `ChaseEnd` soft spring by one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChaseEndStep {
+    /// Hold steady during the shrink-grace window without reversing backward.
+    Hold {
+        /// Timestamp (ms) when the shrink hold began.
+        shrink_since: f64,
+    },
+    /// Advance smoothly to `pos` with updated velocity `vel` (points/s).
+    Move {
+        /// Next scalar scroll offset along the main axis.
+        pos: f32,
+        /// Updated spring velocity (points/s).
+        vel: f32,
+        /// Active shrink-hold start timestamp (ms), if settling back after grace.
+        shrink_since: Option<f64>,
+    },
+    /// Settled within [`CHASE_END_THRESHOLD`] of `target`.
+    Settled {
+        /// Final scalar scroll offset along the main axis.
+        pos: f32,
+    },
+}
+
+/// Advances a critically-damped `ChaseEnd` soft spring by one frame.
+///
+/// Shared cross-platform physics used by `nsh-core::scroll` (Windows, Linux,
+/// GPUI, TUI, headless testing) and platform-native scroll hosts (macOS).
+pub fn step_chase_end(
+    cur: f32,
+    target: f32,
+    min_bound: f32,
+    vel: f32,
+    last_ms: f64,
+    now_ms: f64,
+    shrink_since: Option<f64>,
+) -> ChaseEndStep {
+    if cur > target + 0.5 {
+        let since = shrink_since.unwrap_or(now_ms);
+        if now_ms - since < CHASE_END_SHRINK_HOLD_MS {
+            return ChaseEndStep::Hold {
+                shrink_since: since,
+            };
+        }
+        let h = ((now_ms - last_ms) / 1000.0).clamp(0.001, 0.05) as f32;
+        let k = CHASE_END_OMEGA * CHASE_END_OMEGA;
+        let d = 2.0 * CHASE_END_ZETA * CHASE_END_OMEGA;
+        let gamma = 1.0 / (h * (d + h * k));
+        let bias = h * k * gamma * (cur - target);
+        let impulse = -(vel + bias) / (1.0 + gamma);
+        let next_vel = vel + impulse;
+        let next_raw = cur + h * next_vel;
+        if (next_raw - target).abs() <= CHASE_END_THRESHOLD {
+            ChaseEndStep::Settled { pos: target }
+        } else {
+            ChaseEndStep::Move {
+                pos: next_raw.clamp(min_bound, cur),
+                vel: next_vel,
+                shrink_since: Some(since),
+            }
+        }
+    } else {
+        let h = ((now_ms - last_ms) / 1000.0).clamp(0.001, 0.05) as f32;
+        let k = CHASE_END_OMEGA * CHASE_END_OMEGA;
+        let d = 2.0 * CHASE_END_ZETA * CHASE_END_OMEGA;
+        let gamma = 1.0 / (h * (d + h * k));
+        let bias = h * k * gamma * (cur - target);
+        let impulse = -(vel + bias) / (1.0 + gamma);
+        let raw_vel = vel + impulse;
+        const MAX_UPWARD_ACCEL: f32 = 1200.0;
+        const MAX_CHASE_VEL: f32 = 900.0;
+        let next_vel = if raw_vel > vel {
+            raw_vel.min(vel + MAX_UPWARD_ACCEL * h).min(MAX_CHASE_VEL)
+        } else {
+            raw_vel.min(MAX_CHASE_VEL)
+        };
+        let next_raw = cur + h * next_vel;
+        if (next_raw - target).abs() <= CHASE_END_THRESHOLD {
+            ChaseEndStep::Settled { pos: target }
+        } else {
+            ChaseEndStep::Move {
+                pos: next_raw.clamp(min_bound, target),
+                vel: next_vel,
+                shrink_since: None,
+            }
+        }
+    }
+}
+
 /// A scroll offset, a move or a velocity (points, or points per ms) along
 /// both axes. Scroll views move along their main axis, the other staying
 /// 0; zoomable ones along both.
@@ -177,6 +281,15 @@ enum Phase {
         momentum: bool,
         end: bool,
     },
+    // MagicTutor fork: 流式内容追底阶段（CP-2 替换前暂保留）；退场条件：业务迁至 List::follow_end_animated 后移除。
+    /// Critically-damped soft spring chasing the live end of growing content
+    /// (streaming auto-scroll), with a shrink-hold grace window to avoid
+    /// backward reversals when blocks briefly contract.
+    ChaseEnd {
+        last: f64,
+        vel: f32,
+        shrink_since: Option<f64>,
+    },
     /// An eased zoom from `from` to `to`, started at `start` (ms), the
     /// content point (unzoomed) at viewport point `at` moving from `from_c`
     /// to `to_c` meanwhile: `zoomTo`, or a pinch springing back within the
@@ -228,6 +341,10 @@ pub struct Live {
     reported_zoom: f32,
     /// The zoom changed since the view was last moved.
     rezoomed: bool,
+    // MagicTutor fork: 仅由动画 ScrollToEnd 激活、用户任意滚动/打断时清除的贴底状态（CP-2 替换前暂保留）；退场条件：业务迁至 follow_end_animated 后移除。
+    /// Opt-in stick-to-end state armed only by `Command::ScrollToEnd { animated: true }`
+    /// and cleared on any user scroll/interrupt so non-streaming views do not auto-chase on resize.
+    sticky_end: bool,
 }
 
 /// Scroll position and extent of a scroll view.
@@ -1135,6 +1252,7 @@ fn interrupt(host: &impl ScrollHost) {
         phase(host),
         Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
     );
+    host.scroll_mut(|s, _| s.live.sticky_end = false);
     set_phase(host, Phase::Idle);
     if momentum {
         emit(host, EventKind::MomentumEnd);
@@ -1146,6 +1264,17 @@ fn interrupt(host: &impl ScrollHost) {
 /// Moves the offset to `to` (not clamped: drags rubber band) and updates
 /// everything that follows it (and a zoom changed since the last move).
 fn moved_to(host: &impl ScrollHost, to: Offset) {
+    moved_to_impl(host, to, true);
+}
+
+// MagicTutor fork: 流式追底静默移动，不闪烁滚动条指示器（CP-2 替换前暂保留）；退场条件：业务迁至 follow_end_animated 后移除。
+/// Same as [`moved_to`], without flashing the scroll indicator (used by
+/// streaming `ChaseEnd` auto-scroll).
+fn moved_to_quiet(host: &impl ScrollHost, to: Offset) {
+    moved_to_impl(host, to, false);
+}
+
+fn moved_to_impl(host: &impl ScrollHost, to: Offset, flash_indicator: bool) {
     let moved = host.scroll_mut(|s, size| {
         let rezoomed = std::mem::take(&mut s.live.rezoomed);
         if s.pos() == to && !rezoomed {
@@ -1162,7 +1291,7 @@ fn moved_to(host: &impl ScrollHost, to: Offset) {
                 s.live.spin = Radians(0.0);
             }
         }
-        if s.indicator {
+        if s.indicator && flash_indicator && !matches!(s.live.phase, Phase::ChaseEnd { .. }) {
             s.live.shown = host.now();
             s.live.alpha = 1.0;
             s.live.dark = host.dark();
@@ -1443,6 +1572,7 @@ pub fn deadline(host: &impl ScrollHost, now: f64) -> Option<f64> {
         | Phase::Zoom {
             start, duration, ..
         } => start + duration,
+        Phase::ChaseEnd { last, .. } => last + 2000.0,
         Phase::Wheel {
             last,
             gesture: false,
@@ -1561,6 +1691,47 @@ fn tick(host: &impl ScrollHost, now: f64) -> Left {
                     emit(host, EventKind::MomentumEnd);
                 }
                 if end {
+                    emit(host, EventKind::ScrollEnd);
+                }
+            }
+        }
+        Phase::ChaseEnd {
+            last,
+            vel,
+            shrink_since,
+        } => {
+            let horizontal = host.scroll(|s, _| s.horizontal).unwrap_or(false);
+            let hi = max.along(horizontal).max(min.along(horizontal));
+            let cur = pos.along(horizontal);
+            match step_chase_end(cur, hi, min.along(horizontal), vel, last, now, shrink_since) {
+                ChaseEndStep::Hold { shrink_since } => {
+                    set_phase(
+                        host,
+                        Phase::ChaseEnd {
+                            last: now,
+                            vel: 0.0,
+                            shrink_since: Some(shrink_since),
+                        },
+                    );
+                }
+                ChaseEndStep::Move {
+                    pos: next_scalar,
+                    vel: next_vel,
+                    shrink_since,
+                } => {
+                    moved_to_quiet(host, pos.with(horizontal, next_scalar));
+                    set_phase(
+                        host,
+                        Phase::ChaseEnd {
+                            last: now,
+                            vel: next_vel,
+                            shrink_since,
+                        },
+                    );
+                }
+                ChaseEndStep::Settled { pos: final_scalar } => {
+                    moved_to_quiet(host, pos.with(horizontal, final_scalar));
+                    set_phase(host, Phase::Idle);
                     emit(host, EventKind::ScrollEnd);
                 }
             }
@@ -1726,9 +1897,33 @@ pub fn config(
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
 /// the visible content in place) is applied.
 pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some(zooms) = host.scroll_mut(|s, _| {
+    // MagicTutor fork: 内容增长或短暂收缩时在贴底状态下续接 ChaseEnd（CP-2 替换前暂保留）；退场条件：业务迁至 follow_end_animated 后移除。
+    let now = host.now();
+    let Some((zooms, continue_chase)) = host.scroll_mut(|s, size| {
+        let horizontal = s.horizontal;
+        let old_p = s.pos().along(horizontal);
+        let was_chasing = matches!(s.live.phase, Phase::ChaseEnd { .. });
+        let was_idle = matches!(s.live.phase, Phase::Idle);
+        let (old_min, old_max) = s.range(size);
+        let old_hi = old_max.along(horizontal).max(old_min.along(horizontal));
+        let was_at_end = s.live.sticky_end
+            && old_hi > 0.5
+            && (old_hi - old_p).abs() <= CHASE_END_STICK_TOLERANCE;
+
         s.content = content;
-        s.zooms()
+        let (_, (min, max)) = (s.pos(), s.range(size));
+        let new_hi = max.along(horizontal).max(min.along(horizontal));
+        let grew = new_hi > old_hi + 0.5;
+        let shrunk_at_end = new_hi < old_hi - 0.5 && was_at_end && was_idle;
+        let continue_chase = (grew && (was_chasing || (was_at_end && was_idle))) || shrunk_at_end;
+        if continue_chase && !was_chasing {
+            s.live.phase = Phase::ChaseEnd {
+                last: now,
+                vel: 0.0,
+                shrink_since: shrunk_at_end.then_some(now),
+            };
+        }
+        (s.zooms(), continue_chase)
     }) else {
         return;
     };
@@ -1737,6 +1932,9 @@ pub fn content(host: &impl ScrollHost, content: Size<Points>) {
         host.relayout();
     }
     resized(host);
+    if continue_chase {
+        ensure_ticking(host);
+    }
     host.redraw();
 }
 
@@ -1923,6 +2121,25 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     }) else {
         return;
     };
+    // MagicTutor fork: 动画 ScrollToEnd 启动软弹簧追底并激活 sticky_end，非动画 ScrollToEnd 静默跳转不闪滚动条（CP-2 替换前暂保留）；退场条件：业务迁至 follow_end_animated 后移除。
+    if matches!(command, Command::ScrollToEnd { animated: true }) {
+        let already_chasing = matches!(phase(host), Phase::ChaseEnd { .. });
+        if !already_chasing {
+            interrupt(host);
+            host.scroll_mut(|s, _| s.live.sticky_end = true);
+            set_phase(
+                host,
+                Phase::ChaseEnd {
+                    last: host.now(),
+                    vel: 0.0,
+                    shrink_since: None,
+                },
+            );
+        }
+        ensure_ticking(host);
+        report(host);
+        return;
+    }
     interrupt(host);
     if animated {
         animate_to(host, target, ANIMATION, false, true);
@@ -1930,7 +2147,11 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         // A programmatic scroll ends with `onScrollEnd` whether it animates
         // or not, when the offset changed.
         let from = host.scroll(|s, _| s.pos());
-        moved_to(host, target);
+        if matches!(command, Command::ScrollToEnd { .. }) {
+            moved_to_quiet(host, target);
+        } else {
+            moved_to(host, target);
+        }
         if from.is_some_and(|from| from != target) {
             emit(host, EventKind::ScrollEnd);
         }

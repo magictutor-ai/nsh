@@ -392,6 +392,9 @@ pub struct TextSpan {
 /// spans and raw text nodes, flattened into one string with style runs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttributedText {
+    // MagicTutor fork: 透传输入诊断时间戳到文本挂载项，用于 macOS 端到端输入延迟追踪；退场条件：上游文本挂载项原生携带输入溯源印记后可移除。
+    /// Diagnostic provenance carried with the text into its mount item.
+    pub content_stamp: Option<crate::input_trace::ContentStamp>,
     /// The full string.
     pub text: String,
     /// Non-overlapping, sorted style runs covering `text`.
@@ -784,6 +787,9 @@ pub struct SpanTestId {
     pub start: u32,
     /// End offset (UTF-16 units, exclusive).
     pub end: u32,
+    // MagicTutor fork: 记录携带 testID 的嵌套 span 节点 ID，供无障碍与 CUA 精确映射嵌套文本身份；退场条件：上游 SpanTestId 原生携带节点 ID 后可移除。
+    /// The span node carrying this identity.
+    pub node: NodeId,
     /// Its `testID`.
     pub test_id: Arc<str>,
 }
@@ -1369,6 +1375,7 @@ impl AttributedText {
     pub(crate) fn same_but_colors(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
+            content_stamp: _,
             text,
             spans,
             paragraph_strut: _,
@@ -1442,6 +1449,15 @@ impl AttributedText {
         Some(out)
     }
 
+    // MagicTutor fork: 按节点 ID 查询嵌套文本 span 的稳定 testID；退场条件：上游 AttributedText 原生提供按节点查询 span testID 后可移除。
+    /// A nested span's stable identity, when it received a test ID.
+    pub fn span_test_id(&self, node: NodeId) -> Option<&Arc<str>> {
+        self.test_ids
+            .iter()
+            .find(|span| span.node == node)
+            .map(|span| &span.test_id)
+    }
+
     /// Whether the two texts have the same metadata: what
     /// [`Self::rendering_eq`] leaves out (test ids, copy texts, links'
     /// hrefs).
@@ -1449,6 +1465,7 @@ impl AttributedText {
         self.test_ids == other.test_ids
             && self.copy_texts == other.copy_texts
             && self.link_hrefs == other.link_hrefs
+            && self.content_stamp == other.content_stamp
     }
 
     /// Takes `other`'s metadata ([`Self::metadata_eq`]), keeping what is
@@ -1457,6 +1474,7 @@ impl AttributedText {
         self.test_ids = other.test_ids.clone();
         self.copy_texts = other.copy_texts.clone();
         self.link_hrefs = other.link_hrefs.clone();
+        self.content_stamp = other.content_stamp;
     }
 
     /// Equality of the content the platform draws, excluding metadata (test
@@ -1464,6 +1482,7 @@ impl AttributedText {
     pub(crate) fn rendering_eq(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
+            content_stamp: _,
             text,
             spans,
             paragraph_strut: _,
@@ -1928,6 +1947,20 @@ pub struct TextLine {
     pub cap_height: Points,
     /// Height of lowercase letters.
     pub x_height: Points,
+    // MagicTutor fork: 记录双向文本行内字素簇的视觉起止坐标，供光标与选区命中精确计算；退场条件：上游 TextLine 原生暴露双向字素簇视觉边界后可移除。
+    /// Shaped grapheme edges for lines with bidirectional runs.
+    pub visual_clusters: Option<Arc<[TextVisualCluster]>>,
+}
+
+/// Logical grapheme range with its leading and trailing visual coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextVisualCluster {
+    /// UTF-16 code unit range of the grapheme cluster.
+    pub range: Range<u32>,
+    /// Leading visual x-coordinate in points.
+    pub leading: Points,
+    /// Trailing visual x-coordinate in points.
+    pub trailing: Points,
 }
 
 /// What follows a visual line in [`TextGeometry::lines`].

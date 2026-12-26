@@ -604,7 +604,24 @@ impl crate::ops::EventPayload {
                 point(&mut e.position);
                 point(&mut e.page_position);
             }
-            P::FileDropAt { page_position, .. } => point(page_position),
+            P::FileDropAt {
+                page_position,
+                position,
+                ..
+            } => {
+                point(page_position);
+                if let Some(p) = position {
+                    point(p);
+                }
+            }
+            // MagicTutor fork: 按 ui_scale 反缩放 FileDragMove 坐标并透传 ViewCapture；退场条件：上游原生支持后可移除。
+            P::FileDragMove {
+                page_position,
+                position,
+            } => {
+                point(page_position);
+                point(position);
+            }
             P::TextDrop(drop) => point(&mut drop.page_position),
             P::Drag(drag) => {
                 point(&mut drag.position);
@@ -625,6 +642,7 @@ impl crate::ops::EventPayload {
             | P::Window(_)
             | P::FileRequest { .. }
             | P::CanvasImage { .. }
+            | P::ViewCapture { .. }
             | P::Native { .. }
             | P::Json(_) => {}
         }

@@ -175,6 +175,9 @@ pub struct OverlayConfig {
     /// overlay is kept while the overlay keeps its size, so scrolling its
     /// content does not move it. `None`: on a side, as `placement` says.
     pub cover: Option<NodeId>,
+    // MagicTutor fork: 在 Overlay 退场动画期间冻结上次定位原点，避免锚点消失或移动导致退场弹跳；退场条件：上游 OverlayConfig 原生支持 hold_position 后可移除。
+    /// Keep the last placed origin while the overlay's exit runs.
+    pub hold_position: bool,
 }
 
 /// The delay of a hint before it shows (500 ms, as the desktops' tooltips).

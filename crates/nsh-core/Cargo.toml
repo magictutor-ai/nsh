@@ -13,6 +13,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+# MagicTutor fork: 供 core/web_print.rs 创建私有临时目录暂存 WebView PDF 打印结果；退场条件：上游原生提供 WebView PDF 导出后可移除。
+tempfile = "3"
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
 rustc-hash.workspace = true

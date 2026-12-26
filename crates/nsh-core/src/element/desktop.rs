@@ -79,6 +79,15 @@ pub fn title_bar() -> Edges<Points> {
     current_window().title_bar()
 }
 
+// MagicTutor fork: 允许应用内分栏拖宽通知 macOS 宿主进入 live resize 节流模式（桌面专属，移动端显式 no-op）；退场条件：上游提供应用内交互式 resize 标记 API 后可移除。
+/// Marks an in-app drag that resizes a pane as an interactive resize, or
+/// `false` when it ends. macOS defers the frames of off-screen views until
+/// the drag ends, as it does for a window's own live resize; other
+/// platforms have nothing to defer and ignore it.
+pub fn set_live_resize(on: bool) {
+    super::desktop_command(DesktopCommand::SetLiveResize(on));
+}
+
 /// When the menu bar shows on Windows and Linux where the window draws the
 /// application menu as a bar above the app (the GPUI backend):
 /// [`MenuBarMode::Shown`] (the default) always; [`MenuBarMode::AutoHide`]

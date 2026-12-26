@@ -147,6 +147,7 @@ fn a_spans_test_id_is_in_its_blocks_text() {
         [crate::SpanTestId {
             start: 4,
             end: 8,
+            node: 4,
             test_id: "docs".into(),
         }]
     );

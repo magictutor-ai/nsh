@@ -25,6 +25,7 @@ use crate::{
 };
 
 type Slot = AnswerSlot<Result<Vec<u8>, JsError>>;
+type CaptureSlot = AnswerSlot<Result<render::CapturedView, JsError>>;
 
 /// A rendered image as JS gets it: a `Blob` of its type.
 struct ImageBlob(crate::ImageData, &'static str);
@@ -50,15 +51,21 @@ struct Pending {
     _deadline: Task<()>,
 }
 
+struct PendingCapture {
+    answer: CaptureSlot,
+    _deadline: Task<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Renders {
     pending: FxHashMap<u32, Pending>,
+    captures: FxHashMap<u32, PendingCapture>,
 }
 
 impl Renders {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.captures.is_empty()
     }
 }
 
@@ -176,6 +183,80 @@ impl<M: crate::TextEngine> Core<M> {
             pending.answer.borrow_mut().deliver(Err(render::error(
                 codes::TIMED_OUT,
                 "the platform did not render the offscreen canvas in time",
+            )));
+        }
+    }
+
+    // MagicTutor fork: 供统一 GPU 单 Pass 白板通过 ElementRef::capture_rgba 捕获原生已排版视图子树（全四端一等支持）；退场条件：上游原生支持 Command::CaptureView 后可移除。
+    /// Sends a [`Command::CaptureView`] for `node` to the platform; `answer`
+    /// receives premultiplied sRGB RGBA8 pixels or why the capture failed.
+    pub(super) fn start_view_capture(
+        &mut self,
+        node: crate::NodeId,
+        scale: Option<f32>,
+        answer: CaptureSlot,
+    ) {
+        let env = &self.components.environment;
+        if !env.view_capture {
+            answer.borrow_mut().deliver(Err(render::error(
+                codes::UNAVAILABLE,
+                "this platform does not support offscreen view capture",
+            )));
+            return;
+        }
+        let scale = scale.unwrap_or(env.pixel_ratio.max(1.0));
+        if !scale.is_finite() || scale <= 0.0 || scale > 8.0 {
+            answer.borrow_mut().deliver(Err(JsError::Range(format!(
+                "the scale of a view capture must be in (0, 8], got {scale}"
+            ))));
+            return;
+        }
+        if self.components.canvas_renders.captures.len() >= render::MAX_PENDING * 2 {
+            answer.borrow_mut().deliver(Err(render::error(
+                codes::QUOTA_EXCEEDED,
+                "too many offscreen view captures at once",
+            )));
+            return;
+        }
+        let id = next_id();
+        let deadline = task::act_after(
+            &self.components.executor,
+            crate::ROOT_ID,
+            render::TIMEOUT,
+            Action::ViewCaptureTimeout(id),
+        );
+        self.components.canvas_renders.captures.insert(
+            id,
+            PendingCapture {
+                answer,
+                _deadline: deadline,
+            },
+        );
+        self.commands
+            .push((node, Command::CaptureView { id, scale }));
+    }
+
+    /// The platform's reply to a [`Command::CaptureView`].
+    pub(super) fn answer_view_capture(&mut self, payload: &EventPayload) -> bool {
+        let EventPayload::ViewCapture { id, result } = payload else {
+            return false;
+        };
+        if let Some(pending) = self.components.canvas_renders.captures.remove(id) {
+            pending
+                .answer
+                .borrow_mut()
+                .deliver(result.clone().map_err(render::RenderFailure::into_error));
+        }
+        true
+    }
+
+    /// A view capture the platform has not answered in time fails; its late
+    /// answer is dropped.
+    pub(super) fn timeout_view_capture(&mut self, id: u32) {
+        if let Some(pending) = self.components.canvas_renders.captures.remove(&id) {
+            pending.answer.borrow_mut().deliver(Err(render::error(
+                codes::TIMED_OUT,
+                "the platform did not capture the view in time",
             )));
         }
     }

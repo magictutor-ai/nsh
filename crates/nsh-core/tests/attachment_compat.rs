@@ -49,6 +49,7 @@ fn existing_attachment_literals_and_engines_remain_compatible() {
         selectable: None,
         selection_color: None,
         attachments: vec![attachment],
+        content_stamp: None,
     };
     let engine = ExistingEngine;
     assert_eq!(engine.prepare(&text), vec![attachment]);

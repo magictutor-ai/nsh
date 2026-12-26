@@ -97,6 +97,7 @@ canvas::damage::DamageScan::damage(value)                        # a generic num
 canvas::damage::DamageScan::painted_after(value)                 # a generic number (a JS value, a recorded slot)
 canvas::hit::point_in_path(slot)                                 # a generic number (a JS value, a recorded slot)
 canvas::hit::point_in_stroke(slot)                               # a generic number (a JS value, a recorded slot)
+canvas::render::CapturedView.scale                               # pixels per point, a ratio
 canvas::render::RenderRequest.scale                              # pixels per point, a ratio
 canvas::render::RenderOptions.scale                              # pixels per point, a ratio
 canvas::tiles::budget_for(pixel_ratio)                           # a pixel density (device pixels per point)
@@ -120,6 +121,7 @@ ops::CoalescedSample.pressure                                    # a pressure, 0
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.timestamp                                   # time
+ops::Command::CaptureView.scale                                  # pixels per point, a ratio
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
 core::viewport::Core::scroll_listener ->                         # time and a zoom scale factor (the sizes it gives are typed)
 core::config::Core::set_font_scale(scale)                        # a font scale factor
@@ -564,3 +566,27 @@ element::rows::RowAccessor::values ->                                 # the app'
 element::rows::RowAccessor::values_now ->                             # the app's data: numbers of any unit, which a component scales
 
 style::TextStyle.line_height_em                                  # a line-height length in multiples of the element font size
+
+# MagicTutor fork entries
+effects::CursorImage.hotspot                                     # cursor hotspot [x, y] in static const descriptor
+element::element_ref::ElementRef::capture_rgba(scale)            # pixels per point, a ratio
+scroll::CHASE_END_OMEGA                                          # critically-damped ChaseEnd angular frequency (rad/s)
+scroll::CHASE_END_SHRINK_HOLD_MS                                 # time (ms)
+scroll::CHASE_END_STICK_TOLERANCE                                # scalar main-axis tolerance
+scroll::CHASE_END_THRESHOLD                                      # scalar main-axis settle threshold
+scroll::CHASE_END_ZETA                                           # dimensionless damping ratio
+scroll::ChaseEndStep::Hold.shrink_since                          # time (ms)
+scroll::ChaseEndStep::Move.pos                                   # scalar main-axis offset
+scroll::ChaseEndStep::Move.shrink_since                          # time (ms)
+scroll::ChaseEndStep::Move.vel                                   # scalar velocity (points/s)
+scroll::ChaseEndStep::Settled.pos                                # scalar main-axis offset
+scroll::step_chase_end(cur)                                      # scalar main-axis offset
+scroll::step_chase_end(last_ms)                                  # time (ms)
+scroll::step_chase_end(min_bound)                                # scalar main-axis bound
+scroll::step_chase_end(now_ms)                                   # time (ms)
+scroll::step_chase_end(shrink_since)                             # time (ms)
+scroll::step_chase_end(target)                                   # scalar main-axis target
+scroll::step_chase_end(vel)                                      # scalar velocity (points/s)
+webview::PrintOptions.margin_pt                                  # PDF page margin in typographic points (f64)
+webview::PrintOptions.paper_height_pt                            # PDF paper height in typographic points (f64)
+webview::PrintOptions.paper_width_pt                             # PDF paper width in typographic points (f64)

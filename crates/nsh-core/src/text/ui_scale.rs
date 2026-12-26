@@ -123,6 +123,16 @@ fn unscaled_line(mut line: TextLine, s: f32) -> TextLine {
     line.descender /= s;
     line.cap_height /= s;
     line.x_height /= s;
+    if let Some(clusters) = &mut line.visual_clusters {
+        *clusters = clusters
+            .iter()
+            .map(|c| crate::text::TextVisualCluster {
+                range: c.range.clone(),
+                leading: c.leading / s,
+                trailing: c.trailing / s,
+            })
+            .collect();
+    }
     line
 }
 

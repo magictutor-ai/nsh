@@ -87,6 +87,14 @@ impl Ambient {
     pub(crate) fn inset_hosts(&self) -> Vec<NodeId> {
         self.insets.keys().copied().collect()
     }
+
+    // MagicTutor fork: 在 Runtime teardown 仍持有 CURRENT TLS 期间释放挂起异步任务与全局对象，避免其 Drop 路径调用 Owner::dispose 时触发双 panic SIGABRT；退场条件：上游 Runtime::free_all 原生覆盖 ambient teardown。
+    pub(crate) fn clear_on_teardown(&mut self) {
+        let executor = self.executor.take();
+        let globals = std::mem::take(&mut self.globals);
+        drop(executor);
+        drop(globals);
+    }
 }
 
 /// The environment as a signal, and a memo per part (a change notifies only
@@ -106,6 +114,9 @@ struct EnvSignals {
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
+    increase_contrast: Memo<bool>,
+    reduce_transparency: Memo<bool>,
+    differentiate_without_color: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -155,6 +166,9 @@ impl EnvSignals {
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
+                increase_contrast: part!(increase_contrast),
+                reduce_transparency: part!(reduce_transparency),
+                differentiate_without_color: part!(differentiate_without_color),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -436,6 +450,22 @@ pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
 }
 
+// MagicTutor fork: 响应式读取系统增强对比度/降低透明度/非仅颜色区分三项无障碍偏好（全四端一等支持）；退场条件：上游 Environment 原生提供后可移除。
+/// The user asked for higher visual contrast (macOS/iOS Increase Contrast).
+pub fn increase_contrast() -> bool {
+    env(|e| e.increase_contrast)
+}
+
+/// The user asked to reduce translucent surfaces (macOS/iOS Reduce Transparency).
+pub fn reduce_transparency() -> bool {
+    env(|e| e.reduce_transparency)
+}
+
+/// The user asked not to convey state by color alone.
+pub fn differentiate_without_color() -> bool {
+    env(|e| e.differentiate_without_color)
+}
+
 /// A screen reader runs (TS: `screenReaderEnabled()`).
 ///
 /// On Windows this is the system's screen reader flag
@@ -466,6 +496,15 @@ pub fn reads_active_descendants() -> bool {
 /// compiles is [`crate::shader::Shader::compile`]'s answer.
 pub fn shaders_available() -> bool {
     env(|e| e.shaders)
+}
+
+// MagicTutor fork: 查询当前平台是否支持 ElementRef::capture_rgba 离屏视图子树光栅化（全四端一等支持）；退场条件：上游原生支持离屏视图捕获后可移除。
+/// Whether the platform rasterizes mounted view subtrees offscreen into
+/// premultiplied RGBA pixels ([`super::ElementRef::capture_rgba`]).
+pub fn view_capture_available() -> bool {
+    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+        .expect("the core sets the environment")
+        .with_untracked(|e| e.view_capture)
 }
 
 /// Whether the surface lays out right to left: the root's direction,
@@ -630,12 +669,45 @@ pub fn is_desktop() -> bool {
         .with_untracked(|e| e.idiom.desktop_on(e.os))
 }
 
+#[derive(Clone)]
+struct ScopedTokens(Memo<Arc<Tokens>>);
+
 /// The design tokens the app is drawn with (reading them subscribes: new
-/// tokens reach what read them).
+/// tokens reach what read them). Honors the nearest [`with_tokens`] scope.
 pub fn tokens() -> Arc<Tokens> {
+    if let Some(scoped) = super::use_context::<ScopedTokens>() {
+        return scoped.0.get();
+    }
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()
+}
+
+// MagicTutor fork: 在局部子树中叠加覆写设计令牌（Tokens）而不影响兄弟节点，用于阅读器明暗纸面/独立面板主题；退场条件：上游原生提供作用域内 Tokens 覆写原语后可移除。
+/// Mounts `build`'s elements inside a dedicated child owner whose [`tokens()`]
+/// overlays `patch` on top of the enclosing tokens (`patch.over(&parent)`),
+/// without affecting sibling nodes.
+pub fn with_tokens<E: super::IntoElements>(
+    patch: Tokens,
+    build: impl Fn() -> E + 'static,
+) -> super::AnyElement {
+    super::flow::dynamic(move || {
+        super::untracked(|| {
+            let parent_scoped = super::use_context::<ScopedTokens>();
+            let patch = patch.clone();
+            let merged = computed(move || {
+                let base = match &parent_scoped {
+                    Some(s) => s.0.get(),
+                    None => with_data(|d| d.ambient.tokens)
+                        .expect("the core sets the tokens")
+                        .get(),
+                };
+                Arc::new(patch.over(&base))
+            });
+            super::provide_context(ScopedTokens(merged));
+            build().into_elements()
+        })
+    })
 }
 
 /// Draws the app with the design tokens `tokens` (the app's own, which an
@@ -1609,8 +1681,58 @@ pub fn prefetch_image(src: impl Into<String>) -> super::Prefetch {
 /// file the app ships: the engine answers it from the host's assets, with
 /// no capability needed.
 pub fn fetch(request: impl Into<crate::platform::HttpRequest>) -> super::Fetch {
-    let (answer, action) = super::services::fetch(request.into());
+    let (answer, action) = super::services::fetch(request.into(), None);
     act(action);
+    answer
+}
+
+// MagicTutor fork: 为 HTTP 请求增加响应体字节上限保护，防止网页抓图/远程资源导入触发 OOM；退场条件：上游 fetch/HttpRequest 原生支持 max_bytes 上限后可移除。
+/// Like [`fetch`], but cancels the request if the delivered response body
+/// would exceed `max_bytes`.
+pub fn fetch_limited(
+    request: impl Into<crate::platform::HttpRequest>,
+    max_bytes: usize,
+) -> super::Fetch {
+    let (answer, action) = super::services::fetch(request.into(), Some(max_bytes));
+    act(action);
+    answer
+}
+
+// MagicTutor fork: 离屏固有尺寸测量原语，复用同源 Taffy 与文本引擎按给定宽度预测量高度；退场条件：上游提供官方离屏布局测量 API 后可移除。
+/// Measures a view at a fixed logical width and unconstrained height with
+/// the same layout and text engines as a mounted view.
+pub async fn measure_layout(
+    width: Points,
+    build: impl FnOnce() -> super::AnyElement + 'static,
+) -> Option<Size<Points>> {
+    let (pending, answer) = Answer::new();
+    act(Action::MeasureLayout {
+        width,
+        owner: Owner::current(),
+        build: Box::new(build),
+        answer,
+    });
+    pending.await
+}
+
+// MagicTutor fork: 多格式剪贴板读写入口（全四端一等支持）；退场条件：上游原生提供多格式剪贴板读写 API 后可移除。
+/// Reads a multi-format clipboard item for the requested custom `formats`.
+pub fn clipboard_item(
+    formats: Vec<String>,
+) -> Answer<Result<Option<crate::clipboard::ClipboardItem>, String>> {
+    let (answer, slot) = Answer::new();
+    act(Action::ClipboardItem(task::ClipboardItemRequest::Read(
+        formats, slot,
+    )));
+    answer
+}
+
+/// Writes a multi-format clipboard item atomically.
+pub fn write_clipboard_item(item: crate::clipboard::ClipboardItem) -> Answer<Result<(), String>> {
+    let (answer, slot) = Answer::new();
+    act(Action::ClipboardItem(task::ClipboardItemRequest::Write(
+        item, slot,
+    )));
     answer
 }
 
@@ -1663,6 +1785,12 @@ impl<T> Spawned<T> {
     /// Ends the task now.
     pub fn cancel(self) {
         self.0.handle().cancel();
+    }
+
+    // MagicTutor fork: 显式分离任务句柄（仍随所属 Owner 自动结束）；退场条件：上游 Spawned 原生提供 detach() 后可移除。
+    /// Explicitly detaches the task handle (it still ends with its owner).
+    pub fn detach(self) {
+        self.0.detach();
     }
 }
 

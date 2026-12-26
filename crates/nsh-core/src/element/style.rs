@@ -1139,6 +1139,47 @@ impl StyleRefinement {
         }
     }
 
+    // MagicTutor fork: 为 StyleRefinement 提供合并与状态变体（hover/active/focus/focus_visible/disabled_style）构建辅助；退场条件：上游 StyleRefinement 原生提供对应方法后可移除。
+    /// Appends `other`'s declarations onto `self` (later declarations win).
+    pub fn merge(&mut self, other: StyleRefinement) {
+        self.extend_as(Variant::default(), other);
+    }
+
+    /// Styles applied while hovered (`hover:`), for typed part styles (`*_style`).
+    pub fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::HOVER, s);
+        self
+    }
+
+    /// Styles applied while pressed (`active:`), for typed part styles (`*_style`).
+    pub fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::ACTIVE, s);
+        self
+    }
+
+    /// Styles applied while focused (`focus:`), for typed part styles (`*_style`).
+    pub fn focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::FOCUS, s);
+        self
+    }
+
+    /// Styles applied while focus-visible (`focus-visible:`), for typed part styles (`*_style`).
+    pub fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::FOCUS_VISIBLE, s);
+        self
+    }
+
+    /// Styles applied while disabled (`disabled:`), for typed part styles (`*_style`).
+    pub fn disabled_style(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let s = f(StyleRefinement::default());
+        self.extend_as(Variant::DISABLED, s);
+        self
+    }
+
     /// `other`'s declarations, applying while in `variant` (and in their
     /// own).
     pub(crate) fn extend_as(&mut self, variant: Variant, other: StyleRefinement) {

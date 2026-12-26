@@ -89,6 +89,9 @@ pub(super) fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::Zoomable(v)) => p.zoomable = v,
         (NativeProps::WebView(p), P::UrlSchemes(v)) => p.url_schemes = v,
         (NativeProps::WebView(p), P::DeferDownloads(v)) => p.defer_downloads = v,
+        // MagicTutor fork: 将 WebView 的 PDF 导航拦截与页面背景绘制属性写入 WebProps；退场条件：上游原生支持这两个 WebView 属性后可移除。
+        (NativeProps::WebView(p), P::CapturePdfNavigation(v)) => p.capture_pdf_navigation = v,
+        (NativeProps::WebView(p), P::PageBackground(v)) => p.page_background = v,
         (NativeProps::Video(p), P::Source(v)) => {
             p.source = match v {
                 crate::WebSource::Uri(uri) => Some(uri),
@@ -159,7 +162,10 @@ pub(super) fn directed_align(align: TextAlign, rtl: bool) -> TextAlign {
 /// The gestures and touches a view handles besides presses: one with a
 /// handler of them is something the user moves (a draggable ball), which a
 /// terminal keeps (`terminal_layout::Role::interactive`).
-pub(super) const HANDLED: [EventKind; 7] = [
+// MagicTutor fork: 将连续 PanMove/PinchMove 纳入已处理手势集合，确保仅监听连续事件的视图被识别为可交互；退场条件：上游 HANDLED 原生包含 PanMove/PinchMove 后可移除。
+pub(super) const HANDLED: [EventKind; 9] = [
+    EventKind::PanMove,
+    EventKind::PinchMove,
     EventKind::PanStart,
     EventKind::PanEnd,
     EventKind::PinchStart,
@@ -176,8 +182,9 @@ pub(super) const PRESSES: [EventKind; 4] = [
     EventKind::PressUp,
 ];
 
+// MagicTutor fork: disabled 视图同步屏蔽 FileDragMove，与 FileDragEnter/Leave/Drop 行为一致；退场条件：上游 DISABLED_OFF 原生包含 FileDragMove 后可移除。
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 9] = [
+pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -185,6 +192,7 @@ pub(super) const DISABLED_OFF: [EventKind; 9] = [
     EventKind::AuxClick,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
+    EventKind::FileDragMove,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
 ];
@@ -553,6 +561,8 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SetClipboard { .. }
                 | C::SetClipboardItem(_)
                 | C::ReadClipboard { .. }
+                | C::ReadClipboardItem { .. }
+                | C::WriteClipboardItem { .. }
                 | C::SetClipboardImage { .. }
                 | C::ReadClipboardImage { .. }
                 | C::ReadClipboardFiles { .. }
@@ -562,6 +572,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::OpenAppSettings { .. }
                 | C::PickScreenColor { .. }
                 | C::RenderCanvas { .. }
+                | C::CaptureView { .. }
                 | C::FileRequest { .. }
                 | C::Audio { .. }
                 | C::Notification { .. }

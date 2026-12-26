@@ -571,6 +571,13 @@ impl ElementRef {
         }));
     }
 
+    // MagicTutor fork: 允许对局部子树发送包含 create/update/delete 的完整 LayoutAnimation，供 DockArea 等容器做精准的窗格/标签入场、移位与退场动画；退场条件：上游 ElementRef 原生提供完整局部 LayoutAnimation API。
+    /// Animates insertions, removals, and moved frames scoped to this element's
+    /// subtree in the next commit with `animation`.
+    pub fn animate_layout_with(&self, animation: LayoutAnimation) {
+        self.send(Command::LayoutAnimation(animation));
+    }
+
     /// Selects `start..end` of an input (UTF-16 units; a caret when equal).
     pub fn set_selection(&self, start: u32, end: u32) {
         self.send(Command::SetSelection { start, end });
@@ -749,6 +756,24 @@ impl ElementRef {
         self.send(Command::PostMessage(data.into()));
     }
 
+    // MagicTutor fork: 将 WebView 当前页面分页打印导出为 PDF（macOS 桌面专属，其他端返回 ERR_UNSUPPORTED）；退场条件：上游 WebView 原生提供 PDF 导出后可移除。
+    /// Prints the current document as a paginated PDF on macOS.
+    pub fn print_to_pdf(
+        &self,
+        staging: std::path::PathBuf,
+        options: crate::webview::PrintOptions,
+    ) -> Answer<Result<u64, String>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::WebPrint(node, staging, options, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Err("ERR_WEBVIEW_ABORTED".into()));
+        }
+        answer
+    }
+
     /// Gives a web view's page `input` as the user's own: its events are
     /// trusted. Needs the `webview.input` capability; macOS, Windows and
     /// Android deliver it, the other platforms ignore it for now
@@ -796,6 +821,28 @@ impl ElementRef {
         answer
     }
 
+    // MagicTutor fork: 供统一 GPU 单 Pass 白板直接捕获原生已排版卡片视图子树为预乘 RGBA8（全四端一等支持）；退场条件：上游 ElementRef 原生提供离屏子树光栅化 API 后可移除。
+    /// Rasterizes this mounted element's native subtree offscreen into
+    /// premultiplied sRGB RGBA8 pixels at `scale` pixels per point (`None`:
+    /// the screen's pixel ratio), after the current commit's layout and draw
+    /// flush. Returns `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where unsupported.
+    pub fn capture_rgba(
+        &self,
+        scale: Option<f32>,
+    ) -> Answer<Result<crate::canvas::render::CapturedView, super::JsError>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::CaptureView(node, scale, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Err(super::JsError::Error(
+                "no mounted view carries this ref".into(),
+            )));
+        }
+        answer
+    }
+
     /// Where a list's viewport starts among its rows (TS:
     /// `ref.measureScrollPosition()`): the row there and how far into it,
     /// as the list lays its rows out, from the layout of the commit this
@@ -808,6 +855,21 @@ impl ElementRef {
         let pending = slot.clone();
         if self
             .reach(|node, executor| executor.act(Action::MeasureScrollPosition(node, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(None);
+        }
+        answer
+    }
+
+    // MagicTutor fork: 查询虚拟列表指定项在内容坐标系中的主轴范围，供精确滚动定位与阅读器锚点计算；退场条件：上游提供官方行范围查询 API 后可移除。
+    /// The item's main-axis range in list content coordinates after the
+    /// next layout, using the list's current estimate for unmeasured rows.
+    pub fn measure_list_row(&self, index: u32) -> Answer<Option<std::ops::Range<Points>>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::MeasureListRow(node, index, pending)))
             .is_none()
         {
             slot.borrow_mut().deliver(None);

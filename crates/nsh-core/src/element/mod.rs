@@ -173,8 +173,8 @@ pub use self::{
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,
     events::{
-        CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
-        ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
+        CaretEvent, Composition, FileDragEvent, FileDragMoveEvent, FileDropEvent, GestureEvent,
+        HintReason, ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
@@ -198,13 +198,14 @@ pub use self::{
     reactive::{
         IntoReactive, LinkedSignal, Memo, Owner, Reactive, ReadSignal, Runtime, Signal,
         SignalEquals, Stored, batch, cleanup, computed, create_root, effect, linked_signal,
-        provide_context, signal, signal_with, stored, untracked, use_context,
+        provide_context, run_with_context, signal, signal_with, stored, untracked, use_context,
+        with_context, with_context_with,
     },
     renderer::{__decoding_props_of, RenderValue, Rendered, Renderer},
     resource::{
         Resource, ResourceInfo, ResourceState, async_computed, resource, resource_with_value,
     },
-    responder::{ClaimRequest, PanGesture, ResponderEvent, TouchClaim},
+    responder::{ClaimRequest, InteractionOrder, PanGesture, ResponderEvent, TouchClaim},
     rows::{RowAccessor, RowRef, RowText, Rows},
     scrollable::Scrollable,
     services::{Fetch, HttpResponse, Prefetch},
@@ -251,7 +252,7 @@ pub use crate::{
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
     ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
     SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent, WindowsViewProps,
+    WheelDelta, WheelEvent, WheelPhase, WindowsViewProps,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,

@@ -472,6 +472,13 @@ pub struct Environment {
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
+    // MagicTutor fork: 透传系统增强对比度/降低透明度/非仅颜色区分三项无障碍偏好（全四端一等支持）；退场条件：上游 Environment 原生包含这三项标志后可移除。
+    /// The user asked for higher visual contrast (macOS/iOS Increase Contrast).
+    pub increase_contrast: bool,
+    /// The user asked to reduce translucent surfaces (macOS/iOS Reduce Transparency).
+    pub reduce_transparency: bool,
+    /// The user asked not to convey state by color alone.
+    pub differentiate_without_color: bool,
     /// Device pixels per point.
     pub pixel_ratio: f32,
     /// A screen reader runs (VoiceOver, TalkBack).
@@ -552,6 +559,11 @@ pub struct Environment {
     /// ([`crate::Command::RenderCanvas`], `OffscreenCanvas`); without it,
     /// a render fails at once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub canvas_render: bool,
+    // MagicTutor fork: 标记平台支持 ElementRef::capture_rgba 离屏视图子树光栅化（全四端一等支持）；退场条件：上游原生提供该能力标志后可移除。
+    /// The platform rasterizes a mounted view subtree offscreen into premultiplied
+    /// RGBA pixels ([`crate::Command::CaptureView`], [`crate::element::ElementRef::capture_rgba`]);
+    /// without it, a capture fails at once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+    pub view_capture: bool,
     /// The platform opens the app's own page in the system's settings
     /// ([`crate::Command::OpenAppSettings`], `nsh/mobile`'s
     /// `AppSettings.open`: iOS and Android); without it, opening it fails at
@@ -694,6 +706,9 @@ impl Default for Environment {
             ui_scale: 1.0,
             rtl: false,
             reduce_motion: false,
+            increase_contrast: false,
+            reduce_transparency: false,
+            differentiate_without_color: false,
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
@@ -713,6 +728,7 @@ impl Default for Environment {
             screen_color: false,
             clipboard_write_result: false,
             canvas_render: false,
+            view_capture: false,
             app_settings: false,
             scheme_links: None,
             file_requests: false,

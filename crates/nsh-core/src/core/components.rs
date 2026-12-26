@@ -1163,6 +1163,8 @@ pub(super) struct ClipboardAnswer {
     pub(super) too_large: Option<usize>,
     /// The files' `file:` URLs, for a files read.
     pub(super) files: Vec<String>,
+    // MagicTutor fork: 承载多格式剪贴板（富文本/自定义 UTI/图片）真机异步回传的 JSON 结果；退场条件：上游剪贴板协议原生支持多格式读写回传后可移除。
+    pub(super) item_result: Option<Result<Option<crate::clipboard::ClipboardItem>, String>>,
 }
 
 impl ClipboardAnswer {
@@ -1174,6 +1176,11 @@ impl ClipboardAnswer {
         let (mut uri, mut width, mut height) = (None, 0.0, 0.0);
         for (k, v) in entries {
             match (*k, v) {
+                // MagicTutor fork: 解析平台回传的多格式剪贴板 JSON 载荷；退场条件：上游剪贴板事件原生支持多格式载荷后可移除。
+                ("itemResult", crate::PayloadValue::Str(json)) => {
+                    answer.item_result =
+                        Some(serde_json::from_str(json).unwrap_or_else(|e| Err(e.to_string())));
+                }
                 ("has", crate::PayloadValue::Bool(b)) => answer.has = *b,
                 ("text", crate::PayloadValue::Str(t)) => answer.text = Some(t.clone()),
                 ("denied", crate::PayloadValue::Bool(b)) => answer.denied = *b,
@@ -1213,7 +1220,22 @@ impl ClipboardAnswer {
 struct PendingFetch {
     /// What arrived so far.
     response: crate::element::HttpResponse,
+    max_bytes: Option<usize>,
     answer: AnswerSlot<Result<crate::element::HttpResponse, FetchFailure>>,
+}
+
+// MagicTutor fork: 离屏固有尺寸测量请求（用于阅读器/卡片按给定宽度预测量高度）；退场条件：上游提供官方离屏布局测量 API 后可移除。
+struct LayoutMeasurement {
+    host: NodeId,
+    width: crate::geometry::Points,
+    answer: AnswerSlot<Option<crate::geometry::Size<crate::geometry::Points>>>,
+}
+
+// MagicTutor fork: 虚拟列表行主轴范围测量请求（用于精确滚动定位与阅读器锚点计算）；退场条件：上游提供官方行范围查询 API 后可移除。
+pub(super) struct ListRowMeasurement {
+    pub(super) list: NodeId,
+    pub(super) index: u32,
+    pub(super) answer: AnswerSlot<Option<std::ops::Range<crate::geometry::Points>>>,
 }
 
 /// What notifications wait for ([`crate::notifications`]).
@@ -1601,6 +1623,7 @@ pub(super) struct Components {
     /// Clipboard reads (`Clipboard.readText` / `hasText`), by request
     /// id: their answers.
     clipboard_reads: FxHashMap<u32, ClipboardRead>,
+    clipboard_item_requests: FxHashMap<u32, crate::element::task::ClipboardItemRequest>,
     next_clipboard_read: u32,
     /// Picks waiting for the platform's picker, by request.
     #[allow(clippy::type_complexity)]
@@ -1689,6 +1712,8 @@ pub(super) struct Components {
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
+    // MagicTutor fork: 待在本次提交布局完成后回传的虚拟列表行范围测量请求；退场条件：上游 VirtualList/ElementRef 原生支持按索引查询行范围后可移除。
+    pub(super) list_row_measurements: Vec<ListRowMeasurement>,
     /// Elements whose transitions' time to tell once this commit is
     /// styled ([`crate::element::ElementRef::transition_time`]).
     pub(super) transition_times: Vec<(NodeId, AnswerSlot<std::time::Duration>)>,
@@ -1708,6 +1733,8 @@ pub(super) struct Components {
     /// (shared by the downloads' commands).
     #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     next_webview_request: u64,
+    pub(super) web_prints: FxHashMap<u64, super::web_print::Pending>,
+    layout_measurements: Vec<LayoutMeasurement>,
     /// The components' own lists, by node.
     virtual_lists: FxHashMap<NodeId, VirtualListState>,
     /// Views JS made, waiting to be in the tree to make their view.
@@ -1843,6 +1870,7 @@ impl Default for Components {
             image_infos: FxHashMap::default(),
             next_image_info: 1,
             clipboard_reads: FxHashMap::default(),
+            clipboard_item_requests: FxHashMap::default(),
             url_opens: FxHashMap::default(),
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
@@ -1881,6 +1909,7 @@ impl Default for Components {
             animations: FxHashMap::default(),
             measures: Vec::new(),
             scroll_positions: Vec::new(),
+            list_row_measurements: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
             presses: Vec::new(),
@@ -1888,6 +1917,8 @@ impl Default for Components {
             downloads: crate::webview::downloads::Downloads::default(),
             #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
+            web_prints: FxHashMap::default(),
+            layout_measurements: Vec::new(),
             virtual_lists: FxHashMap::default(),
             list_counts: FxHashMap::default(),
             waiting: Vec::new(),
@@ -3868,23 +3899,28 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether `host` is a component that runs once, made by JS (no owner
     /// placed it) or passed by a view as a nested component's content
-    /// (`joined`), whose view is not made yet, out of the tree: the view
-    /// that places it gives its context.
+    // MagicTutor fork: 恢复 e965fff88 挂载后首帧渲染语义——任意尚未渲染的组件在进入主树或离屏测量子树前都等待挂载，确保 dynamic/closure 产生的子组件也能继承外层焦点与 Context（如 MenuContext）；退场条件：上游确保动态分离区域内组件首帧等待挂载后可移除。
+    /// A component's first render waits for its host to reach the tree (or an
+    /// active offscreen measurement subtree), where it can adopt the placing
+    /// view's context.
     fn waits_for_tree(&self, host: NodeId) -> bool {
-        let Some(inst) = self.components.instances.get(&host) else {
-            return false;
-        };
-        let Inner::Component(inner) = &inst.inner else {
-            return false;
-        };
-        inst.root.is_none()
-            && (inst.joined || !inner.failure_owner().is_live())
-            && !self.id_in_tree(host)
+        self.components.instances.get(&host).is_some_and(|inst| {
+            inst.root.is_none()
+                && matches!(inst.inner, Inner::Component(_))
+                && !self.view_can_render(host)
+        })
     }
 
-    /// Whether node `id` is in the root's tree.
-    fn id_in_tree(&self, id: NodeId) -> bool {
-        self.key(id).is_ok_and(|k| self.in_tree(k))
+    // MagicTutor fork: 保留上游 #5620 joined/caller 语义，仅补充允许离屏固有尺寸测量（layout_measurements）子树内组件渲染；退场条件：上游提供官方离屏布局测量 API 后可移除。
+    /// Whether node `id` is in the root's tree or in a pending intrinsic layout measurement tree.
+    fn view_can_render(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.in_tree(key)
+                || self.components.layout_measurements.iter().any(|sample| {
+                    self.key(sample.host)
+                        .is_ok_and(|root| self.is_ancestor(root, key))
+                })
+        })
     }
 
     /// The views that waited for the tree and are in it now are made;
@@ -3896,7 +3932,7 @@ impl<M: TextEngine> Core<M> {
             if !self.components.instances.contains_key(&host) {
                 continue;
             }
-            if self.id_in_tree(host) {
+            if self.view_can_render(host) {
                 self.components.mark(host);
                 woke = true;
             } else {
@@ -7070,6 +7106,16 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(Op::SetProp { id, prop });
         }
         self.components.props = props;
+        // MagicTutor fork: 将 VirtualList 的自定义预渲染距离与非裁剪行配置同步到 ListState，支持大纲/侧栏控件溢出与低开销预加载；退场条件：上游 VirtualList 原生支持 overscan_distance 与 overflow_visible 后可移除。
+        if let Ok(key) = self.key(id)
+            && let Some(state) = self.nodes[key as usize].list.as_mut()
+        {
+            state.set_overscan_distance(list.overscan_distance);
+            if state.set_clip_rows(list.clip_rows) {
+                self.mark(key, super::dirty::VIEW);
+                self.update_overflow(key);
+            }
+        }
         let before = self
             .components
             .virtual_lists
@@ -8128,6 +8174,18 @@ impl<M: TextEngine> Core<M> {
                 _ => None,
             };
             self.overlay_hover(id, kind, at);
+            if kind == EventKind::MouseEnter
+                && let Ok(key) = self.key(id)
+            {
+                let node = &self.nodes[key as usize];
+                let pointer = match node.props.as_deref().map(|p| p.pointer_events) {
+                    Some(crate::props::PointerEvents::Auto) | None => node.class_pointer,
+                    Some(set) => set,
+                };
+                if pointer != crate::props::PointerEvents::None {
+                    self.notify_hover_entered_descendants(key);
+                }
+            }
         }
         // A press or a context menu ends what the pointer's rest showed, as
         // the systems' tooltips hide on a click.
@@ -8946,11 +9004,55 @@ impl<M: TextEngine> Core<M> {
             Action::MeasureScrollPosition(id, answer) => {
                 self.components.scroll_positions.push((id, answer))
             }
+            // MagicTutor fork: 排队虚拟列表行主轴范围测量，在本次提交布局完成后回传精确范围；退场条件：上游提供官方行位置测量 API 后可移除。
+            Action::MeasureListRow(list, index, answer) => {
+                self.components
+                    .list_row_measurements
+                    .push(ListRowMeasurement {
+                        list,
+                        index,
+                        answer,
+                    });
+            }
             Action::Evaluate(node, script, timeout, answer) => {
                 self.start_web_evaluation(node, script, timeout, answer)
             }
             Action::WebEvaluationTimeout(request) => self.timeout_web_evaluation(request),
+            Action::WebPrint(node, staging, options, answer) => {
+                self.start_web_print(node, staging, options, answer)
+            }
+            Action::WebPrintTimeout(request) => self.timeout_web_print(request),
+            Action::MeasureLayout {
+                width,
+                owner,
+                build,
+                answer,
+            } => self.start_layout_measurement(width, owner, build, answer),
+            Action::ClipboardItem(request) => {
+                let id = self.components.next_clipboard_read;
+                self.components.next_clipboard_read += 1;
+                let command = match &request {
+                    crate::element::task::ClipboardItemRequest::Read(formats, _) => {
+                        Command::ReadClipboardItem {
+                            id,
+                            formats: formats.clone(),
+                        }
+                    }
+                    crate::element::task::ClipboardItemRequest::Write(item, _) => {
+                        Command::WriteClipboardItem {
+                            id,
+                            item: item.clone(),
+                        }
+                    }
+                };
+                self.components.clipboard_item_requests.insert(id, request);
+                let _ = self.apply_op(Op::Command {
+                    id: crate::ROOT_ID,
+                    command,
+                });
+            }
             Action::CanvasRenderTimeout(id) => self.timeout_canvas_render(id),
+            Action::ViewCaptureTimeout(id) => self.timeout_view_capture(id),
             Action::TransitionTime(id, answer) => {
                 self.components.transition_times.push((id, answer))
             }
@@ -8966,13 +9068,14 @@ impl<M: TextEngine> Core<M> {
                     command: Command::ImageInfo { id, uri },
                 });
             }
-            Action::Fetch(request, answer) => {
+            Action::Fetch(request, max_bytes, answer) => {
                 let id = self.components.next_fetch;
                 self.components.next_fetch += 1;
                 self.components.fetches.insert(
                     id,
                     PendingFetch {
                         response: crate::element::HttpResponse::default(),
+                        max_bytes,
                         answer,
                     },
                 );
@@ -9314,6 +9417,9 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             Action::RenderCanvas(request, answer) => self.start_canvas_render(*request, answer),
+            Action::CaptureView(node, scale, answer) => {
+                self.start_view_capture(node, scale, answer)
+            }
             Action::FileRequest(request, answer) => {
                 use crate::file_dialog::FileRequest;
                 if !self.components.environment.file_requests {
@@ -9385,11 +9491,14 @@ impl<M: TextEngine> Core<M> {
     /// A request id no outstanding download command uses (downloads and
     /// the app's platform replies share one id space per core).
     #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
-    fn alloc_webview_request(&mut self) -> u64 {
+    pub(super) fn alloc_webview_request(&mut self) -> u64 {
         loop {
             let id = self.components.next_webview_request;
             self.components.next_webview_request = id.wrapping_add(1);
-            if !self.components.downloads.tracks(id) {
+            // MagicTutor fork: 避免 WebView 下载与 PDF 导出请求复用同一 request id 导致回包串台；退场条件：上游原生集成 WebView PDF 打印/导出请求管理后可移除。
+            if !self.components.downloads.tracks(id)
+                && !self.components.web_prints.contains_key(&id)
+            {
                 break id;
             }
         }
@@ -9662,7 +9771,23 @@ impl<M: TextEngine> Core<M> {
         match event {
             FetchEvent::BodyWanted => {}
             FetchEvent::Head(head) => pending.response.head = head,
-            FetchEvent::Data(data) => pending.response.body.extend_from_slice(&data),
+            FetchEvent::Data(data) => {
+                // MagicTutor fork: 在接收分块数据时强制校验 fetch_limited 的最大响应体字节数，超限立即终止并返回失败；退场条件：上游 HTTP fetch 原生支持响应体大小限制后可移除。
+                if pending.max_bytes.is_some_and(|limit| {
+                    data.len() > limit.saturating_sub(pending.response.body.len())
+                }) {
+                    if let Some(pending) = self.components.fetches.remove(&id) {
+                        pending
+                            .answer
+                            .borrow_mut()
+                            .deliver(Err(FetchFailure::Failed(
+                                "HTTP response body exceeds the requested limit".into(),
+                            )));
+                    }
+                    return false;
+                }
+                pending.response.body.extend_from_slice(&data);
+            }
             FetchEvent::End => {
                 if let Some(pending) = self.components.fetches.remove(&id) {
                     pending.answer.borrow_mut().deliver(Ok(pending.response));
@@ -9696,10 +9821,154 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    pub(super) fn answer_clipboard_item(
+        &mut self,
+        id: u32,
+        result: Result<Option<crate::clipboard::ClipboardItem>, String>,
+    ) {
+        match self.components.clipboard_item_requests.remove(&id) {
+            Some(crate::element::task::ClipboardItemRequest::Read(_, slot)) => {
+                slot.borrow_mut().deliver(result);
+            }
+            Some(crate::element::task::ClipboardItemRequest::Write(_, slot)) => {
+                slot.borrow_mut().deliver(result.map(|_| ()));
+            }
+            None => {}
+        }
+    }
+
+    // MagicTutor fork: 离屏固有尺寸测量实现（用于阅读器/卡片按给定宽度预测量高度）；退场条件：上游提供官方离屏布局测量能力后可移除。
+    fn start_layout_measurement(
+        &mut self,
+        width: crate::geometry::Points,
+        owner: crate::element::Owner,
+        build: Box<dyn FnOnce() -> crate::element::AnyElement>,
+        answer: AnswerSlot<Option<crate::geometry::Size<crate::geometry::Points>>>,
+    ) {
+        if Rc::strong_count(&answer) == 1 {
+            return;
+        }
+        if !width.0.is_finite()
+            || width.0 <= 0.0
+            || (owner != crate::element::Owner::detached() && !owner.is_live())
+        {
+            answer.borrow_mut().deliver(None);
+            return;
+        }
+        let mut instance = Box::new(Instance::new(Inner::Missing, None, Vec::new(), None));
+        let element = self.build_cell(owner, &mut instance, || {
+            use crate::prelude::*;
+            view().w(width).flex_col().child(build()).into_element().0
+        });
+        let Ok(element) = element else {
+            if let Some(owner) = instance.cell_owner {
+                owner.dispose();
+            }
+            answer.borrow_mut().deliver(None);
+            return;
+        };
+        let host = self.components.alloc();
+        self.apply_op(Op::Create {
+            id: host,
+            tag: Tag::View,
+        })
+        .expect("fresh intrinsic layout host");
+        self.components.layout_measurements.push(LayoutMeasurement {
+            host,
+            width,
+            answer,
+        });
+        instance.cell_owner.expect("intrinsic view owner").run(|| {
+            self.expand_root(host, &mut instance, element);
+        });
+        self.components.instances.insert(host, instance);
+    }
+
+    // MagicTutor fork: 在 overlay/fixed 布局前拦截含独立原生表面或布局根的非法离屏测量子树，避免污染主树状态；退场条件：上游提供官方离屏布局测量能力后可移除。
+    /// Discards samples with independent surfaces before they can be placed
+    /// by the normal overlay and fixed-view passes.
+    pub(super) fn reject_non_intrinsic_measurements(&mut self) {
+        let _entered = self.components.runtime.enter();
+        let mut index = 0;
+        while index < self.components.layout_measurements.len() {
+            let sample = &self.components.layout_measurements[index];
+            let root = self.key(sample.host).expect("intrinsic layout host");
+            let mut pending = vec![root];
+            let mut supported = Rc::strong_count(&sample.answer) > 1;
+            while supported && let Some(key) = pending.pop() {
+                let node = &self.nodes[key as usize];
+                supported = !node.is_layout_root()
+                    && !node.wants_fixed
+                    && !matches!(
+                        node.kind,
+                        Kind::Stack | Kind::List | Kind::Native | Kind::WebView | Kind::Video
+                    );
+                pending.extend(node.children.iter().copied());
+            }
+            if supported {
+                index += 1;
+            } else {
+                let sample = self.components.layout_measurements.remove(index);
+                self.finish_layout_measurement(sample, None);
+            }
+        }
+    }
+
+    pub(super) fn finish_layout_measurements(&mut self) {
+        let _entered = self.components.runtime.enter();
+        for sample in std::mem::take(&mut self.components.layout_measurements) {
+            let key = self.key(sample.host).expect("intrinsic layout host");
+            let root = self.nodes[key as usize]
+                .layout
+                .expect("intrinsic layout node");
+            self.layout_root(
+                root,
+                taffy::Size {
+                    width: taffy::AvailableSpace::Definite(sample.width.0),
+                    height: taffy::AvailableSpace::MaxContent,
+                },
+            );
+            let size = self.layout.unrounded_layout(root).size;
+            let result = (size.width.is_finite() && size.height.is_finite()).then_some(
+                crate::geometry::Size {
+                    width: crate::geometry::Points(size.width),
+                    height: crate::geometry::Points(size.height),
+                },
+            );
+            self.finish_layout_measurement(sample, result);
+        }
+    }
+
+    fn finish_layout_measurement(
+        &mut self,
+        sample: LayoutMeasurement,
+        size: Option<crate::geometry::Size<crate::geometry::Points>>,
+    ) {
+        self.release_instance(sample.host);
+        self.release_id(sample.host);
+        sample.answer.borrow_mut().deliver(size);
+    }
+
     /// Resolves clipboard read `id` with the platform's answer (an empty
     /// one when the clipboard is not granted).
     pub(super) fn answer_clipboard(&mut self, id: u32, answer: ClipboardAnswer) {
+        // MagicTutor fork: 优先分发多格式剪贴板异步请求结果，确保真机回传的 itemResult 能正确唤醒等待任务；退场条件：上游原生支持多格式剪贴板读写后可移除。
+        if let Some(request) = self.components.clipboard_item_requests.remove(&id) {
+            let result = answer
+                .item_result
+                .unwrap_or_else(|| Err("missing multi-format clipboard response".into()));
+            match request {
+                crate::element::task::ClipboardItemRequest::Read(_, slot) => {
+                    slot.borrow_mut().deliver(result)
+                }
+                crate::element::task::ClipboardItemRequest::Write(_, slot) => {
+                    slot.borrow_mut().deliver(result.map(|_| ()))
+                }
+            }
+            return;
+        }
         let ClipboardAnswer {
+            item_result: _,
             has,
             text,
             denied,
@@ -10312,6 +10581,7 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::CanvasImage if id == crate::ROOT_ID => self.answer_canvas_render(payload),
+            EventKind::ViewCapture if id == crate::ROOT_ID => self.answer_view_capture(payload),
             EventKind::FileRequest if id == crate::ROOT_ID => {
                 let EventPayload::FileRequest {
                     id: request,
@@ -10352,6 +10622,10 @@ impl<M: TextEngine> Core<M> {
                     log::debug!(target: "js", "web view: dropped a reply without a request's id: {reply}");
                     return true;
                 };
+                // MagicTutor fork: 优先将 WebViewReply 路由给 PDF 导出会话（web_print）；退场条件：上游 WebView 原生提供 PDF 打印/导出回包分发后可移除。
+                if self.answer_web_print(id, request, reply) {
+                    return true;
+                }
                 if !self.components.downloads.tracks(request) {
                     log::debug!(target: "js", "web view: dropped a reply to unknown request {request}: {reply}");
                     return true;

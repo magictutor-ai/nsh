@@ -296,6 +296,11 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
+    // MagicTutor fork: 四端协议对称红线——严禁插在已有枚举中间，全部定制事件严格追加在末尾（110..=113）并与 Android Native.java 保持 100% 一致；退场条件：上游合入对应事件后按上游序号对齐。
+    FileDragMove = "onFileDragMove": "A local file drag moved within an eligible desktop drop destination (payload: [`EventPayload::FileDragMove`]).",
+    PanMove = "onPanMove": "A continuous pan sample (payload: Pan).",
+    PinchMove = "onPinchMove": "A continuous pinch sample (payload: scale, velocity, pagePosition).",
+    ViewCapture = "onViewCapture" as "": "A [`Command::CaptureView`] request finished (root only; payload: [`EventPayload::ViewCapture`]).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -1076,6 +1081,27 @@ pub struct WheelEvent {
     pub delta: WheelDelta,
     /// The modifier keys held (Control + wheel zooms by convention).
     pub modifiers: crate::keymap::Modifiers,
+    /// Trackpad gesture phase (`Discrete` for mouse wheel notches).
+    pub phase: WheelPhase,
+}
+
+// MagicTutor fork: 为滚轮/触控板滚动事件补充生命周期阶段（Begin/Change/End/Cancel/Momentum），区分精确触控板手势与惯性滑行以支持画布/阅读器缩放与阻尼；退场条件：上游 WheelEvent 原生提供阶段枚举后可移除。
+/// Lifecycle phase of a wheel/trackpad scroll gesture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WheelPhase {
+    /// Mouse wheel notch or synthetic step without gesture boundaries.
+    #[default]
+    Discrete,
+    /// Trackpad two-finger scroll gesture began.
+    Begin,
+    /// Trackpad two-finger scroll gesture moved.
+    Change,
+    /// Trackpad two-finger scroll gesture ended (fingers lifted).
+    End,
+    /// Trackpad two-finger scroll gesture was cancelled.
+    Cancel,
+    /// Post-lift system momentum scroll.
+    Momentum,
 }
 
 impl WheelEvent {
@@ -1092,7 +1118,14 @@ impl WheelEvent {
             page_position,
             delta,
             modifiers,
+            phase: WheelPhase::Discrete,
         }
+    }
+
+    /// Returns a copy of this event tagged with `phase`.
+    pub fn with_phase(mut self, phase: WheelPhase) -> Self {
+        self.phase = phase;
+        self
     }
 }
 
@@ -1550,6 +1583,17 @@ pub enum EventPayload {
         uris: Vec<String>,
         /// The drop point in the window's coordinates.
         page_position: Point<Points>,
+        // MagicTutor fork: 补充接收视图局部坐标（逆变换后）供画布/阅读器拖放精确定位；退场条件：上游 FileDropAt 原生携带局部坐标后可移除。
+        /// Where the files were let go in the receiving view, when known.
+        position: Option<Point<Points>>,
+    },
+    // MagicTutor fork: 桌面文件拖拽悬停移动事件载荷；退场条件：上游原生提供 FileDragMove 后可移除。
+    /// A local file drag moved within a drop destination.
+    FileDragMove {
+        /// Where the files are held, in the window's coordinates.
+        page_position: Point<Points>,
+        /// Where the files are held in the receiving view.
+        position: Point<Points>,
     },
     /// Files a drag offers or drops where the platform hands over their
     /// contents rather than local paths (the Web), or a drag that carries
@@ -1604,6 +1648,15 @@ pub enum EventPayload {
         id: u32,
         /// The encoded image, or why there is none.
         result: Result<Vec<u8>, crate::canvas::render::RenderFailure>,
+    },
+    // MagicTutor fork: 供 ElementRef::capture_rgba 返回离屏光栅化后的预乘 RGBA8 视图子树图块（全四端一等支持）；退场条件：上游原生支持离屏视图捕获后可移除。
+    /// The premultiplied RGBA bitmap a [`Command::CaptureView`] made, or why it failed
+    /// ([`crate::canvas::render::CapturedView`]).
+    ViewCapture {
+        /// The request.
+        id: u32,
+        /// The captured premultiplied RGBA bitmap, or why there is none.
+        result: Result<crate::canvas::render::CapturedView, crate::canvas::render::RenderFailure>,
     },
     /// An event of a registered native component: its name and data (any
     /// JSON value), handed to JS as `{ name, data }`.
@@ -2992,6 +3045,10 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    // MagicTutor fork: 退场期间冻结 Overlay 定位原点的属性；退场条件：上游 OverlayProp 原生支持 HoldPosition 后可移除。
+    /// Keep the last placed origin while the overlay's exit runs.
+    #[prop(reset = OverlayProp::HoldPosition(false))]
+    HoldPosition(bool),
     /// Internal (components): replaces the placement anchor as the view
     /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
     /// `Some(None)` excludes no external view, `None` falls back to the
@@ -3439,6 +3496,21 @@ pub enum Command {
     /// text only. New formats of [`crate::element::ClipboardItem`] come in
     /// the same command.
     SetClipboardItem(crate::element::ClipboardItem),
+    // MagicTutor fork: 多格式剪贴板原子读写命令（全四端一等支持）；退场条件：上游剪贴板命令原生支持自定义二进制格式后可移除。
+    /// Reads a multi-format clipboard item for the requested formats.
+    ReadClipboardItem {
+        /// The request id.
+        id: u32,
+        /// Custom format identifiers to read alongside plain text.
+        formats: Vec<String>,
+    },
+    /// Writes a multi-format clipboard item atomically.
+    WriteClipboardItem {
+        /// The request id.
+        id: u32,
+        /// The multi-format payload.
+        item: crate::clipboard::ClipboardItem,
+    },
     /// Read the system clipboard and report it as [`EventKind::Clipboard`]
     /// `id` (on the root): `has` and, unless `has_only`, `text`. Asking
     /// only whether it holds text does not read it (no iOS paste notice).
@@ -3544,6 +3616,16 @@ pub enum Command {
         scale: f32,
         /// The encoding.
         format: crate::canvas::render::ImageFormat,
+    },
+    // MagicTutor fork: 供统一 GPU 单 Pass 白板捕获原生视图子树预乘 RGBA8 图块（全四端一等支持）；退场条件：上游原生支持离屏视图捕获命令后可移除。
+    /// Rasterize the target view's mounted subtree offscreen into premultiplied
+    /// sRGB RGBA8 pixels at `scale` pixels per point, and report the bitmap on the
+    /// root as [`EventKind::ViewCapture`] `id` ([`EventPayload::ViewCapture`]).
+    CaptureView {
+        /// The request.
+        id: u32,
+        /// Pixels per point.
+        scale: f32,
     },
     /// Carry out `request` on local paths (on the root;
     /// [`crate::file_dialog`]): show the open or save dialog, open a file
@@ -4470,6 +4552,10 @@ pub enum Prop {
     /// `testID`: an identifier for UI tests.
     #[prop(js = "testID")]
     TestId(Option<Arc<str>>),
+    // MagicTutor fork: 文本块输入端到端延迟诊断印记；退场条件：上游原生支持文本内容溯源印记后可移除。
+    /// Native diagnostic provenance for the complete content of a text block.
+    #[prop(internal, reset = Prop::TextContentStamp(None))]
+    TextContentStamp(Option<crate::input_trace::ContentStamp>),
     /// Internal: the view already stands clear of the software keyboard
     /// (a bottom sheet the keyboard lifts), so `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree: padding by it there would lift
@@ -4662,6 +4748,13 @@ pub enum NativeProp {
     /// `html` (web views): the page to show instead of loading `src`.
     #[prop(js = "html", on = WEBVIEW)]
     Html(Option<Arc<str>>),
+    // MagicTutor fork: WebView 页面背景绘制与主框架 PDF 导航拦截开关（macOS 桌面专属，其他端忽略）；退场条件：上游原生支持这两个 WebView 属性后可移除。
+    /// On macOS, whether WebKit draws its own page background.
+    #[prop(internal)]
+    PageBackground(bool),
+    /// On macOS, passes top-level PDF responses to the download handler.
+    #[prop(internal)]
+    CapturePdfNavigation(bool),
     /// `baseUrl` (web views): the URL the relative links of `html`
     /// resolve against.
     #[prop(js = "baseUrl", on = WEBVIEW)]
@@ -5184,5 +5277,16 @@ mod tests {
             EventKind::ALL.len(),
             "Native.java has codes of no kind"
         );
+    }
+
+    // MagicTutor fork: 永久锁死定制事件追加在末尾（110..=113）且与 Android Native.java 序号与名称 100% 匹配，防四端协议漂移。
+    #[test]
+    fn magictutor_fork_event_codes_are_appended_and_match_native_java() {
+        assert_eq!(EventKind::TextInput as usize, 109);
+        assert_eq!(EventKind::FileDragMove as usize, 110);
+        assert_eq!(EventKind::PanMove as usize, 111);
+        assert_eq!(EventKind::PinchMove as usize, 112);
+        assert_eq!(EventKind::ViewCapture as usize, 113);
+        androids_event_codes_follow_the_kinds();
     }
 }
